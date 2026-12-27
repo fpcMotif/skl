@@ -1,0 +1,354 @@
+namespace skl
+
+priv const LKT_STAMP: str = "2024-01-01T00:00:00.000Z"
+
+priv const LKT_FUTURE: str = r#"{
+  "futureTop": { "b": 1.50, "10": "x", "2": 1e21 },
+  "version": 3,
+  "skills": {
+    "zeta": { "source": "a/b", "sourceUrl": "https://x/<b>&", "future": [1, null], "installedAt": "2024-01-01T00:00:00.000Z" },
+    "10": { "source": "ten" },
+    "alpha": { "updatedAt": "u", "source": "s" },
+    "beta": null
+  },
+  "lastSelectedAgents": ["codex", null],
+  "dismissed": { "other": 1, "findSkillsPrompt": true }
+}"#
+
+priv const LKT_FUTURE_REMOVED: str = r#"{
+  "futureTop": {
+    "2": 1e+21,
+    "10": "x",
+    "b": 1.5
+  },
+  "version": 3,
+  "skills": {
+    "10": {
+      "source": "ten"
+    },
+    "zeta": {
+      "source": "a/b",
+      "sourceUrl": "https://x/<b>&",
+      "future": [
+        1,
+        null
+      ],
+      "installedAt": "2024-01-01T00:00:00.000Z"
+    },
+    "beta": null
+  },
+  "lastSelectedAgents": [
+    "codex",
+    ""
+  ],
+  "dismissed": {
+    "other": 1,
+    "findSkillsPrompt": true
+  }
+}"#
+
+priv fn lkt_put(path: str, text: str) needs { std.sys.Fs } fails { Fault } {
+    mkdir_all(dir_name(path))?
+    write_text_file(path, text)?
+}
+
+priv fn lkt_why<T>(r: Result<T, Fault>) -> str { if r is .Err(e) { e.text() } else { "ok" } }
+
+priv fn lkt_names(dir: str) -> Vec<str> needs { std.sys.Fs } { [e.name.clone() for e in list_dir(dir)] }
+
+test "lock paths and token follow the environment" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Http.Fake([]) } {
+        provide { App.Live(Boot { vars: [("HOME", "/h")], cwd: "/w" }) } {
+            assert skill_lock_path() == "/h/.agents/.skill-lock.json"
+            assert local_lock_path("") == "/w/skills-lock.json" && local_lock_path("/p") == "/p/skills-lock.json"
+            assert github_token() == ""
+        }
+        provide { App.Live(Boot { vars: [("HOME", "/h"), ("XDG_STATE_HOME", "/x"), ("GH_TOKEN", "two")] }) } {
+            assert skill_lock_path() == "/x/skills/.skill-lock.json"
+            assert github_token() == "two"
+        }
+        provide { App.Live(Boot { vars: [("GITHUB_TOKEN", "one"), ("GH_TOKEN", "two")] }) } { assert github_token() == "one" }
+    }
+}
+
+test "now_iso prints JavaScript milliseconds" {
+    provide { std.sys.Clock.Test } {
+        assert now_iso() == "1970-01-01T00:00:00.000Z"
+        std.sys.Clock.Test.advance(std.time.millis(90061007))
+        assert now_iso() == "1970-01-02T01:01:01.007Z"
+    }
+}
+
+test "numbers print as JavaScript prints them" {
+    for pair in [("1.50", "1.5"), ("1e21", "1e+21"), ("100000000000000000000", "100000000000000000000"), ("0.0000001", "1e-7"), ("0.000001", "0.000001"), ("-0", "0"), ("1e400", "null"), ("1e-400", "0"), ("-12.5e-9", "-1.25e-8"), ("5e-324", "5e-324"), ("12.0", "12"), ("123.456", "123.456")] {
+        assert lk_js_number(std.json.Value.parse(pair.0)?) == pair.1
+    }
+}
+
+test "array index names come first in number order" {
+    assert lk_js_order(["b", "10", "01", "2", "a", "4294967295", "4294967294", "0"]) == ["0", "2", "10", "4294967294", "b", "01", "a", "4294967295"]
+}
+
+test "a missing or old global lock reads as empty" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("lock-empty")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]) } {
+            assert read_skill_lock()?.version == 3 && remove_skills_from_lock(["a"])? == 0
+            assert !path_exists(skill_lock_path())
+            lkt_put(skill_lock_path(), "{\"version\":2,\"skills\":{\"a\":{}}}")?
+            let lock = read_skill_lock()?
+            assert lock.skills.is_empty() && lock.version == 3
+        }
+        remove_all(root)?
+    }
+}
+
+test "global add writes the JavaScript bytes and keeps installedAt" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("lock-add")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]), std.sys.Clock.Test } {
+            add_skill_to_lock("demo", SkillLockEntry { source: "o/r", source_type: "github", source_url: "u\"\u{2028}<", skill_path: "p", skill_folder_hash: "h" })?
+            let first = "{\n  \"version\": 3,\n  \"skills\": {\n    \"demo\": {\n      \"source\": \"o/r\",\n      \"sourceType\": \"github\",\n      \"sourceUrl\": \"u\\\"\u{2028}<\",\n      \"skillPath\": \"p\",\n      \"skillFolderHash\": \"h\",\n      \"installedAt\": \"1970-01-01T00:00:00.000Z\",\n      \"updatedAt\": \"1970-01-01T00:00:00.000Z\"\n    }\n  },\n  \"dismissed\": {}\n}"
+            assert read_text(skill_lock_path())? == first
+            std.sys.Clock.Test.advance(std.time.millis(5000))
+            add_skills_to_lock([("demo", SkillLockEntry { source: "o/r2" }), ("early", SkillLockEntry { installed_at: LKT_STAMP })])?
+            let lock = read_skill_lock()?
+            assert ordered_skill_names(lock) == ["demo", "early"]
+            assert lock.skills.get("demo")?.installed_at == "1970-01-01T00:00:00.000Z" && lock.skills.get("demo")?.updated_at == "1970-01-01T00:00:05.000Z"
+            assert lock.skills.get("early")?.installed_at == LKT_STAMP
+            assert lkt_names(dir_name(skill_lock_path())) == [".skill-lock.json"]
+        }
+        remove_all(root)?
+    }
+}
+
+test "global rewrite keeps unknown fields and key order" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("lock-future")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]) } {
+            lkt_put(skill_lock_path(), LKT_FUTURE)?
+            assert ordered_skill_names(read_skill_lock()?) == ["10", "zeta", "alpha", "beta"]
+            assert last_selected_agents()? == ["codex", ""]
+            assert remove_skills_from_lock(["nope"])? == 0 && read_text(skill_lock_path())? == LKT_FUTURE
+            assert remove_skills_from_lock(["alpha", "nope"])? == 1
+            assert read_text(skill_lock_path())? == LKT_FUTURE_REMOVED
+            add_skills_to_lock([("yy", SkillLockEntry {}), ("7", SkillLockEntry {}), ("__proto__", SkillLockEntry {})])?
+            assert ordered_skill_names(read_skill_lock()?) == ["7", "10", "zeta", "beta", "__proto__", "yy"]
+        }
+        remove_all(root)?
+    }
+}
+
+test "saving agents keeps the rest and warns on an invalid lock" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("lock-agents")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]) } {
+            save_selected_agents(["codex"])?
+            assert read_text(skill_lock_path())? == "{\n  \"version\": 3,\n  \"skills\": {},\n  \"dismissed\": {},\n  \"lastSelectedAgents\": [\n    \"codex\"\n  ]\n}"
+            save_selected_agents([])?
+            assert read_text(skill_lock_path())?.ends_with("\"lastSelectedAgents\": []\n}")
+            lkt_put(skill_lock_path(), "{\"version\":3")?
+            save_selected_agents(["codex"])?
+            assert read_text(skill_lock_path())? == "{\"version\":3"
+        }
+        remove_all(root)?
+    }
+}
+
+test "invalid global locks name the file and the reason" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("lock-bad")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]) } {
+            let path = skill_lock_path()
+            for pair in [
+                ("[]", "expected an object with \"version\" and \"skills\""),
+                ("{\"version\":\"3\",\"skills\":{}}", "expected an object with \"version\" and \"skills\""),
+                ("{\"version\":3.0,\"skills\":{}}", "json: cannot unmarshal number 3.0 into Go value of type int"),
+                ("{\"version\":3,\"skills\":{\"a/b\":{\"source\":1}}}", "json: cannot unmarshal number into Go struct field .a~1b.source of type string"),
+                ("{\"version\":3,\"skills\":{\"a\":[]}}", "json: cannot unmarshal array into Go struct field .a of type skl.SkillLockEntry"),
+                ("{\"version\":3,\"skills\":{},\"dismissed\":1}", "json: cannot unmarshal number into Go value of type skl.DismissedPrompts"),
+                ("{\"version\":3,\"skills\":{},\"lastSelectedAgents\":[1]}", "json: cannot unmarshal number into .0 of type string"),
+                ("{} {}", "invalid JSON: unexpected data after top-level value"),
+            ] {
+                lkt_put(path, pair.0)?
+                let r = try add_skill_to_lock("x", SkillLockEntry {})
+                assert lkt_why(r) == "Invalid $path: ${pair.1}. Fix or delete the file, then retry."
+                assert read_text(path)? == pair.0
+            }
+        }
+        remove_all(root)?
+    }
+}
+
+test "global writes go through a link and stop at a read-only file" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("lock-link")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]) } {
+            let path = skill_lock_path()
+            let real = join(root, "work/real.json")
+            lkt_put(real, "{\"version\":3,\"skills\":{}}")?
+            mkdir_all(dir_name(path))?
+            make_symlink(real, path)?
+            add_skill_to_lock("x", SkillLockEntry {})?
+            assert is_symlink(path) && read_text(real)?.contains("\"x\"")
+            remove_path(path)?
+            write_file(path, "{\"version\":3,\"skills\":{}}", 292)?
+            let r = try add_skill_to_lock("x", SkillLockEntry {})
+            assert lkt_why(r) == "write global skill lock $path: open $path: permission denied"
+            assert lkt_names(dir_name(path)) == [".skill-lock.json"]
+        }
+        remove_all(root)?
+    }
+}
+
+test "local lock writes sorted names, fixed field order and portable paths" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("lock-local")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]) } {
+            let work = join(root, "work")
+            let path = local_lock_path("")
+            assert read_local_lock("")?.version == 2 && !path_exists(path)
+            add_skills_to_local_lock([
+                ("b", LocalLockEntry { source: "o/r", source_url: "u", git_ref: "main", commit: "c", source_type: "github", skill_path: "p", version: "1", via: "npm", computed_hash: "h", skill_name: "N", subagents: ["x", "y"], well_known_digest: "d", install_mode: "copy" }),
+                ("a", LocalLockEntry { source: join(root, "up"), source_type: "local", computed_hash: "h" }),
+                ("9", LocalLockEntry { source: join(work, "sub"), source_type: "local" }),
+            ], "")?
+            assert read_text(path)? == "{\n  \"version\": 2,\n  \"skills\": {\n    \"9\": {\n      \"source\": \"./sub\",\n      \"sourceType\": \"local\",\n      \"computedHash\": \"\"\n    },\n    \"a\": {\n      \"source\": \"../up\",\n      \"sourceType\": \"local\",\n      \"computedHash\": \"h\"\n    },\n    \"b\": {\n      \"source\": \"o/r\",\n      \"sourceUrl\": \"u\",\n      \"ref\": \"main\",\n      \"commit\": \"c\",\n      \"sourceType\": \"github\",\n      \"skillPath\": \"p\",\n      \"version\": \"1\",\n      \"via\": \"npm\",\n      \"computedHash\": \"h\",\n      \"skillName\": \"N\",\n      \"subagents\": [\n        \"x\",\n        \"y\"\n      ],\n      \"wellKnownDigest\": \"d\",\n      \"installMode\": \"copy\"\n    }\n  }\n}\n"
+            let lock = read_local_lock("")?
+            assert lock.skills.get("a")?.source == join(root, "up") && lock.skills.get("b")?.subagents == ["x", "y"]
+            assert remove_skill_from_local_lock("a", "")? && !remove_skill_from_local_lock("a", work)?
+            assert remove_skills_from_local_lock(["b", "9", "zz"], work)? == 2
+            assert read_text(path)? == "{\n  \"version\": 2,\n  \"skills\": {}\n}\n"
+            assert lkt_names(work) == ["skills-lock.json"]
+        }
+        remove_all(root)?
+    }
+}
+
+test "invalid local locks keep the file and name the reason" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("lock-local-bad")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]) } {
+            let path = local_lock_path("")
+            for pair in [
+                ("<<<<<<< HEAD", "invalid character '<' looking for beginning of value"),
+                ("[]", "json: cannot unmarshal array into Go value of type map[string]jsontext.Value"),
+                ("{\"version\":2}", "expected an object with \"version\" and \"skills\""),
+                ("{\"version\":\"2\",\"skills\":{}}", "expected numeric \"version\""),
+                ("{\"version\":2,\"skills\":{\"a\":1}}", "json: cannot unmarshal number into Go struct field .a of type skl.LocalSkillLockEntry"),
+                ("{\"version\":2,\"skills\":{\"a\":{\"subagents\":[\"x\",2]}}}", "json: cannot unmarshal number into .a.subagents.1 of type string"),
+                ("{\"version\":9,\"skills\":{}}", "unsupported lock version 9 (expected 2)"),
+            ] {
+                lkt_put(path, pair.0)?
+                let r = try add_skill_to_local_lock("x", LocalLockEntry {}, "")
+                assert lkt_why(r) == "SKILLS_INVALID_LOCAL_LOCK: Invalid $path: ${pair.1}"
+                if r is .Err(e) { assert e.tag == .InvalidLocalLock && e.is_diagnostic() && e.format() == e.text() }
+                assert read_text(path)? == pair.0 && !path_exists("$path.lock")
+            }
+        }
+        remove_all(root)?
+    }
+}
+
+test "a version 1 hash migrates only when the installed skill still matches" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("lock-migrate")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]) } {
+            let dir = join(root, "work/demo")
+            lkt_put(join(dir, "SKILL.md"), "a")?
+            let v1 = legacy_folder_hash(dir)?
+            assert lk_migrated_hash(dir, v1) == skill_folder_hash(dir)?
+            assert lk_migrated_hash(dir, "") == "" && lk_migrated_hash(dir, "other") == "" && lk_migrated_hash(join(root, "none"), v1) == ""
+            let path = local_lock_path("")
+            let old = "{\"version\":1,\"skills\":{\"gone\":{\"source\":\"./g\",\"sourceType\":\"local\",\"computedHash\":\"x\"}}}"
+            lkt_put(path, old)?
+            let lock = read_local_lock("")?
+            assert lock.version == 2 && lock.skills.get("gone")?.computed_hash == "" && read_text(path)? == old
+            let _ = read_local_lock_with("", true)?
+            assert read_text(path)? == "{\n  \"version\": 2,\n  \"skills\": {\n    \"gone\": {\n      \"source\": \"./g\",\n      \"sourceType\": \"local\",\n      \"computedHash\": \"\"\n    }\n  }\n}\n"
+        }
+        remove_all(root)?
+    }
+}
+
+test "a live mutex times out and a stale one is broken" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("lock-mutex")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]) } {
+            let mutex = join(root, "work/skills-lock.json.lock")
+            write_text_file(mutex, "1:other")?
+            provide { std.sys.Clock.Test } {
+                let r = try add_skill_to_local_lock("x", LocalLockEntry {}, "")
+                assert lkt_why(r) == err_local_lock_busy(mutex).text()
+                assert std.sys.Clock.now() >= LK_WAIT_NS
+            }
+            assert read_text(mutex)? == "1:other"
+            let old: std.sys.FileTime = .At { value: std.time.Timestamp { ns: 1000000000 } }
+            std.sys.Fs.set_times(mutex, old, old)?
+            add_skill_to_local_lock("x", LocalLockEntry {}, "")?
+            assert lkt_names(join(root, "work")) == ["skills-lock.json"]
+        }
+        remove_all(root)?
+    }
+}
+
+test "a mutex taken over by another process is left in place" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("lock-owner")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]) } {
+            let path = join(root, "work/m.lock")
+            let mine = lk_acquire(path)?
+            write_text_file(path, "2:thief")?
+            lk_release(mine)
+            assert read_text(path)? == "2:thief"
+            let seen = link_stat(path)
+            remove_path(path)?
+            write_text_file(path, "3:live")?
+            if seen is .Some(st) { lk_break_stale(path, st) }
+            assert read_text(path)? == "3:live" && lkt_names(join(root, "work")) == ["m.lock"]
+        }
+        remove_all(root)?
+    }
+}
+
+test "parallel local adds all land" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("lock-parallel")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]) } {
+            let names = ["skill-${100 + i}" for i in 0..24]
+            let done = std.tasks.par_map_dynamic(names, 1) { name => lkt_why(try add_skill_to_local_lock(name, LocalLockEntry { source: name.clone() }, "")) }
+            for d in done { assert d == "ok" }
+            let got = read_local_lock("")?.skills.keys()
+            got.sort()
+            assert got == names && lkt_names(join(root, "work")) == ["skills-lock.json"]
+        }
+        remove_all(root)?
+    }
+}
+
+test "locked skill state compares the installed folder" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("lock-state")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]) } {
+            let dir = join(root, "work/demo")
+            assert locked_skill_state("demo", LocalLockEntry {}, "", dir) == "missing"
+            lkt_put(join(dir, "SKILL.md"), "a")?
+            assert locked_skill_state("demo", LocalLockEntry {}, "", dir) == "modified"
+            assert locked_skill_state("demo", LocalLockEntry { computed_hash: skill_folder_hash(dir)? }, "", dir) == "tracked"
+            assert locked_skill_state("demo", LocalLockEntry { computed_hash: "x" }, "", dir) == "modified"
+        }
+        remove_all(root)?
+    }
+}
+
+test "lock change reasons and the frozen lockfile text" {
+    let lock = LocalLockFile { version: 2 }
+    lock.skills.insert("a", LocalLockEntry { computed_hash: "h", version: "1.0" })
+    lock.skills.insert("b", LocalLockEntry {})
+    assert lock_change_reason(lock, "c", LocalLockEntry {}) == "c is not in skills-lock.json"
+    assert lock_change_reason(lock, "b", LocalLockEntry {}) == "b has no content hash in skills-lock.json (migrated from version 1, and the installed skill was missing or did not match)"
+    assert lock_change_reason(lock, "a", LocalLockEntry { computed_hash: "x" }) == "a has changed since skills-lock.json was written"
+    assert lock_change_reason(lock, "a", LocalLockEntry { computed_hash: "h" }) == "a comes from version unknown, skills-lock.json has 1.0"
+    assert lock_change_reason(lock, "a", LocalLockEntry { computed_hash: "h", version: "1.0" }) == ""
+    assert frozen_lockfile_fault(["one", "two"]).format() == "Cannot install with --frozen-lockfile because skills-lock.json is not up to date:\n  one\n  two\nRun again with --no-frozen-lockfile to update it."
+}

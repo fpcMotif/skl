@@ -1,41 +1,619 @@
 namespace skl
 
-pub fn skill_lock_path() -> str needs { App } { "" }
+priv struct LkMutex { path: str, token: str, owner: Option<std.sys.Stat> }
 
-pub fn local_lock_path(cwd: str) -> str needs { App } { "" }
+priv const LK_GLOBAL_VERSION: u64 = 3
 
-pub fn github_token() -> str needs { World } { "" }
+priv const LK_LOCAL_VERSION: u64 = 2
 
-pub fn now_iso() -> str needs { std.sys.Clock } { "" }
+priv const LK_WAIT_NS: u64 = 10000000000
 
-pub fn read_skill_lock() -> SkillLockFile needs { World } fails { Fault } { fail plain("unported") }
+priv const LK_STALE_NS: i64 = 5000000000
 
-pub fn ordered_skill_names(lock: SkillLockFile) -> Vec<str> { [] }
+priv const LK_SHAPE: str = "expected an object with \"version\" and \"skills\""
 
-pub fn add_skills_to_lock(items: Vec<(str, SkillLockEntry)>) needs { World } fails { Fault } { fail plain("unported") }
+priv const LK_GLOBAL_FIELDS: [str; 14] = [
+    "source", "sourceType", "sourceUrl", "ref", "commit", "skillPath", "skillName", "skillFolderHash", "pluginName", "sourceBaseUrl", "wellKnownDigest", "installMode", "installedAt", "updatedAt",
+]
 
-pub fn add_skill_to_lock(name: str, entry: SkillLockEntry) needs { World } fails { Fault } { fail plain("unported") }
+priv const LK_LOCAL_FIELDS: [str; 12] = [
+    "source", "sourceUrl", "ref", "commit", "sourceType", "skillPath", "version", "via", "computedHash", "skillName", "wellKnownDigest", "installMode",
+]
 
-pub fn remove_skills_from_lock(names: Vec<str>) -> u64 needs { World } fails { Fault } { fail plain("unported") }
+pub fn skill_lock_path() -> str needs { App } {
+    let xdg = App.env("XDG_STATE_HOME")
+    if xdg.is_empty() { join3(home_dir(), ".agents", ".skill-lock.json") } else { join3(xdg, "skills", ".skill-lock.json") }
+}
 
-pub fn last_selected_agents() -> Vec<str> needs { World } fails { Fault } { fail plain("unported") }
+priv fn lk_cwd(cwd: str) -> str needs { App } { if cwd.is_empty() { App.cwd() } else { cwd.clone() } }
 
-pub fn save_selected_agents(agents: Vec<str>) needs { World } fails { Fault } { fail plain("unported") }
+pub fn local_lock_path(cwd: str) -> str needs { App } { join(lk_cwd(cwd), "skills-lock.json") }
 
-pub fn read_local_lock(cwd: str) -> LocalLockFile needs { World } fails { Fault } { fail plain("unported") }
+pub fn github_token() -> str needs { World } {
+    let token = App.env("GITHUB_TOKEN")
+    if token.is_empty() { App.env("GH_TOKEN") } else { token }
+}
 
-pub fn read_local_lock_with(cwd: str, persist_migration: bool) -> LocalLockFile needs { World } fails { Fault } { fail plain("unported") }
+pub fn now_iso() -> str needs { std.sys.Clock } {
+    let ms = std.sys.Clock.wall().ns / 1000000
+    let second = std.time.format_rfc3339(std.time.Timestamp { ns: ms / 1000 * 1000000000 })
+    let out = second[0..19].clone()
+    out.push(".")
+    std.text.push_u64_pad_start(mut out, (ms % 1000).to_u64(), 3, std.text.Char('0'))
+    out.push("Z")
+    out
+}
 
-pub fn locked_skill_state(name: str, entry: LocalLockEntry, cwd: str, dir: str) -> str needs { World } { "" }
+priv fn lk_prefixed(head: str, e: Fault) -> Fault { Fault { why: "$head: ${e.why}", tag: e.tag } }
 
-pub fn add_skills_to_local_lock(items: Vec<(str, LocalLockEntry)>, cwd: str) needs { World } fails { Fault } { fail plain("unported") }
+priv fn lk_random_hex(n: u64) -> str needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(n) catch { std.os.Errno { .. } => [] }
+    std.text.to_hex(raw)
+}
 
-pub fn add_skill_to_local_lock(name: str, entry: LocalLockEntry, cwd: str) needs { World } fails { Fault } { fail plain("unported") }
+priv fn lk_private_name(path: str, suffix: str) -> str needs { std.sys.Random } { "$path.${std.os.current_pid()}.${lk_random_hex(6)}.$suffix" }
 
-pub fn remove_skills_from_local_lock(names: Vec<str>, cwd: str) -> u64 needs { World } fails { Fault } { fail plain("unported") }
+priv fn lk_check_writable(path: str) needs { std.sys.Fs } fails { Fault } {
+    match try std.sys.Fs.open(path, .WriteOnly) {
+        .Ok(fd) => { let _ = try std.sys.Fs.close(move fd) }
+        .Err(e) => if e.kind != .NotFound { fail fault_of("open", e) }
+    }
+}
 
-pub fn remove_skill_from_local_lock(name: str, cwd: str) -> bool needs { World } fails { Fault } { fail plain("unported") }
+priv fn lk_replace(temp: str, path: str, text: str) needs { std.sys.Fs } fails { Fault } {
+    write_file(temp, text, 438)?
+    rename_path(temp, path)?
+}
 
-pub fn lock_change_reason(lock: LocalLockFile, name: str, entry: LocalLockEntry) -> str { "" }
+priv fn lk_write_atomic(path: str, text: str) needs { std.sys.Fs, std.sys.Random } fails { Fault } {
+    lk_check_writable(path)?
+    let temp = lk_private_name(path, "tmp")
+    let done = try lk_replace(temp, path, text)
+    if done is .Err(e) {
+        let _ = try remove_path(temp)
+        fail e.clone()
+    }
+}
 
-pub fn frozen_lockfile_fault(changes: Vec<str>) -> Fault { Fault {} }
+priv fn lk_has(names: [str], name: str) -> bool {
+    for n in names { if n == name { return true } }
+    false
+}
+
+priv fn lk_array_index(key: str) -> Option<u64> {
+    if key.is_empty() || key.len() > 10 || (key.len() > 1 && key.byte(0) == '0') { return .None }
+    let n: u64 = 0
+    for i in 0..key.len() {
+        if !std.text.is_ascii_digit(key.byte(i)) { return .None }
+        n = n * 10 + (key.byte(i) - '0').to_u64()
+    }
+    if n < 4294967295 { .Some(n) } else { .None }
+}
+
+priv fn lk_js_order(names: Vec<str>) -> Vec<str> {
+    let indexed: Vec<(u64, str)> = []
+    let rest: Vec<str> = []
+    for name in names { if lk_array_index(name) is .Some(n) { indexed.push((n, name.clone())) } else { rest.push(name.clone()) } }
+    if indexed.is_empty() { return rest }
+    indexed.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<str> = []
+    for pair in indexed { out.push(pair.1.clone()) }
+    out.append_move(rest)
+    out
+}
+
+priv fn lk_js_number(literal: std.json.Value) -> str {
+    let .Some(value) = literal.as_f64() else { return "null" }
+    if value == 0.0 { return "0" }
+    let shortest = ""
+    std.text.push_f64_shortest(mut shortest, if value < 0.0 { -value } else { value })
+    let (mantissa, power) = cut(shortest, "e") ?? (shortest.clone(), "0")
+    let (whole, fraction) = cut(mantissa, ".") ?? (mantissa.clone(), "")
+    let all = "$whole$fraction"
+    let kept = trim_start_byte(all, '0')
+    let point = whole.len().to_i64() + kept.len().to_i64() - all.len().to_i64() + (std.num.parse_i64(power) ?? 0)
+    let digits = trim_end_byte(kept, '0')
+    let count = digits.len().to_i64()
+    let sign = if value < 0.0 { "-" } else { "" }
+    if count <= point && point <= 21 { return "$sign$digits${std.text.repeat("0", (point - count).to_u64())}" }
+    if 0 < point && point <= 21 { return "$sign${digits[0..point.to_u64()]}.${digits[point.to_u64()..digits.len()]}" }
+    if -6 < point && point <= 0 { return "${sign}0.${std.text.repeat("0", (-point).to_u64())}$digits" }
+    let tail = if count > 1 { ".${digits[1..digits.len()]}" } else { "" }
+    "$sign${digits[0..1]}${tail}e${if point > 0 { "+" } else { "" }}${point - 1}"
+}
+
+priv fn lk_slots(v: std.json.Value) -> Map<str, u64> {
+    let slots: Map<str, u64> = Map.new()
+    if v is .Object { keys, .. } { for i in 0..keys.len() { slots.insert(keys[i].clone(), i) } }
+    slots
+}
+
+priv fn lk_js_value(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Number { .. } => .Number { value: std.json.Number { text: lk_js_number(v) } }
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(lk_js_value(items[i])) }
+            .List { items: out.items }
+        }
+        .Object { values, .. } => {
+            let slots = lk_slots(v)
+            let out_keys = lk_js_order(slots.keys())
+            let out_values: Vec<std.json.Value> = []
+            for key in out_keys { out_values.push(lk_js_value(values[slots.get(key) ?? 0])) }
+            .Object { keys: out_keys.items, values: out_values.items }
+        }
+        .Null | .Bool { .. } | .Str { .. } => v.clone()
+    }
+}
+
+priv fn lk_parse(src: [u8], tokens: bool) -> std.json.Value fails { Fault } {
+    let text = std.text.from_utf8_lossy(src)
+    let shallow = try std.json.Value.parse(text)
+    if move shallow is .Ok(v) { return v }
+    std.json.decode_value_bytes(text, 256) catch { std.json.Bad { .. } => fail lj_fault(src, tokens) }
+}
+
+priv fn lk_is_text(v: std.json.Value) -> bool { v is .Str { .. } || v is .Null }
+
+priv fn lk_kind(v: std.json.Value) -> str {
+    match v {
+        .Null => "null"
+        .Bool { .. } => "bool"
+        .Number { .. } => "number"
+        .Str { .. } => "string"
+        .List { .. } => "array"
+        .Object { .. } => "object"
+    }
+}
+
+priv fn lk_type_fault(v: std.json.Value, path: Vec<str>, go_type: str) -> Fault {
+    if path.is_empty() { return plain("json: cannot unmarshal ${lk_kind(v)} into Go value of type $go_type") }
+    let at = ""
+    for key in path { at.push(".${key.replace("~", "~0").replace("/", "~1")}") }
+    let last = path[path.len() - 1]
+    let digits = !last.is_empty()
+    for i in 0..last.len() { if !std.text.is_ascii_digit(last.byte(i)) { digits = false } }
+    plain("json: cannot unmarshal ${lk_kind(v)} into ${if digits { "" } else { "Go struct field " }}$at of type $go_type")
+}
+
+priv fn lk_check_list(v: std.json.Value, path: Vec<str>) fails { Fault } {
+    if v is .Null { return }
+    let .List { items } = v else { fail lk_type_fault(v, path, "[]string") }
+    for i in 0..items.len() {
+        if lk_is_text(items[i]) { continue }
+        let at = path.clone()
+        at.push("$i")
+        fail lk_type_fault(items[i], at, "string")
+    }
+}
+
+priv fn lk_texts(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .List { items } { for i in 0..items.len() { out.push(items[i].as_str() ?? "") } }
+    out
+}
+
+priv fn lk_int(v: std.json.Value) -> i64 fails { Fault } {
+    if v.as_i64() is .Some(n) { return n }
+    let literal = if v is .Number { value } { value.text.clone() } else { "" }
+    fail plain("json: cannot unmarshal number $literal into Go value of type int")
+}
+
+priv fn lk_read_opt(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Fault } {
+    match try std.sys.Fs.read(path) {
+        .Ok(bytes) => .Some(bytes)
+        .Err(e) => if e.kind == .NotFound { .None } else { fail fault_of(if e.kind == .IsDir { "read" } else { "open" }, e) }
+    }
+}
+
+priv fn lk_global_entry(name: str, v: std.json.Value) -> SkillLockEntry fails { Fault } {
+    if v is .Null { return SkillLockEntry {} }
+    let .Object { keys, values } = v else { fail lk_type_fault(v, [name.clone()], "skl.SkillLockEntry") }
+    for i in 0..keys.len() { if lk_has(LK_GLOBAL_FIELDS, keys[i]) && !lk_is_text(values[i]) { fail lk_type_fault(values[i], [name.clone(), keys[i].clone()], "string") } }
+    SkillLockEntry {
+        source: json_str(v, "source"), source_type: json_str(v, "sourceType"), source_url: json_str(v, "sourceUrl")
+        git_ref: json_str(v, "ref"), commit: json_str(v, "commit"), skill_path: json_str(v, "skillPath"), skill_name: json_str(v, "skillName")
+        skill_folder_hash: json_str(v, "skillFolderHash"), plugin_name: json_str(v, "pluginName"), source_base_url: json_str(v, "sourceBaseUrl")
+        well_known_digest: json_str(v, "wellKnownDigest"), install_mode: json_str(v, "installMode")
+        installed_at: json_str(v, "installedAt"), updated_at: json_str(v, "updatedAt")
+    }
+}
+
+priv fn lk_check_dismissed(v: std.json.Value) fails { Fault } {
+    if v is .Null { return }
+    if !(v is .Object { .. }) { fail lk_type_fault(v, [], "skl.DismissedPrompts") }
+    let .Some(flag) = v.get_view("findSkillsPrompt") else { return }
+    if !(flag is .Bool { .. }) && !(flag is .Null) { fail lk_type_fault(flag, ["findSkillsPrompt"], "bool") }
+}
+
+priv fn lk_global_of(src: [u8]) -> SkillLockFile fails { Fault } {
+    let raw = lk_parse(src, true)?
+    let lock = SkillLockFile { version: LK_GLOBAL_VERSION }
+    let .Some(version) = raw.get_view("version") else { fail plain(LK_SHAPE) }
+    let .Some(skills) = raw.get_view("skills") else { fail plain(LK_SHAPE) }
+    let .Some(number) = version.as_f64() else { fail plain(LK_SHAPE) }
+    let .Object { values, .. } = skills else { fail plain(LK_SHAPE) }
+    if number < 3.0 { return lock }
+    lock.version = lk_int(version)?.to_u64()
+    let slots = lk_slots(skills)
+    for name in slots.keys_view() { lock.skills.insert(name.clone(), lk_global_entry(name, values[slots.get(name) ?? 0])?) }
+    if raw.get_view("dismissed") is .Some(v) { lk_check_dismissed(v)? }
+    if raw.get_view("lastSelectedAgents") is .Some(v) {
+        lk_check_list(v, [])?
+        lock.last_selected_agents = lk_texts(v)
+    }
+    lock.raw = raw.clone()
+    lock
+}
+
+pub fn read_skill_lock() -> SkillLockFile needs { World } fails { Fault } {
+    let path = skill_lock_path()
+    let .Some(bytes) = lk_read_opt(path)? else { return SkillLockFile { version: LK_GLOBAL_VERSION } }
+    lk_global_of(bytes) catch { e => fail err_invalid_global_lock_file(path, e.why) }
+}
+
+pub fn ordered_skill_names(lock: SkillLockFile) -> Vec<str> {
+    let slots = if lock.raw.get_view("skills") is .Some(skills) { lk_slots(skills) } else { Map.new() }
+    let names: Vec<str> = []
+    let added: Vec<str> = []
+    for name in slots.keys_view() { if lock.skills.contains(name) { names.push(name.clone()) } }
+    for name in lock.skills.keys_view() { if !slots.contains(name) { added.push(name.clone()) } }
+    added.sort()
+    names.append_move(added)
+    lk_js_order(names)
+}
+
+priv fn lk_push_field(mut out: str, key: str, value: str) {
+    out.push(if out.ends_with("{") { "\n      \"" } else { ",\n      \"" })
+    out.push(key)
+    out.push("\": ")
+    push_json_text(mut out, value, .Js)
+}
+
+priv fn lk_push_some(mut out: str, key: str, value: str) { if !value.is_empty() { lk_push_field(mut out, key, value) } }
+
+priv fn lk_push_global_entry(mut out: str, e: SkillLockEntry) {
+    out.push("{")
+    lk_push_field(mut out, "source", e.source)
+    lk_push_field(mut out, "sourceType", e.source_type)
+    lk_push_field(mut out, "sourceUrl", e.source_url)
+    lk_push_some(mut out, "ref", e.git_ref)
+    lk_push_some(mut out, "commit", e.commit)
+    lk_push_some(mut out, "skillPath", e.skill_path)
+    lk_push_some(mut out, "skillName", e.skill_name)
+    lk_push_field(mut out, "skillFolderHash", e.skill_folder_hash)
+    lk_push_some(mut out, "pluginName", e.plugin_name)
+    lk_push_some(mut out, "sourceBaseUrl", e.source_base_url)
+    lk_push_some(mut out, "wellKnownDigest", e.well_known_digest)
+    lk_push_some(mut out, "installMode", e.install_mode)
+    lk_push_field(mut out, "installedAt", e.installed_at)
+    lk_push_field(mut out, "updatedAt", e.updated_at)
+    out.push("\n    }")
+}
+
+priv fn lk_push_skills(mut out: str, lock: SkillLockFile, touched: Vec<str>) {
+    if lock.skills.is_empty() {
+        out.push("{}")
+        return
+    }
+    let slots = if lock.raw.get_view("skills") is .Some(skills) { lk_slots(skills) } else { Map.new() }
+    out.push("{")
+    for name in ordered_skill_names(lock) {
+        out.push(if out.ends_with("{") { "\n    " } else { ",\n    " })
+        push_json_text(mut out, name, .Js)
+        out.push(": ")
+        if !touched.contains(name) && slots.get_view(name) is .Some(at) && lock.raw.get_view("skills") is .Some(skills) {
+            if skills is .Object { values, .. } { push_json_value(mut out, lk_js_value(values[at]), .Js, "  ", 2) }
+        } else if lock.skills.get_view(name) is .Some(entry) { lk_push_global_entry(mut out, entry) }
+    }
+    out.push("\n  }")
+}
+
+priv fn lk_global_keys(raw: std.json.Value, agents: bool) -> Vec<str> {
+    let keys = lk_slots(raw).keys()
+    for key in ["version", "skills", "dismissed", "lastSelectedAgents"] { if !keys.contains(key) && (key != "dismissed" || raw is .Null) { keys.push(key.clone()) } }
+    let kept: Vec<str> = []
+    for key in keys {
+        if key == "lastSelectedAgents" && !agents { continue }
+        if key == "dismissed" && raw.get_view(key) is .Some(v) && v is .Null { continue }
+        kept.push(key.clone())
+    }
+    lk_js_order(kept)
+}
+
+priv fn lk_global_text(lock: SkillLockFile, touched: Vec<str>, agents: bool) -> str {
+    let out = "{"
+    for key in lk_global_keys(lock.raw, agents) {
+        out.push(if out.len() == 1 { "\n  " } else { ",\n  " })
+        push_json_text(mut out, key, .Js)
+        out.push(": ")
+        if key == "version" { out.push("${lock.version}") }
+        else if key == "skills" { lk_push_skills(mut out, lock, touched) }
+        else if key == "lastSelectedAgents" { push_json_value(mut out, jstrs(lock.last_selected_agents), .Js, "  ", 1) }
+        else if lock.raw.get_view(key) is .Some(v) { push_json_value(mut out, lk_js_value(v), .Js, "  ", 1) }
+        else { out.push("{}") }
+    }
+    out.push("\n}")
+    out
+}
+
+priv fn lk_has_agents(lock: SkillLockFile) -> bool { lock.raw.get_view("lastSelectedAgents") is .Some(v) && !(v is .Null) }
+
+priv fn lk_write_global(lock: SkillLockFile, touched: Vec<str>, agents: bool) needs { World } fails { Fault } {
+    let path = skill_lock_path()
+    let dir = dir_name(path)
+    mkdir_all(dir) catch { e => fail lk_prefixed("create lock directory $dir", e) }
+    let target = if path_exists(path) { eval_symlinks(path) ?? path.clone() } else { path.clone() }
+    lk_write_atomic(target, lk_global_text(lock, touched, agents)) catch { e => fail lk_prefixed("write global skill lock $path", e) }
+}
+
+pub fn add_skills_to_lock(items: Vec<(str, SkillLockEntry)>) needs { World } fails { Fault } {
+    if items.is_empty() { return }
+    let lock = read_skill_lock()?
+    let now = now_iso()
+    let touched: Vec<str> = []
+    for item in items {
+        let entry = item.1.clone()
+        let before = if lock.skills.get_view(item.0) is .Some(old) { old.installed_at.clone() } else { "" }
+        entry.installed_at = non_empty(before, non_empty(entry.installed_at, now))
+        entry.updated_at = now.clone()
+        lock.skills.insert(item.0.clone(), entry)
+        touched.push(item.0.clone())
+    }
+    lk_write_global(lock, touched, lk_has_agents(lock))?
+}
+
+pub fn add_skill_to_lock(name: str, entry: SkillLockEntry) needs { World } fails { Fault } { add_skills_to_lock([(name.clone(), entry.clone())])? }
+
+pub fn remove_skills_from_lock(names: Vec<str>) -> u64 needs { World } fails { Fault } {
+    if names.is_empty() { return 0 }
+    let lock = read_skill_lock()?
+    let removed: u64 = 0
+    for name in names { if lock.skills.shift_remove(name) is .Some(_) { removed += 1 } }
+    if removed > 0 { lk_write_global(lock, [], lk_has_agents(lock))? }
+    removed
+}
+
+pub fn last_selected_agents() -> Vec<str> needs { World } fails { Fault } { read_skill_lock()?.last_selected_agents }
+
+pub fn save_selected_agents(agents: Vec<str>) needs { World } fails { Fault } {
+    match try read_skill_lock() {
+        .Ok(found) => {
+            let lock = found.clone()
+            lock.last_selected_agents = agents.clone()
+            lk_write_global(lock, [], true)?
+        }
+        .Err(e) => {
+            if !e.is_code("INVALID_GLOBAL_LOCK") { fail e.clone() }
+            let c = ansi()
+            errln("${c.yellow}Warning: ${e.format()}${c.reset}")
+        }
+    }
+}
+
+priv fn lk_is_local_field(key: str) -> bool {
+    for name in LK_LOCAL_FIELDS { if std.text.eq_ignore_ascii_case(name, key) { return true } }
+    false
+}
+
+priv fn lk_fold_str(v: std.json.Value, name: str) -> str {
+    let out = ""
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() { if std.text.eq_ignore_ascii_case(keys[i], name) && values[i].as_str() is .Some(text) { out = text } }
+    }
+    out
+}
+
+priv fn lk_local_source(kind: str, source: str, dir: str) -> str {
+    if kind == "local" && !source.is_empty() && !is_abs(source) { join(dir, source) } else { source.clone() }
+}
+
+priv fn lk_local_entry(name: str, v: std.json.Value, dir: str) -> LocalLockEntry fails { Fault } {
+    if v is .Null { return LocalLockEntry {} }
+    let .Object { keys, values } = v else { fail lk_type_fault(v, [name.clone()], "skl.LocalSkillLockEntry") }
+    let subagents: Vec<str> = []
+    for i in 0..keys.len() {
+        if lk_is_local_field(keys[i]) && !lk_is_text(values[i]) { fail lk_type_fault(values[i], [name.clone(), keys[i].clone()], "string") }
+        if !std.text.eq_ignore_ascii_case(keys[i], "subagents") { continue }
+        lk_check_list(values[i], [name.clone(), keys[i].clone()])?
+        subagents = lk_texts(values[i])
+    }
+    let source_type = lk_fold_str(v, "sourceType")
+    LocalLockEntry {
+        source: lk_local_source(source_type, lk_fold_str(v, "source"), dir), source_url: lk_fold_str(v, "sourceUrl")
+        git_ref: lk_fold_str(v, "ref"), commit: lk_fold_str(v, "commit"), source_type, skill_path: lk_fold_str(v, "skillPath")
+        version: lk_fold_str(v, "version"), via: lk_fold_str(v, "via"), computed_hash: lk_fold_str(v, "computedHash")
+        skill_name: lk_fold_str(v, "skillName"), subagents, well_known_digest: lk_fold_str(v, "wellKnownDigest"), install_mode: lk_fold_str(v, "installMode")
+    }
+}
+
+priv fn lk_is_whole(v: std.json.Value) -> bool {
+    let .Some(n) = v.as_f64() else { return false }
+    n.floor() == n && n >= -9223372036854775808.0 && n <= 9223372036854775808.0
+}
+
+priv fn lk_local_of(src: [u8], dir: str) -> (i64, Vec<(str, LocalLockEntry)>) fails { Fault } {
+    let raw = lk_parse(src, false)?
+    if !(raw is .Object { .. }) && !(raw is .Null) { fail lk_type_fault(raw, [], "map[string]jsontext.Value") }
+    let .Some(version) = raw.get_view("version") else { fail plain(LK_SHAPE) }
+    let .Some(skills) = raw.get_view("skills") else { fail plain(LK_SHAPE) }
+    if !lk_is_whole(version) { fail plain("expected numeric \"version\"") }
+    let .Object { keys, values } = skills else { fail plain(LK_SHAPE) }
+    let number = lk_int(version)?
+    let items: Vec<(str, LocalLockEntry)> = []
+    for i in 0..keys.len() { items.push((keys[i].clone(), lk_local_entry(keys[i], values[i], dir)?)) }
+    if number != 1 && number != 2 { fail plain("unsupported lock version $number (expected 2)") }
+    (number, items)
+}
+
+priv fn lk_migrated_hash(dir: str, v1_hash: str) -> str needs { World } {
+    if v1_hash.is_empty() || !path_exists(join(dir, "SKILL.md")) { return "" }
+    if (legacy_folder_hash(dir) ?? "") != v1_hash { return "" }
+    skill_folder_hash(dir) ?? ""
+}
+
+pub fn read_local_lock(cwd: str) -> LocalLockFile needs { World } fails { Fault } { read_local_lock_with(cwd, false)? }
+
+pub fn read_local_lock_with(cwd: str, persist_migration: bool) -> LocalLockFile needs { World } fails { Fault } {
+    let dir = lk_cwd(cwd)
+    let path = local_lock_path(dir)
+    let .Some(bytes) = lk_read_opt(path)? else { return LocalLockFile { version: LK_LOCAL_VERSION } }
+    let (version, items) = lk_local_of(bytes, dir) catch { e => fail Fault { why: "SKILLS_INVALID_LOCAL_LOCK: Invalid $path: ${e.why}", tag: .InvalidLocalLock } }
+    if version == 1 {
+        let hashes = std.tasks.par_map_dynamic(items, 1) { item => lk_migrated_hash(canonical_path(item.0, false, dir), item.1.computed_hash) }
+        for i in 0..items.len() { items[i].1.computed_hash = hashes[i].clone() }
+    }
+    let lock = LocalLockFile { version: LK_LOCAL_VERSION }
+    for item in items { lock.skills.insert(item.0.clone(), item.1.clone()) }
+    if version == 1 && persist_migration { let _ = try lk_with_mutex(dir) { try lk_write_local(lock.skills, dir) } }
+    lock
+}
+
+pub fn locked_skill_state(name: str, entry: LocalLockEntry, cwd: str, dir: str) -> str needs { World } {
+    let at = if dir.is_empty() { canonical_path(name, false, lk_cwd(cwd)) } else { dir.clone() }
+    if !path_exists(join(at, "SKILL.md")) { return "missing" }
+    if entry.computed_hash.is_empty() { return "modified" }
+    if (skill_folder_hash(at) ?? "") == entry.computed_hash { "tracked" } else { "modified" }
+}
+
+priv fn lk_portable_source(source: str, dir: str) -> str needs { App } {
+    let base = abs_path(dir)
+    let target = if is_abs(source) { clean(source) } else { join(base, source) }
+    let .Some(rel) = rel_path(base, target) else { return target }
+    if rel == "." || rel == ".." || rel.starts_with("../") { rel } else { "./$rel" }
+}
+
+priv fn lk_push_local_entry(mut out: str, e: LocalLockEntry, dir: str) needs { App } {
+    out.push("{")
+    lk_push_field(mut out, "source", if e.source_type == "local" && !e.source.is_empty() { lk_portable_source(e.source, dir) } else { e.source.clone() })
+    lk_push_some(mut out, "sourceUrl", e.source_url)
+    lk_push_some(mut out, "ref", e.git_ref)
+    lk_push_some(mut out, "commit", e.commit)
+    lk_push_field(mut out, "sourceType", e.source_type)
+    lk_push_some(mut out, "skillPath", e.skill_path)
+    lk_push_some(mut out, "version", e.version)
+    lk_push_some(mut out, "via", e.via)
+    lk_push_field(mut out, "computedHash", e.computed_hash)
+    lk_push_some(mut out, "skillName", e.skill_name)
+    if !e.subagents.is_empty() {
+        out.push(",\n      \"subagents\": ")
+        push_json_value(mut out, jstrs(e.subagents), .Js, "  ", 3)
+    }
+    lk_push_some(mut out, "wellKnownDigest", e.well_known_digest)
+    lk_push_some(mut out, "installMode", e.install_mode)
+    out.push("\n    }")
+}
+
+priv fn lk_local_text(skills: Map<str, LocalLockEntry>, dir: str) -> str needs { App } {
+    let names = skills.keys()
+    names.sort()
+    let out = "{\n  \"version\": $LK_LOCAL_VERSION,\n  \"skills\": {"
+    for name in lk_js_order(names) {
+        out.push(if out.ends_with("{") { "\n    " } else { ",\n    " })
+        push_json_text(mut out, name, .Js)
+        out.push(": ")
+        if skills.get_view(name) is .Some(entry) { lk_push_local_entry(mut out, entry, dir) }
+    }
+    out.push(if names.is_empty() { "}\n}\n" } else { "\n  }\n}\n" })
+    out
+}
+
+priv fn lk_write_local(skills: Map<str, LocalLockEntry>, dir: str) needs { World } fails { Fault } {
+    let path = local_lock_path(dir)
+    lk_write_atomic(path, lk_local_text(skills, dir)) catch { e => fail lk_prefixed("write local lock $path", e) }
+}
+
+priv fn lk_same_file(a: std.sys.Stat, b: std.sys.Stat) -> bool { a.file_id() is .Some(x) && b.file_id() is .Some(y) && x == y }
+
+priv fn lk_break_stale(path: str, stale: std.sys.Stat) needs { std.sys.Fs, std.sys.Random } {
+    let seen = read_opt(path) ?? ""
+    let claimed = lk_private_name(path, "stale")
+    let taken = try rename_path(path, claimed)
+    if taken is .Err(_) { return }
+    if follow_stat(claimed) is .Some(moved) {
+        if !lk_same_file(moved, stale) || moved.modified != stale.modified || (read_opt(claimed) ?? "") != seen {
+            let _ = try std.sys.Fs.link_os(std.path.OsPath.from_str(claimed), std.path.OsPath.from_str(path))
+        }
+    }
+    let _ = try remove_path(claimed)
+}
+
+priv fn lk_try_mutex(path: str, token: str) -> LkMutex needs { std.sys.Fs } fails { Fault } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 438) catch { e => fail fault_of("open", e) }
+    let _ = try std.sys.Fs.write_all(fd, token)
+    let owner = try std.sys.Fs.stat_fd(fd)
+    let _ = try std.sys.Fs.close(move fd)
+    LkMutex { path: path.clone(), token: token.clone(), owner: if owner is .Ok(st) { .Some(st) } else { .None } }
+}
+
+priv fn lk_acquire(path: str) -> LkMutex needs { World } fails { Fault } {
+    let dir = dir_name(path)
+    mkdir_all(dir) catch { e => fail lk_prefixed("create directory $dir", e) }
+    let deadline = std.sys.Clock.now() + LK_WAIT_NS
+    let token = "${std.os.current_pid()}:${lk_random_hex(8)}"
+    loop {
+        match try lk_try_mutex(path, token) {
+            .Ok(mutex) => return mutex
+            .Err(e) => if e.tag != .Exist { fail e.clone() }
+        }
+        if std.sys.Clock.now() >= deadline { fail err_local_lock_busy(path) }
+        if follow_stat(path) is .Some(st) && std.sys.Clock.wall().ns - st.modified.ns > LK_STALE_NS {
+            lk_break_stale(path, st)
+            continue
+        }
+        let raw = std.sys.Random.bytes(1) catch { std.os.Errno { .. } => [] }
+        std.sys.Clock.sleep(std.time.millis(if raw.is_empty() { 10 } else { 10 + (raw[0] % 15).to_i64() }))
+    }
+}
+
+priv fn lk_release(mutex: LkMutex) needs { std.sys.Fs } {
+    let ours = if mutex.owner is .Some(owner) { follow_stat(mutex.path) is .Some(st) && lk_same_file(st, owner) && read_opt(mutex.path) is .Some(text) && text == mutex.token } else { true }
+    if ours { let _ = try remove_path(mutex.path) }
+}
+
+priv fn lk_with_mutex<T>(dir: str, work: || -> Result<T, Fault>) -> T needs { World } fails { Fault } {
+    let mutex = lk_acquire("${abs_path(local_lock_path(dir))}.lock")?
+    let done = work()
+    lk_release(mutex)
+    done?
+}
+
+priv fn lk_edit_held(dir: str, items: Vec<(str, LocalLockEntry)>, gone: Vec<str>) -> u64 needs { World } fails { Fault } {
+    let lock = read_local_lock(dir)?
+    let removed: u64 = 0
+    for name in gone { if lock.skills.shift_remove(name) is .Some(_) { removed += 1 } }
+    for item in items { lock.skills.insert(item.0.clone(), item.1.clone()) }
+    if removed > 0 || !items.is_empty() { lk_write_local(lock.skills, dir)? }
+    removed
+}
+
+priv fn lk_edit_local(cwd: str, items: Vec<(str, LocalLockEntry)>, gone: Vec<str>) -> u64 needs { World } fails { Fault } {
+    let dir = lk_cwd(cwd)
+    lk_with_mutex(dir) { try lk_edit_held(dir, items, gone) }?
+}
+
+pub fn add_skills_to_local_lock(items: Vec<(str, LocalLockEntry)>, cwd: str) needs { World } fails { Fault } {
+    if !items.is_empty() { let _ = lk_edit_local(cwd, items, [])? }
+}
+
+pub fn add_skill_to_local_lock(name: str, entry: LocalLockEntry, cwd: str) needs { World } fails { Fault } { add_skills_to_local_lock([(name.clone(), entry.clone())], cwd)? }
+
+pub fn remove_skills_from_local_lock(names: Vec<str>, cwd: str) -> u64 needs { World } fails { Fault } { if names.is_empty() { 0 } else { lk_edit_local(cwd, [], names)? } }
+
+pub fn remove_skill_from_local_lock(name: str, cwd: str) -> bool needs { World } fails { Fault } { remove_skills_from_local_lock([name.clone()], cwd)? > 0 }
+
+pub fn lock_change_reason(lock: LocalLockFile, name: str, entry: LocalLockEntry) -> str {
+    let .Some(locked) = lock.skills.get_view(name) else { return "$name is not in skills-lock.json" }
+    if locked.computed_hash.is_empty() { return "$name has no content hash in skills-lock.json (migrated from version 1, and the installed skill was missing or did not match)" }
+    if locked.computed_hash != entry.computed_hash { return "$name has changed since skills-lock.json was written" }
+    if locked.version == entry.version { return "" }
+    "$name comes from version ${non_empty(entry.version, "unknown")}, skills-lock.json has ${non_empty(locked.version, "unknown")}"
+}
+
+pub fn frozen_lockfile_fault(changes: Vec<str>) -> Fault {
+    let text = "Cannot install with --frozen-lockfile because skills-lock.json is not up to date:\n"
+    for change in changes { text.push("  $change\n") }
+    text.push("Run again with --no-frozen-lockfile to update it.")
+    plain(text)
+}

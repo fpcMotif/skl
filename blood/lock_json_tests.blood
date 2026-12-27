@@ -1,0 +1,27 @@
+namespace skl
+
+priv fn ljt_both(text: str) -> (str, str) { (lj_fault(text, true).why, lj_fault(text, false).why) }
+
+test "truncated documents report the Go end errors" {
+    assert ljt_both("") == ("EOF", "unexpected end of JSON input")
+    assert ljt_both("{") == ("unexpected end of JSON input", "unexpected end of JSON input")
+    assert ljt_both("{\"a\"") == ("EOF", "unexpected end of JSON input")
+    assert ljt_both("{\"a\":tr") == ("unexpected EOF", "unexpected end of JSON input")
+}
+
+test "misplaced characters are named as Go names them" {
+    assert ljt_both("{\"a\":1,}") == ("invalid character ',' looking for beginning of value", "invalid character '}' looking for beginning of object key string")
+    assert ljt_both("{\"a\" 1}") == ("invalid character '1' after object key", "invalid character '1' after object key")
+    assert ljt_both("[1 2]") == ("invalid character '2' after array element", "invalid character '2' after array element")
+    assert ljt_both("<<<<<<< HEAD") == ("invalid character '<' looking for beginning of value", "invalid character '<' looking for beginning of value")
+    assert ljt_both("{} x") == ("invalid JSON: unexpected data after top-level value", "invalid character 'x' after top-level value")
+    assert ljt_both("{1:2}") == ("object member name must be a string", "invalid character '1' looking for beginning of object key string")
+    assert ljt_both("nulx").1 == "invalid character 'x' in literal null (expecting 'l')"
+    assert ljt_both("-x").1 == "invalid character 'x' in numeric literal"
+}
+
+test "string faults quote the bad byte or escape" {
+    assert ljt_both("\"a\nb\"").1 == "invalid character '\\n' in string"
+    assert ljt_both("\"\\x\"").1 == "invalid escape sequence `\\x` in string"
+    assert ljt_both("\"\\ \"").1 == "invalid escape sequence \"\\\\ \" in string"
+}
