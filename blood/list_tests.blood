@@ -1,0 +1,175 @@
+namespace skl
+
+priv fn lst_row(name: str, path: str, agents: Vec<str>) -> LsRow {
+    LsRow { skill: InstalledSkill { name: name.clone(), canonical_path: path.clone(), scope: "project", agents: agents.clone() } }
+}
+
+priv fn lst_locks(entries: Vec<(str, LsLock)>) -> LsLocks {
+    let locks = LsLocks {}
+    for e in entries {
+        locks.by_key.insert(e.0.clone(), e.1.clone())
+        locks.keys.push(e.0.clone())
+        locks.by_folder.insert(sanitize_name(e.0), e.0.clone())
+    }
+    locks
+}
+
+test "list flags parse like upstream" {
+    let (opts, errors) = ls_options(["-g", "--json", "-a", "claude-code, codex", "--agent=eve", "--bogus"], "/w")
+    assert errors.is_empty() && opts.global && opts.json && opts.cwd == "/w" && opts.agents == ["claude-code", "codex", "eve"]
+    assert !ls_options(["-g", "-p"], "").0.global && ls_options(["-p", "-g"], "").0.global
+    assert ls_options(["-a"], "").1.len() == 1
+    assert split_agent_list(" a ,, b,") == ["a", "b"]
+    assert invalid_agent_names(["codex", "nope"]) == ["nope"]
+}
+
+test "legacy folder names keep case-folded text without separators" {
+    assert ls_legacy_name("My \t Skill!") == "my-skill!"
+    assert ls_legacy_name("a/b\\c:d") == "abcd"
+    assert ls_legacy_name("clean") == "clean"
+}
+
+test "long agent lists are cut and plugin names become titles" {
+    assert ls_name_list(["a", "b", "c", "d", "e", "f", "g"]) == "a, b, c, d, e +2 more"
+    assert ls_name_list(["a", "b"]) == "a, b"
+    assert ls_title("my-plugin") == "My Plugin" && ls_title("a--b") == "A  B"
+    assert agent_display_names(["universal", "claude-code", "nope"]) == ["Claude Code", agent_display("nope")]
+}
+
+test "paths are shortened on whole segments only" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("inst")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]), std.sys.Stdio.Capture } {
+            let home = join(root, "home")
+            let work = join(root, "work")
+            assert shorten_path(join(home, "x"), work) == "~/x" && shorten_path(home, work) == "~"
+            assert shorten_path(join(work, "y"), work) == "./y" && shorten_path(work, work) == "."
+            assert shorten_path("${work}er/y", work) == "${work}er/y"
+        }
+        remove_all(root)?
+    }
+}
+
+test "text output shows status, source and missing skills" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("inst")
+        provide { App.Live(test_boot(root, [("NO_COLOR", "1")])), Http.Fake([]), std.sys.Stdio.Capture } {
+            let work = join(root, "work")
+            let alpha = lst_row("alpha", join(work, ".agents/skills/alpha"), ["codex", "claude-code"])
+            alpha.lock = .Some(LsLock { source: "o/\nr\u{1b}[31m", skill_name: "was" })
+            alpha.status = "modified"
+            let locks = lst_locks([("gone", LsLock { source: "g/g" })])
+            let shown = ls_text([alpha, lst_row("b", "/x", [])], ["gone"], locks, false, work)
+            let lines: Vec<str> = [
+                "Project Skills"
+                ""
+                "alpha ./.agents/skills/alpha"
+                "  Agents: Codex, Claude Code  Source: o/ r (renamed from was)  modified (differs from the lock)"
+                "b     /x                    "
+                "  Agents: not linked  Source: untracked"
+                ""
+                "Missing (in the lock file, not on disk)"
+                "  gone  Source: g/g"
+                ""
+                ""
+            ]
+            assert shown == std.text.join(lines, "\n")
+            assert ls_text([], [], locks, false, work) == "No project skills found.\nTry listing global skills with -g\n"
+            assert ls_text([], [], locks, true, work) == "No global skills found.\nTry listing project skills without -g\n"
+        }
+        remove_all(root)?
+    }
+}
+
+test "plugin groups print before the general group" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("inst")
+        provide { App.Live(test_boot(root, [("NO_COLOR", "1")])), Http.Fake([]), std.sys.Stdio.Capture } {
+            let a = lst_row("a", "/a", ["codex"])
+            a.lock = .Some(LsLock { source: "s", plugin_name: "my-plugin" })
+            let shown = ls_text([lst_row("b", "/b", ["codex"]), a], [], LsLocks {}, true, "/w")
+            assert shown == "Global Skills\n\nMy Plugin\n  a /a\n    Agents: Codex  Source: s\n\nGeneral\n  b /b\n    Agents: Codex  Source: untracked\n\n"
+        }
+        remove_all(root)?
+    }
+}
+
+test "installed folders are matched by name, link target and case" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("inst")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]), std.sys.Stdio.Capture } {
+            let canonical = join(root, "work/.agents/skills")
+            let claude = join(root, "work/.claude/skills")
+            for d in ["one", "Two Words"] { mkdir_all(join(canonical, d))? }
+            mkdir_all(claude)?
+            make_symlink("../../.agents/skills/one", join(claude, "one"))?
+            make_symlink("gone", join(claude, "dangling"))?
+            mkdir_all(join(claude, "two-words"))?
+            write_text_file(join(canonical, "note"), "x")?
+            let s = ls_scan([(canonical, ""), (claude, "claude-code"), (join(root, "none"), "eve")])
+            assert s.slots.len() == 3 && !s.dirs[2].exists
+            assert s.dirs[1].entries[s.dirs[1].by_name.get("one") ?? 9].slot == s.dirs[0].entries[s.dirs[0].by_name.get("one") ?? 9].slot
+            assert ls_has_skill(s.dirs[1], "one", "one") && ls_has_skill(s.dirs[1], "Two Words", "Two Words")
+            assert !ls_entry_exists(s.dirs[1], "dangling") && !ls_entry_exists(s.dirs[1], "missing") && !ls_entry_exists(s.dirs[1], "")
+            assert ls_entry_exists(s.dirs[1], "ONE") == ls_folds_case()
+            assert !ls_has_skill(s.dirs[2], "one", "one")
+        }
+        remove_all(root)?
+    }
+}
+
+test "requested agents limit the agents that are checked" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("inst")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]), std.sys.Stdio.Capture } {
+            mkdir_all(join(root, "home/.claude"))?
+            let work = join(root, "work")
+            let all = ls_agents([], work)
+            assert all.filter.is_empty() && all.check.contains("claude-code")
+            let some = ls_agents(["windsurf", "codex", "nope", "universal"], work)
+            assert some.filter == ["windsurf", "codex", "universal"]
+            assert some.check.contains("codex") && !some.check.contains("windsurf") && !some.check.contains("claude-code")
+            let seen: Map<str, u64> = Map.new()
+            mkdir_all(join(work, ".windsurf/skills"))?
+            let scopes = ls_scopes(some, false, work, join(work, ".agents/skills"), mut seen)
+            assert scopes == [(join(work, ".agents/skills"), ""), (join(work, ".windsurf/skills"), "windsurf")]
+        }
+        remove_all(root)?
+    }
+}
+
+test "bad arguments stop list before it reads anything" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("inst")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]), std.sys.Stdio.Capture } {
+            assert run_list(["-a", "nope"], join(root, "work")) == 1
+            assert std.sys.Stdio.Capture.stdout_text()? == "${err_invalid_agents(["nope"], sorted_agent_keys()).format()}\n"
+            assert run_list(["-a"], join(root, "work")) == 1
+            assert !std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        }
+        remove_all(root)?
+    }
+}
+
+test "json output keeps the upstream fields and nulls" {
+    let row = lst_row("a<b", "/p/a", ["codex"])
+    row.lock = .Some(LsLock { source: "", source_type: "", source_url: "u" })
+    row.status = "tracked"
+    let locks = lst_locks([("gone", LsLock { source: "g", source_type: "github", skill_name: "was" })])
+    let shown = ls_json([row], ["gone"], locks, "project")
+    let v = std.json.Value.parse(shown)?
+    assert v.len() == 2 && shown.starts_with("[\n  {\n    \"name\": \"a\\u${"003cb"}\",\n    \"path\": \"/p/a\",\n    \"scope\": \"project\",\n    \"agents\": [\n      \"Codex\"\n    ],\n    \"source\": \"\",\n    \"sourceUrl\": \"u\",\n    \"sourceType\": \"\",\n    \"renamedFrom\": null,\n    \"status\": \"tracked\"\n  },")
+    assert shown.ends_with("\"path\": null,\n    \"scope\": \"project\",\n    \"agents\": [],\n    \"source\": \"g\",\n    \"sourceUrl\": null,\n    \"sourceType\": \"github\",\n    \"renamedFrom\": \"was\",\n    \"status\": \"missing\"\n  }\n]")
+    assert ls_json([], [], locks, "project") == "[]"
+}
+
+test "locks are found by exact and by folder name" {
+    let locks = lst_locks([("My-Skill", LsLock { source: "first" }), ("my-skill", LsLock { source: "second" })])
+    let exact = ls_find_lock(locks, "My-Skill")
+    let folded = ls_find_lock(locks, "My Skill")
+    assert exact is .Some(a) && a.source == "first"
+    assert folded is .Some(b) && b.source == "second"
+    assert ls_find_lock(locks, "other").is_none()
+    assert ls_missing([lst_row("MY SKILL", "/x", [])], locks).is_empty()
+    assert ls_missing([], locks) == ["My-Skill", "my-skill"]
+}

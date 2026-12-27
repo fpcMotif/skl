@@ -1,47 +1,316 @@
 namespace skl
 
-pub fn is_path_safe(base: str, target: str) -> bool { false }
+const SKIP_MISSING_AGENT_DIR: str = "missing-agent-project-directory"
 
-pub fn paths_overlap(a: str, b: str) -> bool needs { World } { false }
+pub fn is_path_safe(base: str, target: str) -> bool { is_within(base, target) }
 
-pub fn agent_root_segment(skills_dir: str) -> str { "" }
+priv fn in_overlap(a: str, b: str) -> bool { is_within(a, b) || is_within(b, a) }
 
-pub fn should_skip_project_agent_dir(agent: str, global: bool, cwd: str, create_missing: bool, mut batch: InstallBatch) -> bool needs { World } { false }
+priv fn in_eval(mut batch: InstallBatch, dir: str) -> Option<str> needs { World } {
+    if batch.eval_dirs.get_view(dir) is .Some(hit) { return .Some(hit.to_owned()) }
+    let .Some(real) = in_real(dir) else { return .None }
+    batch.eval_dirs.insert(dir.clone(), real.clone())
+    .Some(real)
+}
 
-pub fn install_cwd(cwd: str) -> str needs { App } { "" }
+priv fn in_through_links(mut batch: InstallBatch, p: str) -> str needs { World } {
+    let at = p.clone()
+    loop {
+        if in_eval(mut batch, at) is .Some(real) { return join(real, p[at.len()..p.len()].clone()) }
+        let up = dir_name(at)
+        if up == at { return p.clone() }
+        at = up
+    }
+}
 
-pub fn new_install_batch(global: bool, cwd: str, canonical_base: str, root_seed: Map<str, bool>) -> InstallBatch needs { World } { InstallBatch {} }
+priv fn in_through_parent(mut batch: InstallBatch, p: str) -> str needs { World } {
+    let up = dir_name(p)
+    if up == p { return p.clone() }
+    join(in_through_links(mut batch, up), base_name(p))
+}
 
-pub fn agent_base_dir_with_canonical(agent: str, global: bool, cwd: str, eve_subagent: str, canonical_base: str) -> str needs { World } { "" }
+pub fn paths_overlap(a: str, b: str) -> bool needs { World } {
+    let x = abs_path(a)
+    let y = abs_path(b)
+    if in_overlap(x, y) { return true }
+    let batch = InstallBatch {}
+    in_overlap(in_through_parent(mut batch, x), in_through_parent(mut batch, y))
+}
 
-pub fn agent_base_dir(agent: str, global: bool, cwd: str, eve_subagent: str) -> str needs { World } { "" }
+pub fn agent_root_segment(skills_dir: str) -> str {
+    if cut(skills_dir, "/") is .Some(kv) { kv.0.clone() } else { skills_dir.clone() }
+}
 
-pub fn install_path(name: str, agent: str, global: bool, cwd: str) -> str needs { World } { "" }
+priv fn in_optional_root(agent: str) -> Option<str> {
+    let .Some(i) = agent_index(agent) else { return .None }
+    if AGENTS[i].dir == ".agents/skills" || AGENTS[i].create_by_default { return .None }
+    .Some(agent_root_segment(AGENTS[i].dir))
+}
 
-pub fn canonical_path(name: str, global: bool, cwd: str) -> str needs { World } { "" }
+pub fn should_skip_project_agent_dir(agent: str, global: bool, cwd: str, create_missing: bool, mut batch: InstallBatch) -> bool needs { World } {
+    if global || create_missing { return false }
+    let .Some(root) = in_optional_root(agent) else { return false }
+    if batch.root_exists.get_view(root) is .Some(known) { return !known }
+    let exists = path_exists(join(cwd, root))
+    batch.root_exists.insert(root, exists)
+    !exists
+}
 
-pub fn is_skill_installed(name: str, agent: str, global: bool, cwd: str, eve_subagent: str) -> bool needs { World } { false }
+pub fn install_cwd(cwd: str) -> str needs { App } { if cwd.is_empty() { App.cwd() } else { cwd.clone() } }
 
-pub fn find_category_dir_skills(target: str) -> Vec<str> needs { World } { [] }
+pub fn new_install_batch(global: bool, cwd: str, canonical_base: str, root_seed: Map<str, bool>) -> InstallBatch needs { World } {
+    let at = install_cwd(cwd)
+    let base = if canonical_base.is_empty() { canonical_skills_dir(global, at) } else { canonical_base.clone() }
+    InstallBatch { cwd: at.clone(), abs_cwd: abs_path(at), global, canonical_base: base, root_exists: root_seed.clone() }
+}
 
-pub fn copy_skill_directory(src: str, dest: str, agent: str, verbose: bool) needs { World } fails { Fault } { fail plain("unported") }
+priv fn in_forget_root(mut batch: InstallBatch, agent: str) {
+    let _ = batch.root_exists.remove(agent_root_segment(agent_dir(agent)))
+}
 
-pub fn install_skill_for_agent(skill: Skill, agent: str, opts: InstallOptions) -> InstallResult needs { World } { InstallResult {} }
+priv fn in_mark_created(mut batch: InstallBatch, p: str) {
+    if batch.global || !is_strictly_within(batch.abs_cwd, p) { return }
+    let rest = trim_start_byte(p[batch.abs_cwd.len()..p.len()].clone(), '/')
+    let root = agent_root_segment(rest)
+    if root != rest { batch.root_exists.insert(root, true) } else { let _ = batch.root_exists.remove(root) }
+}
 
-pub fn install_skill_with_batch(skill: Skill, agent: str, opts: InstallOptions, mut batch: InstallBatch) -> InstallResult needs { World } { InstallResult {} }
+priv fn in_reads_canonical(agent: str, global: bool) -> bool {
+    if global { reads_canonical_globally(agent) } else { is_universal_agent(agent) }
+}
 
-pub fn set_installed_skill_name(path: str, name: str) needs { World } fails { Fault } { fail plain("unported") }
+pub fn agent_base_dir_with_canonical(agent: str, global: bool, cwd: str, eve_subagent: str, canonical_base: str) -> str needs { World } {
+    if in_reads_canonical(agent, global) { canonical_base.clone() } else { in_native_base(agent, global, cwd, eve_subagent) }
+}
 
-pub fn probe_project_agent_roots(targets: Vec<InstallTarget>, global: bool, cwd: str) -> Map<str, bool> needs { World } { Map.new() }
+priv fn in_native_base(agent: str, global: bool, cwd: str, eve_subagent: str) -> str needs { World } {
+    if agent == "eve" && !eve_subagent.is_empty() { return eve_subagent_skills_dir(eve_subagent, install_cwd(cwd)) }
+    if !is_agent(agent) { return "" }
+    if !global { return join(install_cwd(cwd), agent_dir(agent)) }
+    if !agent_has_global(agent) { return join(home_dir(), agent_dir(agent)) }
+    resolve_path(agent_global_dir(agent), cwd)
+}
 
-pub fn agent_label(agent: str) -> str { "" }
+pub fn agent_base_dir(agent: str, global: bool, cwd: str, eve_subagent: str) -> str needs { World } {
+    if in_reads_canonical(agent, global) { canonical_skills_dir(global, cwd) } else { in_native_base(agent, global, cwd, eve_subagent) }
+}
 
-pub fn build_install_targets(agents: Vec<str>, eve_subagents: Vec<str>) -> Vec<InstallTarget> { [] }
+pub fn install_path(name: str, agent: str, global: bool, cwd: str) -> str needs { World } {
+    join(agent_base_dir(agent, global, cwd, ""), sanitize_name(name))
+}
 
-pub fn default_install_mode(targets: Vec<InstallTarget>) -> InstallMode { .Unset }
+pub fn canonical_path(name: str, global: bool, cwd: str) -> str needs { World } {
+    join(canonical_skills_dir(global, cwd), sanitize_name(name))
+}
 
-pub fn skip_agents_without_global_dir(targets: Vec<str>, global: bool, explicit: bool, to: Sink) -> Vec<str> needs { World } { [] }
+pub fn is_skill_installed(name: str, agent: str, global: bool, cwd: str, eve_subagent: str) -> bool needs { World } {
+    if !is_agent(agent) || (global && !agent_has_global(agent)) { return false }
+    let base = agent_base_dir(agent, global, cwd, eve_subagent)
+    let dir = join(base, sanitize_name(name))
+    is_within(base, dir) && path_exists(dir)
+}
 
-pub fn split_agents_by_type(agents: Vec<str>, global: bool) -> (Vec<str>, Vec<str>) { ([], []) }
+priv struct InPlaces {
+    source: str
+    canonical: str
+    agent_dir: str
+    canonical_safe: bool
+    agent_safe: bool
+}
 
-pub fn is_interactive() -> bool needs { World } { false }
+priv fn in_places(skill: Skill, agent: str, opts: InstallOptions, mode: InstallMode, batch: InstallBatch) -> InPlaces needs { World } {
+    let name = sanitize_name(if skill.name.is_empty() { base_name(skill.path) } else { skill.name.clone() })
+    let agent_base = abs_path(agent_base_dir_with_canonical(agent, opts.global, batch.cwd, opts.eve_subagent, batch.canonical_base))
+    let base = if agent == "eve" && mode == .Symlink { agent_base.clone() } else { abs_path(batch.canonical_base) }
+    let canonical = join(base, name)
+    let agent_dir = join(agent_base, name)
+    InPlaces {
+        source: abs_path(skill.path)
+        canonical_safe: is_within(base, canonical)
+        agent_safe: is_within(agent_base, agent_dir)
+        canonical
+        agent_dir
+    }
+}
+
+pub fn install_skill_for_agent(skill: Skill, agent: str, opts: InstallOptions) -> InstallResult needs { World } {
+    let batch = new_install_batch(opts.global, opts.cwd, "", Map.new())
+    install_skill_with_batch(skill, agent, opts, mut batch)
+}
+
+pub fn install_skill_with_batch(skill: Skill, agent: str, opts: InstallOptions, mut batch: InstallBatch) -> InstallResult needs { World } {
+    let mode: InstallMode = if opts.mode == .Unset { .Symlink } else { opts.mode }
+    if !is_agent(agent) { return InstallResult { mode, error: "unknown agent type: $agent" } }
+    if opts.global && !agent_has_global(agent) {
+        return InstallResult { mode, error: "${agent_display(agent)} does not support global skill installation" }
+    }
+    let at = in_places(skill, agent, opts, mode, batch)
+    in_install(skill, agent, opts, mode, at, mut batch) catch {
+        e => InstallResult { path: at.agent_dir.clone(), mode, error: e.text() }
+    }
+}
+
+priv fn in_install(skill: Skill, agent: str, opts: InstallOptions, mode: InstallMode, at: InPlaces, mut batch: InstallBatch) -> InstallResult needs { World } fails { Fault } {
+    if !at.canonical_safe || !at.agent_safe { fail plain("Invalid skill name: potential path traversal detected") }
+    let untouched = InstallResult { success: true, path: at.agent_dir.clone(), mode, skipped: true }
+    if in_overlap(at.source, at.agent_dir) { return untouched }
+    let real_source = in_through_links(mut batch, at.source)
+    if in_overlap(real_source, in_through_parent(mut batch, at.agent_dir)) { return untouched }
+    if mode == .Copy { in_copy_install(skill, agent, opts, at, mut batch)? } else { in_link_install(skill, agent, opts, mode, at, real_source, mut batch)? }
+}
+
+priv fn in_copy_install(skill: Skill, agent: str, opts: InstallOptions, at: InPlaces, mut batch: InstallBatch) -> InstallResult needs { World } fails { Fault } {
+    let done = InstallResult { success: true, path: at.agent_dir.clone(), mode: .Copy }
+    if should_skip_project_agent_dir(agent, opts.global, batch.cwd, opts.create_missing_agent_root, mut batch) {
+        return InstallResult { skipped: true, skip_reason: SKIP_MISSING_AGENT_DIR, ..done }
+    }
+    if opts.create_missing_agent_root { in_forget_root(mut batch, agent) }
+    in_materialize(skill, at.agent_dir, agent, opts)?
+    done
+}
+
+priv fn in_materialize(skill: Skill, dir: str, agent: str, opts: InstallOptions) needs { World } fails { Fault } {
+    in_empty_dir(dir)?
+    cp_tree(skill.path, dir, agent, opts.verbose, true)?
+}
+
+priv fn in_link_install(skill: Skill, agent: str, opts: InstallOptions, mode: InstallMode, at: InPlaces, real_source: str, mut batch: InstallBatch) -> InstallResult needs { World } fails { Fault } {
+    let real_canonical = in_through_parent(mut batch, at.canonical)
+    let source_is_canonical = at.source == at.canonical || real_source == real_canonical
+    if !source_is_canonical && (in_overlap(at.source, at.canonical) || in_overlap(real_source, real_canonical)) {
+        return InstallResult { success: true, path: at.canonical.clone(), canonical_path: at.canonical.clone(), mode, skipped: true }
+    }
+    let skip = should_skip_project_agent_dir(agent, opts.global, batch.cwd, opts.create_missing_agent_root, mut batch)
+    let reads_canonical = opts.global && reads_canonical_globally(agent)
+    let links = !reads_canonical && !skip
+    let key = "${mode.name()}|${agent == "eve"}|${at.canonical}"
+    let ready = batch.canonical_ready.contains(key)
+    let fresh = !source_is_canonical && !ready
+    if fresh { in_refuse_category_dir(at.canonical)? }
+    if links && !(ready && at.agent_dir == at.canonical) { in_refuse_category_dir(at.agent_dir)? }
+    if fresh {
+        in_fill_canonical(skill, agent, opts, mode, at.canonical, mut batch)?
+        batch.canonical_ready.push(key)
+    }
+    if opts.create_missing_agent_root && links { in_forget_root(mut batch, agent) }
+    if skip { skip = should_skip_project_agent_dir(agent, opts.global, batch.cwd, opts.create_missing_agent_root, mut batch) }
+    let done = InstallResult { success: true, path: at.canonical.clone(), canonical_path: at.canonical.clone(), mode }
+    if reads_canonical { return done }
+    if skip { return InstallResult { skipped: true, skip_reason: SKIP_MISSING_AGENT_DIR, ..done } }
+    in_link_agent(skill, agent, opts, InstallResult { path: at.agent_dir.clone(), ..done }, mut batch)?
+}
+
+priv fn in_fill_canonical(skill: Skill, agent: str, opts: InstallOptions, mode: InstallMode, canonical: str, mut batch: InstallBatch) needs { World } fails { Fault } {
+    let linked = mode == .Link && in_symlink(skill.path, canonical, mut batch)?
+    if !linked { in_empty_dir(canonical)? }
+    in_mark_created(mut batch, canonical)
+    if !linked { cp_tree(skill.path, canonical, agent, opts.verbose, true)? }
+}
+
+priv fn in_link_agent(skill: Skill, agent: str, opts: InstallOptions, done: InstallResult, mut batch: InstallBatch) -> InstallResult needs { World } fails { Fault } {
+    if done.canonical_path == done.path || in_symlink(done.canonical_path, done.path, mut batch)? { return done.clone() }
+    if opts.verbose { out("⚠️  Symlink failed, falling back to copy: ${done.path}\n") }
+    in_materialize(skill, done.path, agent, opts)?
+    InstallResult { symlink_failed: true, ..done.clone() }
+}
+
+priv fn in_symlink(target: str, link: str, mut batch: InstallBatch) -> bool needs { World } fails { Fault } {
+    let to = abs_path(target)
+    let at = abs_path(link)
+    if to == at { return true }
+    let up = dir_name(at)
+    let target_up = dir_name(to)
+    let real_target = join(in_eval(mut batch, target_up) ?? target_up, base_name(to))
+    let known = in_eval(mut batch, up)
+    if real_target == join(known ?? up, base_name(at)) { return true }
+    if known.is_none() { if (try in_make_dirs(up)).is_err() { return false } }
+    else if link_stat(at) is .Some(st) {
+        if (in_real(to) ?? to) == (in_real(at) ?? at) { return true }
+        if !in_clear_link(at, st.kind)? { return false }
+    }
+    let real_up = known ?? (in_eval(mut batch, up) ?? up)
+    (try make_symlink(rel_path(real_up, real_target) ?? to, at)).is_ok()
+}
+
+priv fn in_clear_link(at: str, kind: std.sys.FileKind) -> bool needs { World } fails { Fault } {
+    if kind == .Symlink { return (try remove_path(at)).is_ok() }
+    in_refuse_category_dir(at)?
+    (try remove_all(at)).is_ok()
+}
+
+pub fn set_installed_skill_name(path: str, name: str) needs { World } fails { Fault } {
+    let .Some(top) = link_stat(path) else { return }
+    if top.kind == .Symlink { return }
+    let target = if top.kind == .Dir { join(path, "SKILL.md") } else { path.clone() }
+    let .Some(st) = link_stat(target) else { return }
+    if st.kind != .File { return }
+    let raw = read_bytes(target)?
+    let (text, at) = valid_text_prefix(raw)
+    let renamed = set_frontmatter_name(text, name)
+    if renamed == text { return }
+    let bytes = std.bytes.of_str(renamed)
+    for i in at..raw.len() { bytes.push(raw[i]) }
+    write_file(target, bytes, (st.mode & 511).to_u32())?
+}
+
+pub fn probe_project_agent_roots(targets: Vec<InstallTarget>, global: bool, cwd: str) -> Map<str, bool> needs { World } {
+    let roots: Map<str, bool> = Map.new()
+    if global { return roots }
+    for t in targets {
+        let .Some(root) = in_optional_root(t.agent) else { continue }
+        if !roots.contains(root) { roots.insert(root.clone(), path_exists(join(cwd, root))) }
+    }
+    roots
+}
+
+pub fn agent_label(agent: str) -> str { agent_display(agent) }
+
+pub fn build_install_targets(agents: Vec<str>, eve_subagents: Vec<str>) -> Vec<InstallTarget> {
+    let targets: Vec<InstallTarget> = []
+    for a in agents {
+        if a != "eve" || eve_subagents.is_empty() {
+            targets.push(InstallTarget { agent: a.clone() })
+            continue
+        }
+        for s in eve_subagents {
+            let sub = if s == "root" || s == "." { "" } else { s.clone() }
+            targets.push(InstallTarget { agent: a.clone(), eve_subagent: sub })
+        }
+    }
+    targets
+}
+
+pub fn default_install_mode(targets: Vec<InstallTarget>) -> InstallMode {
+    let dirs: Set<str> = []
+    let all_eve = true
+    for t in targets {
+        if t.agent != "eve" { all_eve = false }
+        let dir = if !t.eve_subagent.is_empty() { "eve:subagent:${t.eve_subagent}" } else if is_agent(t.agent) { agent_dir(t.agent) } else { t.agent.clone() }
+        let _ = dirs.insert(dir)
+    }
+    if dirs.len() <= 1 || all_eve { .Copy } else { .Symlink }
+}
+
+pub fn skip_agents_without_global_dir(targets: Vec<str>, global: bool, explicit: bool, to: Sink) -> Vec<str> needs { World } {
+    if !global || explicit { return targets.clone() }
+    let kept: Vec<str> = []
+    let skipped: Vec<str> = []
+    for a in targets {
+        if is_agent(a) && !agent_has_global(a) { skipped.push(agent_label(a)) } else { kept.push(a.clone()) }
+    }
+    if skipped.is_empty() || kept.is_empty() { return targets.clone() }
+    emit(to, "Skipping ${std.text.join(skipped, ", ")}: no global skills directory\n")
+    kept
+}
+
+pub fn split_agents_by_type(agents: Vec<str>, global: bool) -> (Vec<str>, Vec<str>) {
+    let universal: Vec<str> = []
+    let linked: Vec<str> = []
+    for a in agents { if in_reads_canonical(a, global) { universal.push(a.clone()) } else { linked.push(a.clone()) } }
+    (universal, linked)
+}
+
+pub fn is_interactive() -> bool needs { World } {
+    if App.stdin_tty() { return true }
+    if follow_stat("/dev/stdin") is .Some(st) { (st.mode & 0xf000) == 0x2000 } else { true }
+}
