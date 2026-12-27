@@ -1,0 +1,260 @@
+namespace skl
+
+priv fn rt_remote_boot(root: str, extra: Vec<(str, str)>) -> Boot {
+    let vars: Vec<(str, str)> = [("HOME", "$root/home"), ("TMPDIR", "$root/tmp"), ("PATH", "$root/bin")]
+    for v in extra { vars.push(v.clone()) }
+    Boot { vars, args: [], cwd: "$root/work" }
+}
+
+priv fn rt_remote_ready() -> bool {
+    let probe = "---\nname: a\ndescription: b\n---\n"
+    let parsed = if (try parse_frontmatter(probe)) is .Ok(p) { json_str(p.0, "name") == "a" } else { false }
+    parsed && encode_uri_component("a b") == "a%20b" && to_skill_slug("A b") == "a-b" && !git_blob_sha1("").is_empty() && !hash_skill_files([]).is_empty()
+}
+
+priv fn rt_skill_page(name: str, extra: str) -> str { "---\nname: $name\ndescription: The $name skill\n$extra---\nBody of $name\n" }
+
+priv fn rt_plain_tree(paths: Vec<str>) -> RepoTree {
+    let t = RepoTree { sha: "root-sha", branch: "HEAD" }
+    for p in paths {
+        let path = strip_suffix(p, "/")
+        t.tree.push(RepoTreeEntry { kind: if p.ends_with("/") { "tree" } else { "blob" }, sha: "sha-$path", path })
+    }
+    t
+}
+
+priv fn rt_paths_of(paths: Vec<str>, subpath: str, containers: Vec<str>) -> str { std.text.join(ght_skill_paths(rt_plain_tree(paths), subpath, containers), " ") }
+
+test "skill paths need the exact SKILL.md name" {
+    assert rt_paths_of(["skills/a/SKILL.md", "skills/b/skill.md", "skills/c/NOT-SKILL.md", "skills/d/SKILL.md.bak", "skills/e/my-skill.md", "skills/f/", "skills/f/SKILL.md/"], "", []) == "skills/a/SKILL.md skills/b/skill.md"
+    assert rt_paths_of(["pkg/SKILL-old.md", "pkg/SKILL.md"], "pkg", []) == "pkg/SKILL.md"
+}
+
+test "skill paths follow the priority order" {
+    let got = rt_paths_of([".codex/skills/d/SKILL.md", "random/deep/f/SKILL.md", "skills/.curated/e/SKILL.md", "skills/a/SKILL.md", "SKILL.md"], "", [])
+    assert got == "SKILL.md skills/.curated/e/SKILL.md skills/a/SKILL.md .codex/skills/d/SKILL.md"
+}
+
+test "skill paths limit depth and stop below a found skill" {
+    let tree: Vec<str> = [
+        "skills/flat/SKILL.md", "skills/cat/nested/SKILL.md", "skills/cat/sub/deep/SKILL.md", "skills/a/b/c/d/SKILL.md", "skills/parent/SKILL.md"
+        "skills/parent/child/SKILL.md", "skills/parent/x/y/SKILL.md", "skills/node_modules/pkg/SKILL.md", "skills/x/dist/y/SKILL.md"
+    ]
+    assert rt_paths_of(tree, "", []) == "skills/flat/SKILL.md skills/cat/nested/SKILL.md skills/cat/sub/deep/SKILL.md skills/parent/SKILL.md"
+}
+
+test "skill paths search extra containers below their root" {
+    let tree: Vec<str> = ["tools/skills/SKILL.md", "tools/skills/a/SKILL.md", "tools/skills/g/b/SKILL.md", "skills/c/SKILL.md"]
+    assert rt_paths_of(tree, "", []) == "skills/c/SKILL.md"
+    assert rt_paths_of(tree, "", ["tools/skills", "tools/skills"]) == "skills/c/SKILL.md tools/skills/a/SKILL.md tools/skills/g/b/SKILL.md"
+    assert rt_paths_of(["skills/SKILL.md"], "", ["skills"]) == "skills/SKILL.md"
+}
+
+test "skill paths fall back to shallow files and honour a subpath" {
+    assert rt_paths_of(["a/b/c/d/e/SKILL.md", "a/b/c/d/e/f/SKILL.md"], "", []) == "a/b/c/d/e/SKILL.md"
+    assert rt_paths_of(["README.md"], "", []) == ""
+    let tree: Vec<str> = ["packages/x/SKILL.md", "packages/x/skills/a/SKILL.md", "other/SKILL.md", "packages/xy/SKILL.md"]
+    assert rt_paths_of(tree, "packages/x", []) == "packages/x/SKILL.md packages/x/skills/a/SKILL.md"
+    assert rt_paths_of(tree, "packages/x/", []) == "packages/x/SKILL.md packages/x/skills/a/SKILL.md"
+    assert rt_paths_of(tree, "nope", []) == ""
+}
+
+test "folder hash comes from the tree entry" {
+    let tree = rt_plain_tree(["skills/foo/", "skills/foo/SKILL.md"])
+    assert skill_folder_hash_from_tree(tree, "skills/foo/SKILL.md") == "sha-skills/foo"
+    assert skill_folder_hash_from_tree(tree, "skills\\foo\\skill.md") == "sha-skills/foo"
+    assert skill_folder_hash_from_tree(tree, "SKILL.md") == "root-sha"
+    assert skill_folder_hash_from_tree(tree, "skills/bar/SKILL.md") == ""
+}
+
+test "snapshot owners are matched without case" {
+    for ok in ["vercel-labs/skills", "Vercel/x", "zapier/connectors", "ZAPIER/Connectors"] { assert ght_eligible(ok) }
+    for no in ["zapier/other", "someone/repo", "vercel", "/repo"] { assert !ght_eligible(no) }
+}
+
+test "tree replies need a sha and a tree" {
+    let .Some(t) = ght_parse_tree("{\"url\":{\"a\":[1]},\"sha\":\"s1\",\"tree\":[{\"path\":\"a\",\"type\":\"blob\",\"sha\":\"x\",\"size\":7,\"mode\":\"100644\"},{\"path\":\"d\",\"type\":\"tree\",\"sha\":null,\"size\":null}],\"truncated\":false}", "HEAD") else { fail plain("no tree") }
+    assert t.sha == "s1" && t.branch == "HEAD" && t.tree.len() == 2 && t.tree[0].size == 7 && t.tree[0].mode == "100644" && t.tree[1].sha == ""
+    for bad in ["{\"sha\":\"s\"}", "{\"tree\":[]}", "{\"sha\":null,\"tree\":[]}", "{\"sha\":\"s\",\"tree\":null}", "{\"sha\":1,\"tree\":[]}", "[]", "", "{\"sha\":\"s\",\"tree\":[{\"path\":1}]}"] { assert ght_parse_tree(bad, "HEAD").is_none() }
+}
+
+priv const RT_API: str = "https://api.github.com/repos/vercel-labs/demo"
+
+priv const RT_RAW: str = "https://raw.githubusercontent.com/vercel-labs/demo/HEAD"
+
+priv struct RtRepo { blobs: Vec<(str, str)> = [], extra: Vec<str> = [], snapshots: Vec<(str, Vec<(str, str)>)> = [] }
+
+priv fn rt_repo_tree_json(repo: RtRepo) -> str {
+    let items: Vec<str> = []
+    for b in repo.blobs { items.push("{\"path\":\"${b.0}\",\"type\":\"blob\",\"sha\":\"${git_blob_sha1(b.1)}\"}") }
+    for p in repo.extra {
+        let kind = if p.ends_with("/") { "tree" } else { "blob" }
+        items.push("{\"path\":\"${strip_suffix(p, "/")}\",\"type\":\"$kind\",\"sha\":\"sha-${strip_suffix(p, "/")}\"}")
+    }
+    "{\"sha\":\"root-sha\",\"tree\":[${std.text.join(items, ",")}]}"
+}
+
+priv fn rt_repo_routes(repo: RtRepo) -> Vec<(str, HttpResp)> {
+    let routes: Vec<(str, HttpResp)> = [("$RT_API/git/trees/HEAD?recursive=1", page(200, rt_repo_tree_json(repo)))]
+    let commit = "0123456789ABCDEF0123456789abcdef01234567"
+    routes.push(("$RT_API/commits?per_page=1", page(200, "[{\"sha\":\"$commit\",\"commit\":{\"tree\":{\"sha\":\"root-sha\"}}}]")))
+    for b in repo.blobs { routes.push(("$RT_RAW/${b.0}", page(200, b.1))) }
+    for s in repo.snapshots {
+        let files: Vec<str> = []
+        for f in s.1 { files.push("{\"path\":\"${f.0}\",\"contents\":${json_text(f.1, .Js)}}") }
+        routes.push(("https://skills.sh/api/download/vercel-labs/demo/${s.0}", page(200, "{\"files\":[${std.text.join(files, ",")}],\"hash\":\"h\"}")))
+    }
+    routes
+}
+
+priv fn rt_repo_source() -> ParsedSource { ParsedSource { kind: "github", url: "https://github.com/vercel-labs/demo.git" } }
+
+priv fn rt_repo_fetch(req: SourceRequest, parsed: ParsedSource) -> FetchedSource needs { World } fails { Fault } {
+    fetch_github_blob_skills(req, parsed, "vercel-labs/demo")? ?? FetchedSource { via: "none" }
+}
+
+priv fn rt_repo_names(f: FetchedSource) -> str {
+    let names: Vec<str> = []
+    for s in f.skills { names.push(s.skill.name.clone()) }
+    std.text.join(names, " ")
+}
+
+test "snapshots write each skill with its hashes and commit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("blob")
+        let md = rt_skill_page("foo", "")
+        let repo = RtRepo { blobs: [("skills/foo/SKILL.md", md.clone()), ("skills/foo/ref.md", "ref")], extra: ["skills/foo/", "skills/foo/metadata.json"], snapshots: [("foo", [("SKILL.md", md.clone()), ("ref.md", "ref")])] }
+        provide { App.Live(rt_remote_boot(root, [])), Http.Fake(rt_repo_routes(repo)) } {
+            if rt_remote_ready() {
+                let f = rt_repo_fetch(SourceRequest {}, rt_repo_source())?
+                assert f.via == "blob" && f.commit == "0123456789abcdef0123456789abcdef01234567" && f.skills.len() == 1 && f.tree.is_some()
+                let s = f.skills[0]
+                assert s.skill.name == "foo" && s.skill.raw_content == md && s.skill_path == "skills/foo/SKILL.md" && s.folder_hash == "sha-skills/foo"
+                assert s.skill.path == "${f.temp_dir}/tree/skills/foo" && f.temp_dir.starts_with("$root/tmp/skills-blob-")
+                assert s.computed_hash == skill_folder_hash(s.skill.path)?
+                assert read_text(join(s.skill.path, "ref.md"))? == "ref"
+            }
+        }
+        remove_all(root)?
+    }
+}
+
+test "a root skill keeps only its SKILL.md" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("blobroot")
+        let md = rt_skill_page("root-skill", "")
+        let repo = RtRepo { blobs: [("SKILL.md", md.clone()), ("README.md", "readme")], snapshots: [("root-skill", [("SKILL.md", md.clone()), ("README.md", "readme")])] }
+        provide { App.Live(rt_remote_boot(root, [])), Http.Fake(rt_repo_routes(repo)) } {
+            if rt_remote_ready() {
+                let f = rt_repo_fetch(SourceRequest {}, rt_repo_source())?
+                assert f.skills.len() == 1 && f.skills[0].skill_path == "SKILL.md" && f.skills[0].folder_hash == "root-sha"
+                assert f.skills[0].skill.path == "${f.temp_dir}/root" && list_dir(f.skills[0].skill.path).len() == 1
+                assert rt_repo_fetch(SourceRequest {}, ParsedSource { git_ref: "v1", ..rt_repo_source() })?.via == "none"
+                assert rt_repo_fetch(SourceRequest { skills: ["other"] }, rt_repo_source())?.via == "none"
+            }
+        }
+        remove_all(root)?
+    }
+}
+
+test "an incomplete, stale or missing snapshot falls back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("blobbad")
+        let md = rt_skill_page("foo", "")
+        let whole: Vec<(str, str)> = [("skills/foo/SKILL.md", md.clone()), ("skills/foo/ref.md", "ref")]
+        let cases: Vec<RtRepo> = [
+            RtRepo { blobs: whole.clone(), snapshots: [("foo", [("SKILL.md", md.clone())])] }
+            RtRepo { blobs: whole.clone(), snapshots: [("foo", [("SKILL.md", md.clone()), ("ref.md", "old")])] }
+            RtRepo { blobs: whole.clone(), snapshots: [("foo", [("SKILL.md", md.clone()), ("ref.md", "ref"), ("extra.md", "x")])] }
+            RtRepo { blobs: whole.clone() }
+            RtRepo { blobs: [("README.md", "x")] }
+        ]
+        for c in cases {
+            provide { App.Live(rt_remote_boot(root, [])), Http.Fake(rt_repo_routes(c)) } {
+                if rt_remote_ready() { assert rt_repo_fetch(SourceRequest {}, rt_repo_source())?.via == "none" }
+            }
+        }
+        assert list_dir("$root/tmp").is_empty()
+        remove_all(root)?
+    }
+}
+
+test "filters, internal skills and skills.sh.json select snapshots" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("blobsel")
+        let foo = rt_skill_page("foo", "")
+        let bar = rt_skill_page("bar", "")
+        let secret = rt_skill_page("secret", "metadata:\n  internal: true\n")
+        let config = "{\"paths\":[\"./tools/skills/\"]}"
+        let repo = RtRepo {
+            blobs: [("skills/foo/SKILL.md", foo.clone()), ("tools/skills/bar/SKILL.md", bar.clone()), ("skills/secret/SKILL.md", secret.clone()), ("skills.sh.json", config.clone())]
+            snapshots: [("foo", [("SKILL.md", foo)]), ("bar", [("SKILL.md", bar)]), ("secret", [("SKILL.md", secret)])]
+        }
+        provide { App.Live(rt_remote_boot(root, [])), Http.Fake(rt_repo_routes(repo)) } {
+            if rt_remote_ready() && !parse_skills_sh_paths(config).is_empty() {
+                assert rt_repo_names(rt_repo_fetch(SourceRequest {}, rt_repo_source())?) == "foo bar"
+                assert rt_repo_names(rt_repo_fetch(SourceRequest { include_internal: true }, rt_repo_source())?) == "foo secret bar"
+                assert rt_repo_names(rt_repo_fetch(SourceRequest {}, ParsedSource { skill_filter: "Bar", ..rt_repo_source() })?) == "bar"
+            }
+        }
+        remove_all(root)?
+    }
+}
+
+test "an unreadable tree reports why" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("blobwhy")
+        let limited = HttpResp { headers: [("x-ratelimit-remaining", "0")], ..page(403, "{}") }
+        provide { App.Live(rt_remote_boot(root, [])), Http.Fake([("$RT_API/git/trees/HEAD?recursive=1", limited)]) } {
+            if rt_remote_ready() {
+                let f = rt_repo_fetch(SourceRequest {}, rt_repo_source())?
+                assert f.via == "" && f.blob_fallback == "rate-limited" && App.rate_limited()
+            }
+        }
+        provide { App.Live(rt_remote_boot(root, [])), Http.Fake([]) } {
+            if rt_remote_ready() { assert rt_repo_fetch(SourceRequest {}, rt_repo_source())?.blob_fallback == "tree-unavailable" && !App.rate_limited() }
+        }
+        remove_all(root)?
+    }
+}
+
+test "a private or limited tree is read again through gh" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("gh")
+        mkdir_all("$root/bin")?
+        let script = "#!/bin/sh\n[ \"$$GH_PROMPT_DISABLED\" = 1 ] || exit 1\ncase \"$$*\" in\n  *trees/HEAD*) exit 1 ;;\n  \"api repos/o/r/git/trees/main?recursive=1 --method GET --hostname github.com\") echo '{\"sha\":\"viagh\",\"tree\":[]}' ;;\n  *) exit 2 ;;\nesac\n"
+        write_file("$root/bin/gh", std.bytes.of_str(script), 493)?
+        provide { App.Live(rt_remote_boot(root, [])), Http.Fake([]) } {
+            if rt_remote_ready() {
+                let t = fetch_repo_tree("o/r", "") ?? RepoTree {}
+                assert t.sha == "viagh" && t.branch == "main"
+                assert fetch_repo_tree("o/r", "dev").is_none()
+            }
+        }
+        let flaky: Vec<(str, HttpResp)> = [("https://api.github.com/repos/o/r/git/trees/HEAD?recursive=1", page(500, "")), ("https://api.github.com/repos/o/r/git/trees/main?recursive=1", page(200, "{\"sha\":\"web\",\"tree\":[]}"))]
+        provide { App.Live(rt_remote_boot(root, [])), Http.Fake(flaky) } {
+            if rt_remote_ready() {
+                assert (fetch_repo_tree("o/r", "") ?? RepoTree {}).sha == "web"
+                App.set_rate_limited(true)
+                assert (fetch_repo_tree("o/r", "") ?? RepoTree {}).sha == "viagh"
+            }
+        }
+        remove_all(root)?
+    }
+}
+
+test "a commit is pinned only while the branch still has the tree" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("commit")
+        let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let body = "[{\"sha\":\"$sha\",\"commit\":{\"tree\":{\"sha\":\"deadbeef\"}}}]"
+        provide { App.Live(rt_remote_boot(root, [])), Http.Fake([("$RT_API/commits?per_page=1&sha=main", page(200, body)), ("$RT_API/commits?per_page=1", page(200, body))]) } {
+            if rt_remote_ready() && is_commit_sha(sha) {
+                assert ght_tree_commit("vercel-labs/demo", RepoTree { sha: "deadbeef", branch: "main" }, .None) == sha
+                assert ght_tree_commit("vercel-labs/demo", RepoTree { sha: sha.clone(), branch: "HEAD" }, .None) == sha
+                assert ght_tree_commit("vercel-labs/demo", RepoTree { sha: "moved", branch: "main" }, .None) == ""
+            }
+        }
+        remove_all(root)?
+    }
+}

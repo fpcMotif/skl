@@ -1,9 +1,336 @@
 namespace skl
 
-pub fn github_api_base() -> str needs { World } { "" }
+const GHT_API_MAX: u64 = 16777216
 
-pub fn fetch_repo_tree(owner_repo: str, git_ref: str) -> Option<RepoTree> needs { World } { .None }
+const GHT_TIMEOUT_MS: u64 = 10000
 
-pub fn skill_folder_hash_from_tree(tree: RepoTree, skill_path: str) -> str { "" }
+const GHT_SNAPSHOT_OWNERS: [str; 4] = ["vercel", "vercel-labs", "heygen-com", "remotion-dev"]
 
-pub fn fetch_github_blob_skills(req: SourceRequest, parsed: ParsedSource, owner_repo: str) -> Option<FetchedSource> needs { World } fails { Fault } { fail plain("unported") }
+const GHT_CONNECTORS: str = "zapier/connectors"
+
+priv struct GhtSkill { skill: Skill = Skill {}, files: Vec<SkillFile> = [], repo_path: str = "", slug: str = "" }
+
+pub fn github_api_base() -> str needs { World } {
+    let host = github_host()
+    if host == "github.com" { "https://api.github.com" } else { "https://$host/api/v3" }
+}
+
+priv fn ght_api_req(endpoint: str, token: str) -> HttpReq needs { World } {
+    let headers: Vec<(str, str)> = [("Accept", "application/vnd.github.v3+json"), ("User-Agent", "skills-cli")]
+    if !token.is_empty() { headers.push(("Authorization", "Bearer $token")) }
+    HttpReq { url: "${github_api_base()}/$endpoint", headers, timeout_ms: GHT_TIMEOUT_MS, max_bytes: GHT_API_MAX }
+}
+
+priv fn ght_api_get(endpoint: str, token: str) -> HttpResp needs { World } { wkn_send([ght_api_req(endpoint, token)])[0].clone() }
+
+priv fn ght_with_auth<T>(endpoints: Vec<str>, parse: (str, u64) -> Option<T>) -> Option<T> needs { World } {
+    let token = github_token()
+    if !token.is_empty() {
+        for i in 0..endpoints.len() {
+            let r = ght_api_get(endpoints[i], token)
+            if r.ok() { if parse(r.text(), i) is .Some(v) { return .Some(v) } }
+        }
+    }
+    let gh = look_path("gh")?
+    for i in 0..endpoints.len() {
+        let args: Vec<str> = ["api", endpoints[i].clone(), "--method", "GET", "--hostname", github_host()]
+        let ran = run_proc(ProcReq { program: gh.clone(), args, env: [("GH_PROMPT_DISABLED", "1")], timeout_ms: GHT_TIMEOUT_MS, limit: GHT_API_MAX })
+        if ran.ok() && !ran.truncated { if parse(ran.text(), i) is .Some(v) { return .Some(v) } }
+    }
+    .None
+}
+
+priv fn ght_api<T>(endpoints: Vec<str>, first: Option<HttpResp>, parse: (str, u64) -> Option<T>) -> Option<T> needs { World } {
+    if first.is_none() && App.rate_limited() { return ght_with_auth(endpoints, parse) }
+    for i in 0..endpoints.len() {
+        let r = if i == 0 && first is .Some(got) { got.clone() } else { ght_api_get(endpoints[i], "") }
+        if r.ok() { if parse(r.text(), i) is .Some(v) { return .Some(v) } }
+        let limited = r.status == 403 && r.header("x-ratelimit-remaining") == "0"
+        if limited { App.set_rate_limited(true) }
+        if limited || r.status == 401 || r.status == 404 { return ght_with_auth(endpoints, parse) }
+    }
+    .None
+}
+
+priv fn ght_pull_str(mut p: std.json.Pull) -> str fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return ""
+    }
+    p.read_str()?
+}
+
+priv fn ght_pull_entry(mut p: std.json.Pull) -> RepoTreeEntry fails { std.json.Bad } {
+    let e = RepoTreeEntry {}
+    p.enter_object()?
+    while p.next_field_key()? is .Some(key) {
+        if std.json.key_eq(key, "path") { e.path = ght_pull_str(mut p)? }
+        else if std.json.key_eq(key, "type") { e.kind = ght_pull_str(mut p)? }
+        else if std.json.key_eq(key, "sha") { e.sha = ght_pull_str(mut p)? }
+        else if std.json.key_eq(key, "mode") { e.mode = ght_pull_str(mut p)? }
+        else if std.json.key_eq(key, "size") && !(p.peek_kind()? is .Null) { e.size = std.num.max(p.read_i64()?, 0).to_u64() }
+        else { p.skip_value()? }
+    }
+    e
+}
+
+priv fn ght_pull_tree(body: str, branch: str) -> Option<RepoTree> fails { std.json.Bad } {
+    let p = std.json.Pull.new(body)
+    let t = RepoTree { branch: branch.clone() }
+    let has_sha = false
+    let has_tree = false
+    p.enter_object()?
+    while p.next_field_key()? is .Some(key) {
+        if std.json.key_eq(key, "sha") {
+            has_sha = !(p.peek_kind()? is .Null)
+            t.sha = ght_pull_str(mut p)?
+        } else if std.json.key_eq(key, "tree") && !(p.peek_kind()? is .Null) {
+            has_tree = true
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) { t.tree.push(ght_pull_entry(mut p)?) }
+        } else { p.skip_value()? }
+    }
+    if has_sha && has_tree { .Some(t) } else { .None }
+}
+
+priv fn ght_parse_tree(body: str, branch: str) -> Option<RepoTree> { ght_pull_tree(body, branch) catch { std.json.Bad { .. } => .None } }
+
+pub fn fetch_repo_tree(owner_repo: str, git_ref: str) -> Option<RepoTree> needs { World } {
+    let branches: Vec<str> = if git_ref.is_empty() { ["HEAD", "main", "master"] } else { [git_ref.clone()] }
+    let endpoints: Vec<str> = []
+    for b in branches { endpoints.push("repos/$owner_repo/git/trees/${encode_uri_component(b)}?recursive=1") }
+    ght_api(endpoints, .None, { body, i => ght_parse_tree(body, branches[i]) })
+}
+
+priv fn ght_commit_endpoint(owner_repo: str, tree: RepoTree) -> str {
+    let query = if tree.branch.is_empty() || tree.branch == "HEAD" { "" } else { "&sha=${encode_uri_component(tree.branch)}" }
+    "repos/$owner_repo/commits?per_page=1$query"
+}
+
+priv fn ght_parse_commit(body: str, tree_sha: str) -> Option<str> {
+    let list = json_parse(body)?
+    let latest = list.at_view(0)?
+    let sha = json_str(latest, "sha")
+    if !is_commit_sha(sha) { return .None }
+    let root = if latest.get_view("commit")?.get_view("tree") is .Some(t) { json_str(t, "sha") } else { "" }
+    if sha == tree_sha || root == tree_sha { .Some(std.text.ascii_lower_str(sha)) } else { .None }
+}
+
+priv fn ght_tree_commit(owner_repo: str, tree: RepoTree, first: Option<HttpResp>) -> str needs { World } {
+    ght_api([ght_commit_endpoint(owner_repo, tree)], first, { body, _ => ght_parse_commit(body, tree.sha) }) ?? ""
+}
+
+pub fn skill_folder_hash_from_tree(tree: RepoTree, skill_path: str) -> str {
+    let folder = skill_path.replace("\\", "/")
+    let lower = std.text.ascii_lower_str(folder)
+    if lower.ends_with("/skill.md") { folder = folder[0..folder.len() - 9].clone() }
+    else if lower.ends_with("skill.md") { folder = folder[0..folder.len() - 8].clone() }
+    folder = strip_suffix(folder, "/")
+    if folder.is_empty() { return tree.sha.clone() }
+    for e in tree.tree { if e.kind == "tree" && e.path == folder { return e.sha.clone() } }
+    ""
+}
+
+priv fn ght_is_md(path: str) -> bool { std.text.eq_ignore_ascii_case(base_name(path), "skill.md") }
+
+priv fn ght_nested_ok(full: str, parts: Vec<str>, lower: Set<str>) -> bool {
+    let skipped: Vec<str> = ["node_modules", ".git", "dist", "build", "__pycache__"]
+    let at = full.clone()
+    for i in 0..parts.len() - 1 {
+        if skipped.contains(parts[i]) { return false }
+        at.push("${parts[i]}/")
+        if i + 2 < parts.len() && lower.contains(std.text.lower("${at}skill.md")) { return false }
+    }
+    true
+}
+
+priv fn ght_listed(md: str, full: str, container: bool, extra: bool, lower: Set<str>) -> bool {
+    if !md.starts_with(full) { return false }
+    let parts = strip_prefix(md, full).split("/")
+    if parts.len() == 1 { return !extra }
+    parts.len() == 2 || (container && parts.len() <= 4 && ght_nested_ok(full, parts, lower))
+}
+
+priv fn ght_skill_paths(tree: RepoTree, subpath: str, containers: Vec<str>) -> Vec<str> {
+    let root = if subpath.is_empty() || subpath.ends_with("/") { subpath.clone() } else { "$subpath/" }
+    let found: Vec<str> = []
+    let lower: Set<str> = Set.new()
+    for e in tree.tree {
+        if e.kind != "blob" || !e.path.starts_with(root) || !ght_is_md(e.path) { continue }
+        found.push(e.path.clone())
+        lower.insert(std.text.lower(e.path))
+    }
+    let prefixes: Vec<str> = ["", "skills/", "skills/.curated/", "skills/.experimental/", "skills/.system/"]
+    for d in agent_project_skill_dirs() { prefixes.push("$d/") }
+    let built_in = prefixes.len()
+    for d in containers { if !prefixes.contains("$d/") { prefixes.push("$d/") } }
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for i in 0..prefixes.len() {
+        for md in found {
+            if ght_listed(md, "$root${prefixes[i]}", i > 0, i >= built_in, lower) && seen.insert(md.clone()) { out.push(md.clone()) }
+        }
+    }
+    if out.is_empty() { for md in found { if md.split("/").len() <= 6 { out.push(md.clone()) } } }
+    out
+}
+
+priv fn ght_raw(owner_repo: str, branch: str, paths: Vec<str>) -> Vec<str> needs { World } {
+    let reqs: Vec<HttpReq> = []
+    for p in paths { reqs.push(HttpReq { url: "https://raw.githubusercontent.com/$owner_repo/$branch/$p", timeout_ms: GHT_TIMEOUT_MS, max_bytes: GHT_API_MAX }) }
+    let out: Vec<str> = []
+    for r in wkn_send(reqs) { out.push(if r.ok() { r.text() } else { "" }) }
+    out
+}
+
+priv fn ght_containers(owner_repo: str, tree: RepoTree, subpath: str) -> Vec<str> needs { World } {
+    let root = trim_end_byte(subpath, '/')
+    let config = if subpath.is_empty() { "skills.sh.json" } else { "$root/skills.sh.json" }
+    for e in tree.tree {
+        if e.kind == "blob" && e.path == config { return parse_skills_sh_paths(ght_raw(owner_repo, tree.branch, [config])[0]) }
+    }
+    []
+}
+
+priv fn ght_folder(md: str) -> str { if md.len() > 9 { md[0..md.len() - 9].clone() } else { "" } }
+
+priv fn ght_download_req(owner_repo: str, slug: str) -> HttpReq needs { World } {
+    let source = std.text.ascii_lower_str(owner_repo)
+    let name = encode_uri_component(slug)
+    if source == GHT_CONNECTORS { return HttpReq { url: "https://connectors-skills.zapier.com/download/$name/snapshot.json", timeout_ms: GHT_TIMEOUT_MS } }
+    let at = cut(source, "/") ?? (source, "")
+    let base = non_empty(App.env("SKILLS_DOWNLOAD_URL"), "https://skills.sh")
+    HttpReq { url: "$base/api/download/${encode_uri_component(at.0)}/${encode_uri_component(at.1)}/$name", timeout_ms: GHT_TIMEOUT_MS }
+}
+
+priv fn ght_snapshot_files(resp: HttpResp) -> Option<Vec<SkillFile>> {
+    let v = wkn_first_json(resp)?
+    let out: Vec<SkillFile> = []
+    let .Some(files) = v.get_view("files") else { return .Some(out) }
+    for i in 0..files.len() {
+        let f = files.at_view(i)?
+        out.push(SkillFile { path: json_str(f, "path"), content: std.bytes.of_str(json_str(f, "contents")) })
+    }
+    .Some(out)
+}
+
+priv fn ght_current(tree: RepoTree, md: str, files: Vec<SkillFile>) -> bool {
+    let folder = ght_folder(md)
+    let prefix = if folder.is_empty() { "" } else { "$folder/" }
+    let blobs: Map<str, str> = Map.new()
+    for e in tree.tree { if e.kind == "blob" && e.path.starts_with(prefix) { blobs.put(e.path[prefix.len()..].clone(), e.sha.clone()) } }
+    let have: Set<str> = Set.new()
+    for f in files {
+        let .Some(want) = blobs.get_view(f.path) else { return false }
+        if git_blob_sha1(f.content) != want { return false }
+        have.insert(f.path.clone())
+    }
+    if folder.is_empty() { return have.contains(md) }
+    for p in blobs.keys_view() { if !have.contains(p) && !is_excluded_path(p) { return false } }
+    true
+}
+
+priv fn ght_eligible(owner_repo: str) -> bool {
+    if std.text.eq_ignore_ascii_case(owner_repo, GHT_CONNECTORS) { return true }
+    let .Some(at) = cut(owner_repo, "/") else { return false }
+    for o in GHT_SNAPSHOT_OWNERS { if std.text.eq_ignore_ascii_case(o, at.0) { return true } }
+    false
+}
+
+priv fn ght_parse_skill(md: str, content: str, include_internal: bool) -> Option<GhtSkill> {
+    let parsed = parse_frontmatter(content) catch { Fault { .. } => return .None }
+    let name = json_str(parsed.0, "name")
+    let description = json_str(parsed.0, "description")
+    let given = if parsed.0.get_view("metadata") is .Some(m) { m.to_owned() } else { std.json.Value.Null }
+    let metadata = if given.is_object() { given } else { std.json.Value.Null }
+    if name.is_empty() || description.is_empty() || (!include_internal && is_internal_skill(metadata)) { return .None }
+    let safe = sanitize_metadata(name)
+    let slug = to_skill_slug(safe)
+    .Some(GhtSkill { skill: Skill { name: safe, description: sanitize_metadata(description), raw_content: content.clone(), metadata }, repo_path: md.clone(), slug })
+}
+
+priv fn ght_paths_named(paths: Vec<str>, slug: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in paths {
+        let folder = ght_folder(p)
+        if !folder.is_empty() && to_skill_slug(base_name(folder)) == slug { out.push(p.clone()) }
+    }
+    if out.is_empty() { paths.clone() } else { out }
+}
+
+priv fn ght_read_skills(owner_repo: str, tree: RepoTree, parsed: ParsedSource, include_internal: bool) -> Vec<GhtSkill> needs { World } {
+    let slug = to_skill_slug(parsed.skill_filter)
+    let paths = ght_skill_paths(tree, parsed.subpath, ght_containers(owner_repo, tree, parsed.subpath))
+    if !parsed.skill_filter.is_empty() { paths = ght_paths_named(paths, slug) }
+    let contents = ght_raw(owner_repo, tree.branch, paths)
+    let internal = include_internal || should_install_internal_skills()
+    let all: Vec<GhtSkill> = []
+    let named: Vec<GhtSkill> = []
+    for i in 0..paths.len() {
+        let .Some(s) = ght_parse_skill(paths[i], contents[i], internal) else { continue }
+        if !parsed.skill_filter.is_empty() && s.slug == slug { named.push(s.clone()) }
+        all.push(s)
+    }
+    if named.is_empty() { all } else { named }
+}
+
+priv fn ght_keep_files(md: str, files: Vec<SkillFile>) -> Vec<SkillFile> {
+    if !ght_folder(md).is_empty() { return files.clone() }
+    let out: Vec<SkillFile> = []
+    for f in files { if std.text.eq_ignore_ascii_case(f.path, "skill.md") { out.push(f.clone()) } }
+    out
+}
+
+priv fn ght_portable_hash(files: Vec<SkillFile>) -> str {
+    let kept: Vec<SkillFile> = []
+    for f in files { if !is_excluded_path(f.path) { wkn_put_file(mut kept, f.clone()) } }
+    hash_skill_files(kept)
+}
+
+priv fn ght_stage(mut out: FetchedSource, tree: RepoTree, skills: Vec<GhtSkill>) needs { World } fails { Fault } {
+    let tmp = mkdtemp("skills-blob-")?
+    out.temp_dir = tmp.clone()
+    out.root_dir = tmp.clone()
+    let jobs: Vec<FsrcJob> = []
+    for s in skills {
+        let folder = ght_folder(s.repo_path)
+        let dir = if folder.is_empty() { join(tmp, "root") } else { join3(tmp, "tree", folder) }
+        if !is_within(tmp, dir) { continue }
+        jobs.push(FsrcJob { dir: dir.clone(), files: s.files.clone() })
+        out.skills.push(FetchedSkill {
+            skill: Skill { path: dir, ..s.skill.clone() }, skill_path: s.repo_path.clone()
+            folder_hash: skill_folder_hash_from_tree(tree, s.repo_path), computed_hash: ght_portable_hash(s.files)
+        })
+    }
+    fsrc_write_all(jobs) catch { e => {
+        cleanup_source(mut out)
+        fail e
+    } }
+}
+
+pub fn fetch_github_blob_skills(req: SourceRequest, parsed: ParsedSource, owner_repo: str) -> Option<FetchedSource> needs { World } fails { Fault } {
+    if !parsed.git_ref.is_empty() { return .None }
+    let out = fsrc_new(req, parsed)
+    let .Some(tree) = fetch_repo_tree(owner_repo, "") else {
+        out.blob_fallback = if App.rate_limited() { "rate-limited" } else { "tree-unavailable" }
+        return .Some(out)
+    }
+    let skills = ght_read_skills(owner_repo, tree, parsed, req.include_internal)
+    if skills.is_empty() { return .None }
+    let reqs: Vec<HttpReq> = []
+    for s in skills { reqs.push(ght_download_req(owner_repo, s.slug)) }
+    if !App.rate_limited() { reqs.push(ght_api_req(ght_commit_endpoint(owner_repo, tree), "")) }
+    let got = wkn_send(reqs)
+    let plain: Vec<Skill> = []
+    for i in 0..skills.len() {
+        skills[i].files = ght_keep_files(skills[i].repo_path, ght_snapshot_files(got[i])?)
+        if !ght_current(tree, skills[i].repo_path, skills[i].files) { return .None }
+        plain.push(skills[i].skill.clone())
+    }
+    out.commit = ght_tree_commit(owner_repo, tree, if got.len() > skills.len() { .Some(got[skills.len()].clone()) } else { .None })
+    if missing_requested_skill(plain, fsrc_requested(req, parsed)) { return .None }
+    out.via = "blob"
+    ght_stage(mut out, tree, skills)?
+    out.tree = .Some(tree)
+    .Some(out)
+}

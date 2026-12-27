@@ -1,13 +1,343 @@
 namespace skl
 
-pub fn fetch_well_known_candidates(base_url: str, headers: Vec<(str, str)>) -> Vec<WellKnownCandidate> needs { World } { [] }
+const WKN_SCHEMA: str = "https://schemas.agentskills.io/discovery/0.2.0/schema.json"
 
-pub fn fetch_well_known_entry(e: WellKnownEntry) -> WellKnownSkill needs { World } fails { Fault } { fail plain("unported") }
+const WKN_DIRS: [str; 2] = [".well-known/agent-skills", ".well-known/skills"]
 
-pub fn well_known_skill_digest(s: WellKnownSkill) -> str { "" }
+const WKN_BODY_MAX: u64 = 16777216
 
-pub fn well_known_source_identifier(raw_url: str) -> str { "" }
+const WKN_ARTIFACT_MAX: u64 = 67108864
 
-pub fn is_skills_sh_pack_url(raw_url: str) -> bool { false }
+priv struct WknGot {
+    skill: Option<WellKnownSkill> = .None
+    paths: Vec<str> = []
+    tampered: Option<Fault> = .None
+    missing: Option<Fault> = .None
+}
 
-pub fn pack_skill_pointer(s: WellKnownSkill) -> Option<PackPointer> { .None }
+priv struct WknFound {
+    entry: WellKnownEntry = WellKnownEntry {}
+    pub skill: WellKnownSkill = WellKnownSkill {}
+    pub paths: Vec<str> = []
+}
+
+priv fn wkn_send(move reqs: Vec<HttpReq>) -> Vec<HttpResp> needs { Http } {
+    let sent: Vec<HttpReq> = []
+    let slots: Vec<Option<u64>> = []
+    for r in move reqs {
+        let .Some(url) = wkn_request_url(r.url) else {
+            slots.push(.None)
+            continue
+        }
+        r.url = url
+        slots.push(.Some(sent.len()))
+        sent.push(r)
+    }
+    let got = Http.send(sent)
+    if sent.len() == slots.len() { return got }
+    let out: Vec<HttpResp> = []
+    for s in slots { out.push(if s is .Some(i) { got[i].clone() } else { HttpResp { error: "invalid URL" } }) }
+    out
+}
+
+priv fn wkn_first_json(resp: HttpResp) -> Option<std.json.Value> {
+    if !resp.ok() { return .None }
+    let text = resp.text()
+    let stream = std.json.Cursor.new(text)
+    let doc = (stream.next_doc() catch { std.json.Bad { .. } => return .None })?
+    let raw = doc.raw() catch { std.json.Bad { .. } => return .None }
+    let v = std.json.Value.parse_bytes(raw) catch { std.json.Bad { .. } => return .None }
+    .Some(v)
+}
+
+priv fn wkn_name_ok(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 || s.starts_with("-") || s.ends_with("-") || s.contains("--") { return false }
+    for i in 0..s.len() { if !std.text.is_ascii_lower(s.byte(i)) && !std.text.is_ascii_digit(s.byte(i)) && s.byte(i) != '-' { return false } }
+    true
+}
+
+priv fn wkn_file_ok(s: str) -> bool {
+    !s.is_empty() && !s.starts_with("/") && !s.starts_with("\\") && !s.contains("..") && !s.contains("\0")
+}
+
+priv fn wkn_utf16_len(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() { n += if c >= 0x10000 { 2 } else { 1 } }
+    n
+}
+
+priv fn wkn_hex64(s: str) -> bool { s.len() == 64 && std.enc.is_lower_hex(s) }
+
+priv fn wkn_v2_entry(e: std.json.Value, base: WknUrl) -> Option<WellKnownEntry> {
+    let name = json_str(e, "name")
+    let description = json_str(e, "description")
+    let entry_type = json_str(e, "type")
+    let url = json_str(e, "url")
+    let digest = json_str(e, "digest")
+    if !wkn_name_ok(name) || description.is_empty() || wkn_utf16_len(description) > 1024 || url.is_empty() { return .None }
+    if entry_type != "skill-md" && entry_type != "archive" { return .None }
+    if !digest.starts_with("sha256:") || !wkn_hex64(strip_prefix(digest, "sha256:")) { return .None }
+    let artifact_url = base.resolve(wkn_url(url)?).text()
+    .Some(WellKnownEntry { version: "0.2.0", name, description, entry_type, artifact_url, digest, raw: e.clone() })
+}
+
+priv fn wkn_v1_entry(e: std.json.Value, base_url: str, dir: str) -> Option<WellKnownEntry> {
+    let name = json_str(e, "name")
+    let description = json_str(e, "description")
+    let listed = e.get_view("files")?
+    let files = json_strs(listed)
+    if !wkn_name_ok(name) || description.is_empty() || files.is_empty() || files.len() != listed.len() { return .None }
+    let has_md = false
+    for f in files {
+        if !wkn_file_ok(f) { return .None }
+        if std.text.eq_ignore_ascii_case(f, "skill.md") { has_md = true }
+    }
+    if !has_md { return .None }
+    .Some(WellKnownEntry { version: "0.1.0", name, description, files, base_url: base_url.clone(), well_known_dir: dir.clone(), raw: e.clone() })
+}
+
+priv fn wkn_entries(index: std.json.Value, index_url: str, dir: str) -> Option<Vec<WellKnownEntry>> {
+    let skills = index.get_view("skills")?
+    let base = wkn_url(index_url)?
+    let out: Vec<WellKnownEntry> = []
+    if !skills.is_array() { return .None }
+    if index.get_view("$$schema") is .Some(_) {
+        if json_str(index, "$$schema") != WKN_SCHEMA { return .None }
+        for i in 0..skills.len() { if wkn_v2_entry(skills.at_view(i)?, base) is .Some(e) { out.push(e) } }
+        return .Some(out)
+    }
+    let root = "${base.scheme}://${base.host}${strip_suffix(base.path, "/$dir/index.json")}"
+    for i in 0..skills.len() { out.push(wkn_v1_entry(skills.at_view(i)?, root, dir)?) }
+    .Some(out)
+}
+
+pub fn fetch_well_known_candidates(base_url: str, headers: Vec<(str, str)>) -> Vec<WellKnownCandidate> needs { World } {
+    let .Some(u) = wkn_url(base_url) else { return [] }
+    if u.host.is_empty() { return [] }
+    let origin = "${u.scheme}://${u.host}"
+    let base = "$origin${strip_suffix(u.esc, "/")}"
+    let tries: Vec<(str, str)> = []
+    for dir in WKN_DIRS {
+        tries.push((base.clone(), dir.clone()))
+        if base != origin { tries.push((origin.clone(), dir.clone())) }
+    }
+    let reqs: Vec<HttpReq> = []
+    for t in tries { reqs.push(HttpReq { url: "${t.0}/${t.1}/index.json", headers: headers.clone(), timeout_ms: 10000, max_bytes: WKN_BODY_MAX }) }
+    let got = wkn_send(reqs)
+    let out: Vec<WellKnownCandidate> = []
+    for i in 0..tries.len() {
+        let .Some(index) = wkn_first_json(got[i]) else { continue }
+        let index_url = "${tries[i].0}/${tries[i].1}/index.json"
+        let entries = wkn_entries(index, index_url, tries[i].1) ?? []
+        if !entries.is_empty() { out.push(WellKnownCandidate { entries, resolved_base_url: tries[i].0.clone(), index_url }) }
+    }
+    out
+}
+
+priv fn wkn_dir_url(e: WellKnownEntry) -> str { "${strip_suffix(e.base_url, "/")}/${e.well_known_dir}/${e.name}" }
+
+priv fn wkn_others(e: WellKnownEntry) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in e.files { if !std.text.eq_ignore_ascii_case(f, "skill.md") { out.push(f.clone()) } }
+    out
+}
+
+priv fn wkn_main_url(e: WellKnownEntry) -> str { if e.version == "0.1.0" { "${wkn_dir_url(e)}/SKILL.md" } else { e.artifact_url.clone() } }
+
+priv fn wkn_digest(data: [u8]) -> str { "sha256:${std.enc.hex_32(std.crypto.sha256(data))}" }
+
+priv fn wkn_skill(e: WellKnownEntry, move files: Vec<SkillFile>) -> Option<WellKnownSkill> {
+    let at = files.find_index({ f => f.path == "SKILL.md" })?
+    let content = std.text.from_utf8_lossy(files[at].content)
+    let parsed = parse_frontmatter(content) catch { Fault { .. } => return .None }
+    let name = parsed.0.get_view("name")?.as_str()?
+    let description = parsed.0.get_view("description")?.as_str()?
+    let given = if parsed.0.get_view("metadata") is .Some(m) { m.to_owned() } else { std.json.Value.Null }
+    .Some(WellKnownSkill {
+        name: sanitize_metadata(name), description: sanitize_metadata(description), content, install_name: e.name.clone()
+        source_url: wkn_main_url(e), metadata: if given.is_object() { given } else { .Null }, files
+        version: e.version.clone(), digest: e.digest.clone(), index_entry: e.raw.clone()
+    })
+}
+
+priv fn wkn_unpack(data: Vec<u8>, url: str, kind: str) -> Option<Vec<SkillFile>> {
+    let lower = std.text.lower(url)
+    let magic = if data.len() >= 2 { (data[0], data[1]) } else { (0u8, 0u8) }
+    let files: Vec<SkillFile> = []
+    if kind.contains("application/zip") || lower.ends_with(".zip") || (magic.0 == 0x50 && magic.1 == 0x4b) {
+        for f in read_zip_archive(data, 52428800, 1000) catch { Fault { .. } => return .None } { wkn_put_file(mut files, f.clone()) }
+    } else if kind.contains("application/gzip") || kind.contains("application/x-gzip") || lower.ends_with(".tar.gz") || lower.ends_with(".tgz") || (magic.0 == 0x1f && magic.1 == 0x8b) {
+        files = wkn_untar_gz(data)?
+    }
+    files.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    .Some(files)
+}
+
+priv fn wkn_read(e: WellKnownEntry, resp: HttpResp) -> WknGot {
+    if !resp.ok() { return WknGot {} }
+    if e.version != "0.1.0" {
+        let actual = wkn_digest(resp.body)
+        if actual != e.digest { return WknGot { tampered: .Some(err_well_known_digest(e.name, e.digest, actual)) } }
+    }
+    let files: Vec<SkillFile> = []
+    if e.entry_type == "archive" {
+        files = wkn_unpack(resp.body, e.artifact_url, resp.header("content-type")) ?? []
+    } else { files.push(SkillFile { path: "SKILL.md", content: resp.body.clone() }) }
+    let paths: Vec<str> = []
+    for f in files { paths.push(f.path.clone()) }
+    paths.append_move(wkn_others(e))
+    WknGot { skill: wkn_skill(e, files), paths }
+}
+
+priv fn wkn_file_fault(e: WellKnownEntry, file: str, resp: HttpResp) -> Fault {
+    let status = if resp.too_large && resp.status == 0 { 200 } else { resp.status }
+    err_well_known_file_fetch_failed(sanitize_metadata(e.name), sanitize_metadata(file), if status == 0 { .None } else { .Some(status) })
+}
+
+priv fn wkn_req(url: str, max_bytes: u64) -> HttpReq { HttpReq { url: url.clone(), max_bytes } }
+
+priv fn wkn_fetch(entries: Vec<WellKnownEntry>, with_files: bool) -> Vec<WknGot> needs { Http } {
+    let reqs: Vec<HttpReq> = []
+    for e in entries {
+        reqs.push(wkn_req(wkn_main_url(e), if e.version == "0.1.0" { WKN_BODY_MAX } else { WKN_ARTIFACT_MAX }))
+        if with_files { for f in wkn_others(e) { reqs.push(wkn_req("${wkn_dir_url(e)}/$f", WKN_BODY_MAX)) } }
+    }
+    let got = wkn_send(reqs)
+    let out: Vec<WknGot> = []
+    let at: u64 = 0
+    for e in entries {
+        let one = wkn_read(e, got[at])
+        at += 1
+        if with_files {
+            let others = wkn_others(e)
+            let rest = got.view_of()[at..at + others.len()]
+            if one.skill is .Some(s) { one = wkn_with_files(e, s.clone(), one.paths, others, rest) }
+            at += others.len()
+        }
+        out.push(one)
+    }
+    out
+}
+
+priv fn wkn_with_files(e: WellKnownEntry, move skill: WellKnownSkill, paths: Vec<str>, others: Vec<str>, got: [HttpResp]) -> WknGot {
+    for i in 0..others.len() {
+        if !got[i].ok() { return WknGot { skill: .Some(skill), missing: .Some(wkn_file_fault(e, others[i], got[i])) } }
+        wkn_put_file(mut skill.files, SkillFile { path: others[i].clone(), content: got[i].body.clone() })
+    }
+    WknGot { skill: .Some(skill), paths: paths.clone() }
+}
+
+pub fn fetch_well_known_entry(e: WellKnownEntry) -> WellKnownSkill needs { World } fails { Fault } {
+    let got = wkn_fetch([e.clone()], true)
+    if got[0].tampered is .Some(f) { fail f.clone() }
+    if got[0].missing is .Some(f) { fail f.clone() }
+    if got[0].skill is .Some(s) { s.clone() } else { WellKnownSkill {} }
+}
+
+priv fn wkn_load_others(e: WellKnownEntry, main: Vec<u8>) -> WellKnownSkill needs { Http } fails { Fault } {
+    let others = wkn_others(e)
+    let reqs: Vec<HttpReq> = []
+    for f in others { reqs.push(wkn_req("${wkn_dir_url(e)}/$f", WKN_BODY_MAX)) }
+    let base = WellKnownSkill { files: [SkillFile { path: "SKILL.md", content: main.clone() }], digest: e.digest.clone() }
+    let got = wkn_with_files(e, base, [], others, wkn_send(reqs))
+    if got.missing is .Some(f) { fail f.clone() }
+    if got.skill is .Some(s) { s.clone() } else { WellKnownSkill {} }
+}
+
+priv fn wkn_usable(entries: Vec<WellKnownEntry>, internal: bool, with_files: bool) -> Vec<WknFound> needs { Http } fails { Fault } {
+    let got = wkn_fetch(entries, with_files)
+    for g in got { if g.tampered is .Some(f) { fail f.clone() } }
+    let out: Vec<WknFound> = []
+    let missing: Option<Fault> = .None
+    for i in 0..got.len() {
+        let .Some(s) = got[i].skill else { continue }
+        if !internal && is_internal_skill(s.metadata) { continue }
+        if missing.is_none() { missing = got[i].missing.clone() }
+        out.push(WknFound { entry: entries[i].clone(), skill: s.clone(), paths: got[i].paths.clone() })
+    }
+    if missing is .Some(f) { fail f }
+    out
+}
+
+priv fn wkn_discover(raw_url: str, include_internal: bool, with_files: bool) -> Vec<WknFound> needs { World } fails { Fault } {
+    let internal = include_internal || should_install_internal_skills()
+    let u = wkn_url(raw_url) ?? WknUrl {}
+    let scope = strip_suffix(u.esc, "/")
+    let root = "${u.scheme}://${u.host}"
+    let hidden = false
+    for c in fetch_well_known_candidates(raw_url, []) {
+        if !scope.is_empty() && c.resolved_base_url == root {
+            hidden = true
+            continue
+        }
+        let found = wkn_usable(c.entries, internal, with_files)?
+        if !found.is_empty() { return found }
+    }
+    if hidden { fail err_well_known_scope(scope, root) }
+    []
+}
+
+priv fn wkn_lead_unit(c: u32) -> u32 { if c >= 0x10000 { 0xd7c0 + (c >> 10) } else { c } }
+
+priv fn wkn_utf16_cmp(a: str, b: str) -> Ordering {
+    let ys: Vec<std.text.Char> = []
+    for c in b.chars() { ys.push(c) }
+    let i: u64 = 0
+    for x in a.chars() {
+        if i >= ys.len() { return .Greater }
+        let y = ys[i]
+        i += 1
+        if x == y { continue }
+        let lead = wkn_lead_unit(x).cmp(wkn_lead_unit(y))
+        return if lead != .Equal { lead } else if x < y { .Less } else { .Greater }
+    }
+    if i < ys.len() { .Less } else { .Equal }
+}
+
+pub fn well_known_skill_digest(s: WellKnownSkill) -> str {
+    if !s.digest.is_empty() { return s.digest.clone() }
+    let order: Vec<u64> = []
+    for i in 0..s.files.len() { order.push(i) }
+    order.sort_by { a, b => wkn_utf16_cmp(s.files[a].path, s.files[b].path) }
+    let h = std.crypto.Sha256.new()
+    for i in order {
+        h.update(s.files[i].path)
+        h.update(b"\x00")
+        h.update(s.files[i].content)
+        h.update(b"\x00")
+    }
+    "sha256:${std.enc.hex_32(h.finish())}"
+}
+
+pub fn well_known_source_identifier(raw_url: str) -> str {
+    let host = if wkn_url(raw_url) is .Some(u) { u.hostname() } else { "" }
+    if host.is_empty() { "unknown" } else { strip_prefix(host, "www.") }
+}
+
+pub fn is_skills_sh_pack_url(raw_url: str) -> bool {
+    let .Some(u) = wkn_url(raw_url) else { return false }
+    strip_prefix(u.hostname(), "www.") == "skills.sh" && u.path.starts_with("/p/") && u.path.len() > 3 && u.path.byte(3) != '/'
+}
+
+priv fn wkn_word(s: str, marks: str) -> bool {
+    for i in 0..s.len() { if !std.text.is_ascii_alnum(s.byte(i)) && !wkn_in(s.byte(i), marks) { return false } }
+    !s.is_empty()
+}
+
+priv fn wkn_repo_ok(repo: str) -> bool {
+    let .Some(p) = cut(repo, "/") else { return false }
+    !repo.contains("..") && !p.0.starts_with("-") && wkn_word(p.0, "-") && wkn_word(p.1, "._-")
+}
+
+priv fn wkn_skill_ok(skill: str) -> bool {
+    !skill.contains("..") && wkn_word(skill, "._-") && std.text.is_ascii_alnum(skill.byte(0))
+}
+
+pub fn pack_skill_pointer(s: WellKnownSkill) -> Option<PackPointer> {
+    let given = s.index_entry.get_view("source")?
+    let repo = json_str(given, "repo")
+    let skill = json_str(given, "skill")
+    let tree_hash = json_str(given, "treeHash")
+    if !wkn_hex64(tree_hash) || !wkn_repo_ok(repo) || !wkn_skill_ok(skill) { return .None }
+    .Some(PackPointer { repo, skill, tree_hash })
+}
