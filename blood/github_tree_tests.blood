@@ -6,12 +6,6 @@ priv fn rt_remote_boot(root: str, extra: Vec<(str, str)>) -> Boot {
     Boot { vars, args: [], cwd: "$root/work" }
 }
 
-priv fn rt_remote_ready() -> bool {
-    let probe = "---\nname: a\ndescription: b\n---\n"
-    let parsed = if (try parse_frontmatter(probe)) is .Ok(p) { json_str(p.0, "name") == "a" } else { false }
-    parsed && encode_uri_component("a b") == "a%20b" && to_skill_slug("A b") == "a-b" && !git_blob_sha1("").is_empty() && !hash_skill_files([]).is_empty()
-}
-
 priv fn rt_skill_page(name: str, extra: str) -> str { "---\nname: $name\ndescription: The $name skill\n$extra---\nBody of $name\n" }
 
 priv fn rt_plain_tree(paths: Vec<str>) -> RepoTree {
@@ -125,15 +119,13 @@ test "snapshots write each skill with its hashes and commit" {
         let md = rt_skill_page("foo", "")
         let repo = RtRepo { blobs: [("skills/foo/SKILL.md", md.clone()), ("skills/foo/ref.md", "ref")], extra: ["skills/foo/", "skills/foo/metadata.json"], snapshots: [("foo", [("SKILL.md", md.clone()), ("ref.md", "ref")])] }
         provide { App.Live(rt_remote_boot(root, [])), Http.Fake(rt_repo_routes(repo)) } {
-            if rt_remote_ready() {
-                let f = rt_repo_fetch(SourceRequest {}, rt_repo_source())?
-                assert f.via == "blob" && f.commit == "0123456789abcdef0123456789abcdef01234567" && f.skills.len() == 1 && f.tree.is_some()
-                let s = f.skills[0]
-                assert s.skill.name == "foo" && s.skill.raw_content == md && s.skill_path == "skills/foo/SKILL.md" && s.folder_hash == "sha-skills/foo"
-                assert s.skill.path == "${f.temp_dir}/tree/skills/foo" && f.temp_dir.starts_with("$root/tmp/skills-blob-")
-                assert s.computed_hash == skill_folder_hash(s.skill.path)?
-                assert read_text(join(s.skill.path, "ref.md"))? == "ref"
-            }
+            let f = rt_repo_fetch(SourceRequest {}, rt_repo_source())?
+            assert f.via == "blob" && f.commit == "0123456789abcdef0123456789abcdef01234567" && f.skills.len() == 1 && f.tree.is_some()
+            let s = f.skills[0]
+            assert s.skill.name == "foo" && s.skill.raw_content == md && s.skill_path == "skills/foo/SKILL.md" && s.folder_hash == "sha-skills/foo"
+            assert s.skill.path == "${f.temp_dir}/tree/skills/foo" && f.temp_dir.starts_with("$root/tmp/skills-blob-")
+            assert s.computed_hash == skill_folder_hash(s.skill.path)?
+            assert read_text(join(s.skill.path, "ref.md"))? == "ref"
         }
         remove_all(root)?
     }
@@ -145,13 +137,11 @@ test "a root skill keeps only its SKILL.md" {
         let md = rt_skill_page("root-skill", "")
         let repo = RtRepo { blobs: [("SKILL.md", md.clone()), ("README.md", "readme")], snapshots: [("root-skill", [("SKILL.md", md.clone()), ("README.md", "readme")])] }
         provide { App.Live(rt_remote_boot(root, [])), Http.Fake(rt_repo_routes(repo)) } {
-            if rt_remote_ready() {
-                let f = rt_repo_fetch(SourceRequest {}, rt_repo_source())?
-                assert f.skills.len() == 1 && f.skills[0].skill_path == "SKILL.md" && f.skills[0].folder_hash == "root-sha"
-                assert f.skills[0].skill.path == "${f.temp_dir}/root" && list_dir(f.skills[0].skill.path).len() == 1
-                assert rt_repo_fetch(SourceRequest {}, ParsedSource { git_ref: "v1", ..rt_repo_source() })?.via == "none"
-                assert rt_repo_fetch(SourceRequest { skills: ["other"] }, rt_repo_source())?.via == "none"
-            }
+            let f = rt_repo_fetch(SourceRequest {}, rt_repo_source())?
+            assert f.skills.len() == 1 && f.skills[0].skill_path == "SKILL.md" && f.skills[0].folder_hash == "root-sha"
+            assert f.skills[0].skill.path == "${f.temp_dir}/root" && list_dir(f.skills[0].skill.path).len() == 1
+            assert rt_repo_fetch(SourceRequest {}, ParsedSource { git_ref: "v1", ..rt_repo_source() })?.via == "none"
+            assert rt_repo_fetch(SourceRequest { skills: ["other"] }, rt_repo_source())?.via == "none"
         }
         remove_all(root)?
     }
@@ -171,7 +161,7 @@ test "an incomplete, stale or missing snapshot falls back" {
         ]
         for c in cases {
             provide { App.Live(rt_remote_boot(root, [])), Http.Fake(rt_repo_routes(c)) } {
-                if rt_remote_ready() { assert rt_repo_fetch(SourceRequest {}, rt_repo_source())?.via == "none" }
+                assert rt_repo_fetch(SourceRequest {}, rt_repo_source())?.via == "none"
             }
         }
         assert list_dir("$root/tmp").is_empty()
@@ -191,7 +181,7 @@ test "filters, internal skills and skills.sh.json select snapshots" {
             snapshots: [("foo", [("SKILL.md", foo)]), ("bar", [("SKILL.md", bar)]), ("secret", [("SKILL.md", secret)])]
         }
         provide { App.Live(rt_remote_boot(root, [])), Http.Fake(rt_repo_routes(repo)) } {
-            if rt_remote_ready() && !parse_skills_sh_paths(config).is_empty() {
+            if !parse_skills_sh_paths(config).is_empty() {
                 assert rt_repo_names(rt_repo_fetch(SourceRequest {}, rt_repo_source())?) == "foo bar"
                 assert rt_repo_names(rt_repo_fetch(SourceRequest { include_internal: true }, rt_repo_source())?) == "foo secret bar"
                 assert rt_repo_names(rt_repo_fetch(SourceRequest {}, ParsedSource { skill_filter: "Bar", ..rt_repo_source() })?) == "bar"
@@ -206,13 +196,11 @@ test "an unreadable tree reports why" {
         let root = test_root("blobwhy")
         let limited = HttpResp { headers: [("x-ratelimit-remaining", "0")], ..page(403, "{}") }
         provide { App.Live(rt_remote_boot(root, [])), Http.Fake([("$RT_API/git/trees/HEAD?recursive=1", limited)]) } {
-            if rt_remote_ready() {
-                let f = rt_repo_fetch(SourceRequest {}, rt_repo_source())?
-                assert f.via == "" && f.blob_fallback == "rate-limited" && App.rate_limited()
-            }
+            let f = rt_repo_fetch(SourceRequest {}, rt_repo_source())?
+            assert f.via == "" && f.blob_fallback == "rate-limited" && App.rate_limited()
         }
         provide { App.Live(rt_remote_boot(root, [])), Http.Fake([]) } {
-            if rt_remote_ready() { assert rt_repo_fetch(SourceRequest {}, rt_repo_source())?.blob_fallback == "tree-unavailable" && !App.rate_limited() }
+            assert rt_repo_fetch(SourceRequest {}, rt_repo_source())?.blob_fallback == "tree-unavailable" && !App.rate_limited()
         }
         remove_all(root)?
     }
@@ -225,19 +213,15 @@ test "a private or limited tree is read again through gh" {
         let script = "#!/bin/sh\n[ \"$$GH_PROMPT_DISABLED\" = 1 ] || exit 1\ncase \"$$*\" in\n  *trees/HEAD*) exit 1 ;;\n  \"api repos/o/r/git/trees/main?recursive=1 --method GET --hostname github.com\") echo '{\"sha\":\"viagh\",\"tree\":[]}' ;;\n  *) exit 2 ;;\nesac\n"
         write_file("$root/bin/gh", std.bytes.of_str(script), 493)?
         provide { App.Live(rt_remote_boot(root, [])), Http.Fake([]) } {
-            if rt_remote_ready() {
-                let t = fetch_repo_tree("o/r", "") ?? RepoTree {}
-                assert t.sha == "viagh" && t.branch == "main"
-                assert fetch_repo_tree("o/r", "dev").is_none()
-            }
+            let t = fetch_repo_tree("o/r", "") ?? RepoTree {}
+            assert t.sha == "viagh" && t.branch == "main"
+            assert fetch_repo_tree("o/r", "dev").is_none()
         }
         let flaky: Vec<(str, HttpResp)> = [("https://api.github.com/repos/o/r/git/trees/HEAD?recursive=1", page(500, "")), ("https://api.github.com/repos/o/r/git/trees/main?recursive=1", page(200, "{\"sha\":\"web\",\"tree\":[]}"))]
         provide { App.Live(rt_remote_boot(root, [])), Http.Fake(flaky) } {
-            if rt_remote_ready() {
-                assert (fetch_repo_tree("o/r", "") ?? RepoTree {}).sha == "web"
-                App.set_rate_limited(true)
-                assert (fetch_repo_tree("o/r", "") ?? RepoTree {}).sha == "viagh"
-            }
+            assert (fetch_repo_tree("o/r", "") ?? RepoTree {}).sha == "web"
+            App.set_rate_limited(true)
+            assert (fetch_repo_tree("o/r", "") ?? RepoTree {}).sha == "viagh"
         }
         remove_all(root)?
     }
@@ -249,7 +233,7 @@ test "a commit is pinned only while the branch still has the tree" {
         let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         let body = "[{\"sha\":\"$sha\",\"commit\":{\"tree\":{\"sha\":\"deadbeef\"}}}]"
         provide { App.Live(rt_remote_boot(root, [])), Http.Fake([("$RT_API/commits?per_page=1&sha=main", page(200, body)), ("$RT_API/commits?per_page=1", page(200, body))]) } {
-            if rt_remote_ready() && is_commit_sha(sha) {
+            if is_commit_sha(sha) {
                 assert ght_tree_commit("vercel-labs/demo", RepoTree { sha: "deadbeef", branch: "main" }, .None) == sha
                 assert ght_tree_commit("vercel-labs/demo", RepoTree { sha: sha.clone(), branch: "HEAD" }, .None) == sha
                 assert ght_tree_commit("vercel-labs/demo", RepoTree { sha: "moved", branch: "main" }, .None) == ""

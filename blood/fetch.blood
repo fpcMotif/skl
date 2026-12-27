@@ -38,7 +38,7 @@ priv fn fsrc_write_all(jobs: Vec<FsrcJob>) needs { World } fails { Fault } {
         for j in jobs { fsrc_write_one(j)? }
         return
     }
-    let faults = std.tasks.par_map_dynamic(jobs, 1) { j => fsrc_write_files(j) }
+    let faults = std.tasks.for_n_bounded(jobs.len(), FS_LANES) { i => fsrc_write_files(jobs[i]) }
     for got in faults { if got is .Some(e) { fail e.clone() } }
 }
 
@@ -167,7 +167,8 @@ priv fn fsrc_download(req: SourceRequest, plan: FsrcPlan) -> FetchedSource needs
 }
 
 priv fn fsrc_zip(url: str, git_ref: str, yes: bool) -> DownloadedSource needs { World } fails { Fault } {
-    let repo: Option<GitHubRepoInfo> = if is_github_https_clone_url(url) { parse_github_repo_url(url) } else { .None }
+    let host = github_host()
+    let repo: Option<GitHubRepoInfo> = if is_github_https_clone_url_on(url, host) { parse_github_repo_url_on(url, host) } else { .None }
     let .Some(r) = repo else { fail diag("GIT_CLONE_FAILED", "Failed to clone $url: git is not installed or not on PATH") }
     if !yes {
         fail diag("GIT_CLONE_FAILED", "Failed to clone $url: git is not installed. Re-run with --yes to download a public ZIP archive of the repository instead (default branch or the given ref only; private repositories are not supported).")

@@ -4,6 +4,7 @@ priv const AR_REPO_MAX: u64 = 268435456
 priv const AR_REPO_UNPACKED_MAX: u64 = 1073741824
 priv const AR_CACHE_MAX: u64 = 33554432
 priv const AR_CACHE_KEEP: u64 = 32
+priv const AR_ABSENT_NS: i64 = 86400000000000
 
 priv struct ArTree { commit: str = "", dirs: std.Map<str, bool> = std.Map.new(), files: Vec<ArEntry> = [], links: Vec<ArEntry> = [], has_attributes: bool = false }
 
@@ -111,7 +112,7 @@ priv fn ar_write_node(s: ArStream, e: ArEntry, root: str) -> bool needs { World 
 
 priv fn ar_write_tree(s: ArStream, t: ArTree, temp: str, root: str) needs { World } fails { Fault } {
     for d in t.dirs.keys_view() { ar_make_dir(join(root, d))? }
-    let written = std.tasks.par_map_dynamic(t.files, 1) { f => ar_write_node(s, f, root) }
+    let written = std.tasks.for_n_bounded(t.files.len(), FS_LANES) { i => ar_write_node(s, t.files[i], root) }
     if written.contains(false) { fail ar_odd("name collision") }
     for l in t.links { make_symlink(l.link, join(root, l.name))? }
     write_text_file(join(temp, ".skl-commit"), "${t.commit}\n")?
@@ -144,15 +145,25 @@ priv fn ar_cache_load(path: str) -> ArCached needs { World } {
     ArCached { etag: std.text.from_utf8_lossy(raw.view_of()[0..end]), body: raw.slice(end + 1, raw.len()) }
 }
 
-priv fn ar_cache_store(path: str, etag: str, body: Vec<u8>) needs { World } fails { Fault } {
-    if path.is_empty() || etag.is_empty() || body.len() > AR_CACHE_MAX { return }
+priv fn ar_cache_put(path: str, raw: [u8]) needs { World } fails { Fault } {
     let dir = dir_name(path)
     mkdir_all(dir_name(dir))?
     let _ = try std.sys.Fs.create_dir_mode(dir, 0o700)
+    write_atomic_file(path, raw)?
+    ar_cache_trim(dir)
+}
+
+priv fn ar_cache_store(path: str, etag: str, body: Vec<u8>) needs { World } fails { Fault } {
+    if path.is_empty() || etag.is_empty() || body.len() > AR_CACHE_MAX { return }
     let raw = std.bytes.of_str("$etag\n")
     raw.push_bytes(body.view_of())
-    write_atomic_file(path, raw.view_of())?
-    ar_cache_trim(dir)
+    ar_cache_put(path, raw.view_of())?
+}
+
+priv fn ar_known_absent(path: str) -> bool needs { World } {
+    if path.is_empty() { return false }
+    let .Some(st) = link_stat(path) else { return false }
+    st.kind == .File && st.len == 0 && std.sys.Clock.wall().ns - st.modified.ns < AR_ABSENT_NS
 }
 
 priv fn ar_cache_trim(dir: str) needs { World } {
@@ -191,6 +202,7 @@ pub fn download_repo_tarball(owner_repo: str, git_ref: str, token: str) -> Optio
     if !App.env("SKL_NO_TARBALL").is_empty() || !ar_repo_ok(owner_repo) || !ar_ref_ok(git_ref) { return .None }
     let name = non_empty(git_ref, "HEAD")
     let slot = ar_cache_file("$owner_repo $name")
+    if ar_known_absent(slot) { return .None }
     let kept = ar_cache_load(slot)
     let got = Http.send(ar_repo_requests(owner_repo, name, token, kept.etag))
     if got[0].status == 304 && !kept.etag.is_empty() {
@@ -198,6 +210,7 @@ pub fn download_repo_tarball(owner_repo: str, git_ref: str, token: str) -> Optio
         let _ = try remove_path(slot)
         return .None
     }
+    if got[0].status == 404 && !slot.is_empty() { let _ = try ar_cache_put(slot, []) }
     if got[0].status != 200 || !got[0].ok() { return .None }
     let d = ar_repo_source(git_ref, got[0].body, .Some(got[1].clone())) catch { Fault { .. } => return .None }
     let _ = try ar_cache_store(slot, got[0].header("etag"), got[0].body)

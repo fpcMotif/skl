@@ -115,7 +115,7 @@ test "links stay right when the agent dir itself is a link elsewhere" {
             make_symlink("../../.agents/skills/deep", link)?
             let r = int_run(root, "deep", "claude-code", InstallOptions {})?
             assert r.success && !r.symlink_failed
-            assert read_symlink(link) == .Some("../../../../work/.agents/skills/deep") && in_real(link) == .Some(canonical.clone())
+            assert read_symlink(link) == .Some("../../../../work/.agents/skills/deep") && eval_symlinks(link) == .Some(canonical.clone())
             remove_path(link)?
             make_symlink(canonical, link)?
             assert int_run(root, "deep", "claude-code", InstallOptions {})?.success
@@ -173,7 +173,7 @@ test "link mode links the canonical dir to the source and the agent to the canon
         provide { App.Live(test_boot(root, [])), Http.Fake([]), std.sys.Stdio.Capture } {
             let r = int_run(root, "live", "claude-code", InstallOptions { mode: .Link })?
             assert r.success && r.mode == .Link
-            assert in_real(join(root, "work/.agents/skills/live")) == .Some(join(root, "src/live"))
+            assert eval_symlinks(join(root, "work/.agents/skills/live")) == .Some(join(root, "src/live"))
             assert read_symlink(join(root, "work/.claude/skills/live")) == .Some("../../.agents/skills/live")
         }
         remove_all(root)?

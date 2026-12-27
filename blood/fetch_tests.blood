@@ -1,14 +1,5 @@
 namespace skl
 
-priv fn rt_fetch_ready(root: str) -> bool needs { World } {
-    let probe = "$root/probe"
-    let made = try rt_put_skill(probe, "", "probe")
-    let found = if (try discover_skills(probe, "", DiscoverOptions {})) is .Ok(s) { s.len() == 1 } else { false }
-    let gone = try mkdtemp("skills-probe-")
-    let cleaned = if gone is .Ok(d) { (try cleanup_temp_dir(d)) is .Ok(_) } else { false }
-    rt_remote_ready() && made is .Ok(_) && found && cleaned
-}
-
 priv fn rt_put_skill(root: str, dir: str, name: str) needs { World } fails { Fault } {
     mkdir_all(join(root, dir))?
     write_text_file(join3(root, dir, "SKILL.md"), rt_skill_page(name, ""))?
@@ -65,19 +56,17 @@ test "local sources use the directory or its SKILL.md" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let root = test_root("local")
         provide { App.Live(rt_remote_boot(root, [])), Http.Fake([]) } {
-            if rt_fetch_ready(root) {
-                let src = "$root/work/src"
-                rt_put_skill(src, "skills/a", "a")?
-                rt_put_skill(src, "skills/b", "b")?
-                write_text_file("$src/file.txt", "x")?
-                let f = fetch_source(rt_at_local(src))?
-                assert f.via == "local" && f.temp_dir == "" && f.root_dir == src && f.source == src && f.source_type == "local" && rt_listed(f) == "a= b="
-                cleanup_source(mut f)
-                assert is_dir(src) && skill_list(f).len() == 2
-                let one = fetch_source(rt_at_local("$src/skills/a/SKILL.md"))?
-                assert rt_listed(one) == "a=" && one.root_dir == "$src/skills/a" && one.parsed.local_path == one.root_dir
-                for bad in ["$src/missing", "$src/file.txt"] { assert rt_failure(rt_at_local(bad)) == err_local_path_not_found(bad).text() }
-            }
+            let src = "$root/work/src"
+            rt_put_skill(src, "skills/a", "a")?
+            rt_put_skill(src, "skills/b", "b")?
+            write_text_file("$src/file.txt", "x")?
+            let f = fetch_source(rt_at_local(src))?
+            assert f.via == "local" && f.temp_dir == "" && f.root_dir == src && f.source == src && f.source_type == "local" && rt_listed(f) == "a= b="
+            cleanup_source(mut f)
+            assert is_dir(src) && skill_list(f).len() == 2
+            let one = fetch_source(rt_at_local("$src/skills/a/SKILL.md"))?
+            assert rt_listed(one) == "a=" && one.root_dir == "$src/skills/a" && one.parsed.local_path == one.root_dir
+            for bad in ["$src/missing", "$src/file.txt"] { assert rt_failure(rt_at_local(bad)) == err_local_path_not_found(bad).text() }
         }
         remove_all(root)?
     }
@@ -100,7 +89,7 @@ test "a cloned repo retries at full depth for a requested skill" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let root = test_root("clone")
         provide { App.Live(rt_git_boot(root)), Http.Fake([]) } {
-            if rt_fetch_ready(root) && is_git_installed() {
+            if is_git_installed() {
                 let req = rt_at_url("git", "file://${rt_git_repo(root)?}")
                 let f = fetch_source(SourceRequest { skills: ["nested"], ..req.clone() })?
                 assert f.via == "clone" && f.root_dir == f.temp_dir && f.source != "" && f.commit.len() == 40
@@ -128,22 +117,20 @@ test "well-known skills are written now or when loaded" {
         let root = test_root("fetchwk")
         let md = rt_skill_page("foo", "")
         provide { App.Live(rt_remote_boot(root, [])), Http.Fake(rt_wk_routes(md)) } {
-            if rt_fetch_ready(root) {
-                let req = rt_at_url("well-known", "https://www.h.test")
-                let f = fetch_source(req)?
-                assert f.via == "well-known" && f.source_type == "well-known" && f.source == "h.test" && f.root_dir == f.temp_dir && f.temp_dir.starts_with("$root/tmp/skills-wellknown-")
-                let s = f.skills[0]
-                assert s.install_name == "foo" && s.skill.name == "foo" && s.skill.path == "${f.temp_dir}/foo" && s.pack_pointer.is_none() && s.pending.is_none() && s.well_known_file_paths.is_empty()
-                assert s.source_url == "https://www.h.test/.well-known/skills/foo/SKILL.md" && read_text("${s.skill.path}/SKILL.md")? == md && read_text("${s.skill.path}/refs/ref.md")? == "ref"
-                let late = fetch_source(SourceRequest { defer_well_known_load: true, ..req })?
-                let one = late.skills[0].clone()
-                assert one.pending.is_some() && one.well_known_digest == "" && one.well_known_file_paths.len() == 2 && !path_exists("${one.skill.path}/refs/ref.md")
-                load_well_known(mut one)?
-                assert one.pending.is_none() && one.well_known_digest == s.well_known_digest && read_text("${one.skill.path}/refs/ref.md")? == "ref"
-                load_well_known(mut one)?
-                cleanup_source(mut f)
-                assert !path_exists(f.root_dir)
-            }
+            let req = rt_at_url("well-known", "https://www.h.test")
+            let f = fetch_source(req)?
+            assert f.via == "well-known" && f.source_type == "well-known" && f.source == "h.test" && f.root_dir == f.temp_dir && f.temp_dir.starts_with("$root/tmp/skills-wellknown-")
+            let s = f.skills[0]
+            assert s.install_name == "foo" && s.skill.name == "foo" && s.skill.path == "${f.temp_dir}/foo" && s.pack_pointer.is_none() && s.pending.is_none() && s.well_known_file_paths.is_empty()
+            assert s.source_url == "https://www.h.test/.well-known/skills/foo/SKILL.md" && read_text("${s.skill.path}/SKILL.md")? == md && read_text("${s.skill.path}/refs/ref.md")? == "ref"
+            let late = fetch_source(SourceRequest { defer_well_known_load: true, ..req })?
+            let one = late.skills[0].clone()
+            assert one.pending.is_some() && one.well_known_digest == "" && one.well_known_file_paths.len() == 2 && !path_exists("${one.skill.path}/refs/ref.md")
+            load_well_known(mut one)?
+            assert one.pending.is_none() && one.well_known_digest == s.well_known_digest && read_text("${one.skill.path}/refs/ref.md")? == "ref"
+            load_well_known(mut one)?
+            cleanup_source(mut f)
+            assert !path_exists(f.root_dir)
         }
         remove_all(root)?
     }
@@ -154,7 +141,7 @@ test "a blob fallback without git reports the clone failure" {
         let root = test_root("nogit")
         provide { App.Live(rt_remote_boot(root, [])), Http.Fake([]) } {
             let url = "https://github.com/vercel-labs/demo.git"
-            if rt_fetch_ready(root) && is_github_https_clone_url(url) && !is_git_installed() {
+            if is_github_https_clone_url(url) && !is_git_installed() {
                 assert rt_failure(rt_at_url("github", url)).contains("Failed to clone $url: git is not installed. Re-run with --yes")
                 assert rt_failure(rt_at_url("git", "file:///nowhere")) == "Failed to clone file:///nowhere: git is not installed or not on PATH"
                 assert rt_failure(SourceRequest { yes: true, ..rt_at_url("github", url) }).starts_with("Failed to clone $url: ")
@@ -170,24 +157,17 @@ priv fn rt_bundle(top: str, names: Vec<str>) -> HttpResp {
     HttpResp { status: 200, body: rt_tar_of(entries) }
 }
 
-priv fn rt_download_ready(root: str, url: str) -> bool needs { World } {
-    let .Ok(d) = try download_source(url, DownloadLimits {}) else { return false }
-    rt_fetch_ready(root) && (try cleanup_temp_dir(d.temp_dir)) is .Ok(_)
-}
-
 test "a site without an index is read as a download" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let root = test_root("fetchdl")
         let url = "https://h.test/bundle"
         provide { App.Live(rt_remote_boot(root, [])), Http.Fake([(url.clone(), rt_bundle("pkg", ["a", "b"]))]) } {
-            if rt_download_ready(root, url) {
-                let f = fetch_source(rt_at_url("well-known", url))?
-                assert f.via == "download" && f.source_type == "download" && f.source == url && f.source_url == url && base_name(f.root_dir) == "pkg"
-                assert rt_listed(f) == "a=skills/a/SKILL.md b=skills/b/SKILL.md"
-                cleanup_source(mut f)
-                assert !path_exists(f.root_dir)
-                assert rt_failure(rt_at_url("download", "https://h.test/missing")) != ""
-            }
+            let f = fetch_source(rt_at_url("well-known", url))?
+            assert f.via == "download" && f.source_type == "download" && f.source == url && f.source_url == url && base_name(f.root_dir) == "pkg"
+            assert rt_listed(f) == "a=skills/a/SKILL.md b=skills/b/SKILL.md"
+            cleanup_source(mut f)
+            assert !path_exists(f.root_dir)
+            assert rt_failure(rt_at_url("download", "https://h.test/missing")) != ""
         }
         remove_all(root)?
     }
@@ -209,20 +189,18 @@ test "notion packs are staged with a manifest" {
         let url = "https://h.test/one"
         provide { App.Live(rt_remote_boot(root, [])), Http.Fake([(url.clone(), rt_bundle("pkg", ["a", "b"]))]) } {
             rt_fake_ntn(root)?
-            if is_notion_source("notion") && rt_download_ready(root, url) {
-                let f = fetch_source(SourceRequest { source: "notion", parsed: .Some(ParsedSource { kind: "download", url: "notion" }), skills: ["p1"] })?
-                assert f.source == "notion" && f.source_url == "notion" && f.root_dir == f.temp_dir && f.temp_dir.starts_with("$root/tmp/skills-notion-")
-                assert rt_listed(f) == "a=skills/a/SKILL.md b=skills/b/SKILL.md" && f.skills[0].source_url == "notion://packs/p1"
-                assert f.skills[0].skill.path == "${f.root_dir}/packs/pack-1-team-kit/skills/a"
-                let manifest = json_parse(read_text("${f.root_dir}/.claude-plugin/marketplace.json")?) ?? .Null
-                assert json_compact(manifest, .Js) == "{\"metadata\":{\"pluginRoot\":\"./packs\"},\"plugins\":[{\"name\":\"Team \\\"Kit\\\"\",\"source\":\"./pack-1-team-kit\",\"skills\":[\"./skills/a\",\"./skills/b\"]}]}"
-                assert list_dir("$root/tmp").len() == 1
-                cleanup_source(mut f)
-                let bad = SourceRequest { source: "notion", parsed: .Some(ParsedSource { kind: "download", url: "notion" }) }
-                assert rt_failure(bad).starts_with("Failed to prepare Notion pack \"Bad\": ")
-                assert rt_failure(SourceRequest { skills: ["x", "y"], ..bad }) == "No matching Notion packs found for: x, y"
-                assert list_dir("$root/tmp").is_empty()
-            }
+            let f = fetch_source(SourceRequest { source: "notion", parsed: .Some(ParsedSource { kind: "download", url: "notion" }), skills: ["p1"] })?
+            assert f.source == "notion" && f.source_url == "notion" && f.root_dir == f.temp_dir && f.temp_dir.starts_with("$root/tmp/skills-notion-")
+            assert rt_listed(f) == "a=skills/a/SKILL.md b=skills/b/SKILL.md" && f.skills[0].source_url == "notion://packs/p1"
+            assert f.skills[0].skill.path == "${f.root_dir}/packs/pack-1-team-kit/skills/a"
+            let manifest = json_parse(read_text("${f.root_dir}/.claude-plugin/marketplace.json")?) ?? .Null
+            assert json_compact(manifest, .Js) == "{\"metadata\":{\"pluginRoot\":\"./packs\"},\"plugins\":[{\"name\":\"Team \\\"Kit\\\"\",\"source\":\"./pack-1-team-kit\",\"skills\":[\"./skills/a\",\"./skills/b\"]}]}"
+            assert list_dir("$root/tmp").len() == 1
+            cleanup_source(mut f)
+            let bad = SourceRequest { source: "notion", parsed: .Some(ParsedSource { kind: "download", url: "notion" }) }
+            assert rt_failure(bad).starts_with("Failed to prepare Notion pack \"Bad\": ")
+            assert rt_failure(SourceRequest { skills: ["x", "y"], ..bad }) == "No matching Notion packs found for: x, y"
+            assert list_dir("$root/tmp").is_empty()
         }
         remove_all(root)?
     }
@@ -235,11 +213,9 @@ test "a notion page is a download source" {
         let id = "0123456789abcdef0123456789abcdef"
         provide { App.Live(rt_remote_boot(root, [])), Http.Fake([(url.clone(), rt_bundle("pkg", ["a"]))]) } {
             rt_fake_ntn(root)?
-            if is_notion_source("notion") && rt_download_ready(root, url) {
-                let page_url = "https://www.notion.so/My-Skill-$id"
-                let f = fetch_source(rt_at_url("download", page_url))?
-                assert f.via == "download" && f.source == "https://www.notion.so/$id" && f.source_url == f.source && rt_listed(f) == "a=skills/a/SKILL.md"
-            }
+            let page_url = "https://www.notion.so/My-Skill-$id"
+            let f = fetch_source(rt_at_url("download", page_url))?
+            assert f.via == "download" && f.source == "https://www.notion.so/$id" && f.source_url == f.source && rt_listed(f) == "a=skills/a/SKILL.md"
         }
         remove_all(root)?
     }

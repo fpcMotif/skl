@@ -107,7 +107,7 @@ priv fn hs_folder_refs(dir: str) -> Vec<HsRef> needs { std.sys.Fs } fails { Faul
 }
 
 priv fn hs_read(refs: [HsRef]) -> Vec<Result<Vec<u8>, Fault>> needs { std.sys.Fs, std.tasks.Tasks } {
-    if refs.len() >= HS_READ_PARALLEL_FROM { return std.tasks.par_map_dynamic(refs, 32) { r => try read_bytes(r.full) } }
+    if refs.len() >= HS_READ_PARALLEL_FROM { return std.tasks.for_n_bounded(refs.len(), FS_LANES) { i => try read_bytes(refs[i].full) } }
     [try read_bytes(r.full) for r in refs]
 }
 
@@ -222,7 +222,7 @@ priv fn hs_git_item(dir: str, e: std.sys.DirEntry) -> Option<HsItem> needs { std
 
 priv fn hs_git_items(dir: str) -> Vec<Result<Option<HsItem>, Fault>> needs { std.sys.Fs, std.tasks.Tasks } fails { Fault } {
     let entries = read_dir(dir)?
-    if entries.len() >= HS_READ_PARALLEL_FROM { return std.tasks.par_map_dynamic(entries, 16) { e => try hs_git_item(dir, e) } }
+    if entries.len() >= HS_READ_PARALLEL_FROM { return std.tasks.for_n_bounded(entries.len(), FS_LANES) { i => try hs_git_item(dir, entries[i]) } }
     [try hs_git_item(dir, e) for e in entries]
 }
 

@@ -139,7 +139,7 @@ priv fn run_curl(args: Vec<str>, config: str, limit: u64) -> CurlRun needs { std
         if n == 0 { break }
         if limit > 0 && body.len() > limit { cut_short = true; break }
     }
-    if cut_short {
+    if cut_short || std.tasks.scope_cancelled() {
         child.abort()
         return CurlRun { started: true, cut_short: true }
     }

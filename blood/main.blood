@@ -9,13 +9,17 @@ priv fn working_dir(pwd: str) -> str needs { std.sys.Fs, std.sys.FsSys } {
     std.sys.cwd() catch { std.sys.IoError { .. } => "/" }
 }
 
+priv fn char_device(path: str) -> bool needs { std.sys.Fs } {
+    if follow_stat(path) is .Some(st) { (st.mode & 61440) == 8192 } else { false }
+}
+
 priv fn boot() -> Boot needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio } {
     let pwd = std.sys.Env.var("PWD") ?? ""
     Boot {
         vars: std.sys.Env.vars()
         args: std.os.args()
         cwd: working_dir(pwd)
-        stdin_tty: std.sys.Stdio.is_tty(0)
+        stdin_tty: std.sys.Stdio.is_tty(0) || char_device("/dev/fd/0")
         stdout_tty: std.sys.Stdio.is_tty(1)
     }
 }

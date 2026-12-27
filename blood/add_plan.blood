@@ -178,8 +178,7 @@ priv fn ad_execute(plan: AdPlan) -> Vec<AdResult> needs { World } {
     let results: Vec<AdResult> = []
     let seed = probe_project_agent_roots(plan.targets, plan.global, plan.cwd)
     if ad_can_parallel(plan, seed) {
-        let order = Vec.from_fn(plan.units.len(), { i => i })
-        let runs = std.tasks.par_map_dynamic(order, 1, { (i: u64) -> AdUnitRun => ad_execute_unit(plan, i, seed) })
+        let runs = std.tasks.for_n_bounded(plan.units.len(), FS_LANES, { (i: u64) -> AdUnitRun => ad_execute_unit(plan, i, seed) })
         for run in move runs { results.append_move(run.results) }
         return results
     }

@@ -288,7 +288,7 @@ priv fn sy_install_all(o: SyncOptions, install: Vec<SySkill>, cached: Vec<SyCach
     for s in cached { jobs.push(SyJob { skill: s.skill.clone(), label: s.source.clone(), agents: s.agents.clone(), mode: .Symlink }) }
     for s in install { jobs.push(SyJob { skill: s.skill.clone(), label: s.package.clone(), agents: targets.clone(), mode: if o.copy { .Copy } else { .Link } }) }
     let results: Vec<SyResult> = []
-    let batches = std.tasks.par_map_dynamic(jobs, 1) { job => sy_install(job, cwd, canonical) }
+    let batches = std.tasks.for_n_bounded(jobs.len(), FS_LANES) { i => sy_install(jobs[i], cwd, canonical) }
     for done in move batches { results.append_move(done) }
     results
 }

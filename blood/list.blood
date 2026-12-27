@@ -89,7 +89,7 @@ priv fn ls_scan_dir(path: str, agent: str) -> LsDir needs { std.sys.Fs } {
     let listed = try std.sys.Fs.list(path)
     let .Ok(found) = listed else { return d }
     d.exists = true
-    let base = in_real(path) ?? path
+    let base = eval_symlinks(path) ?? path
     for e in found {
         d.ascii = d.ascii && ls_ascii(e.name)
         let _ = d.folded.insert(std.text.ascii_lower_str(e.name))
@@ -116,7 +116,7 @@ priv fn ls_link_slots(mut s: LsScan) needs { World } {
             }
         }
     }
-    let targets = std.tasks.par_map_dynamic(pending, 8) { p => ls_link_target(p.path) }
+    let targets = std.tasks.for_n_bounded(pending.len(), FS_LANES) { i => ls_link_target(pending[i].path) }
     for k in 0..pending.len() {
         let p = pending[k].clone()
         s.dirs[p.dir].entries[p.entry].there = targets[k].0
@@ -126,7 +126,7 @@ priv fn ls_link_slots(mut s: LsScan) needs { World } {
 }
 
 priv fn ls_link_target(path: str) -> (bool, str) needs { std.sys.Fs } {
-    let .Some(real) = in_real(path) else { return (false, "") }
+    let .Some(real) = eval_symlinks(path) else { return (false, "") }
     (true, if is_dir(real) { real } else { "" })
 }
 
@@ -146,7 +146,7 @@ priv fn ls_scan(scopes: Vec<(str, str)>) -> LsScan needs { World } {
         }
     }
     ls_link_slots(mut s)
-    s.skills = std.tasks.par_map_dynamic(s.slots.values_view(), 4) { path => ls_parse(path) }
+    s.skills = std.tasks.for_n_bounded(s.slots.len(), FS_LANES) { i => ls_parse(s.slots.values_view()[i]) }
     for i in 0..s.dirs.len() {
         for j in 0..s.dirs[i].entries.len() {
             if s.dirs[i].entries[j].slot is .Some(k) { if s.skills[k] is .Some(skill) { let _ = s.dirs[i].skill_names.insert(skill.name.clone()) } }
@@ -359,7 +359,7 @@ priv fn ls_status(r: LsRow, global: bool, cwd: str) -> str needs { World } {
 priv fn ls_rows(skills: Vec<InstalledSkill>, locks: LsLocks, global: bool, cwd: str) -> Vec<LsRow> needs { World } {
     let rows: Vec<LsRow> = []
     for s in skills { rows.push(LsRow { skill: s.clone(), lock: ls_find_lock(locks, s.name) }) }
-    let states = std.tasks.par_map_dynamic(rows, 1) { r => ls_status(r, global, cwd) }
+    let states = std.tasks.for_n_bounded(rows.len(), FS_LANES) { i => ls_status(rows[i], global, cwd) }
     for i in 0..rows.len() { rows[i].status = states[i].clone() }
     rows
 }

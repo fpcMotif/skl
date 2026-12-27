@@ -131,14 +131,12 @@ test "v2 indexes load files and archives and win over v1" {
         let index = rt_v2_index([rt_v2_item("foo", "skill-md", "foo/SKILL.md", rt_sha(md)), rt_v2_item("tarred", "archive", "/t.tar.gz", wkn_digest(packed)), rt_v2_item("Bad_Name", "archive", "x.zip", rt_sha(md)), rt_v2_item("nodigest", "archive", "x.zip", "")])
         let routes: Vec<(str, HttpResp)> = [("$RT_V2_DIR/index.json", index), ("$RT_V2_DIR/foo/SKILL.md", page(200, md)), ("https://h.test/t.tar.gz", HttpResp { status: 200, body: packed }), ("$RT_V1_DIR/index.json", rt_v1_index([rt_v1_item("old", ["SKILL.md"])])), ("$RT_V1_DIR/old/SKILL.md", page(200, rt_skill_page("old", "")))]
         provide { App.Live(rt_remote_boot(root, [])), Http.Fake(routes) } {
-            if rt_remote_ready() {
-                let found = wkn_discover("https://h.test", false, true)?
-                assert found.len() == 2 && found[0].skill.name == "foo" && found[1].skill.name == "tarred"
-                let s = found[0].skill
-                assert s.version == "0.2.0" && s.digest == rt_sha(md) && s.install_name == "foo" && s.source_url == "$RT_V2_DIR/foo/SKILL.md" && rt_file_text(s, "SKILL.md") == md
-                assert s.index_entry.get_view("source").is_some() && well_known_skill_digest(s) == s.digest
-                assert rt_file_text(found[1].skill, "refs/guide.md") == "guide"
-            }
+            let found = wkn_discover("https://h.test", false, true)?
+            assert found.len() == 2 && found[0].skill.name == "foo" && found[1].skill.name == "tarred"
+            let s = found[0].skill
+            assert s.version == "0.2.0" && s.digest == rt_sha(md) && s.install_name == "foo" && s.source_url == "$RT_V2_DIR/foo/SKILL.md" && rt_file_text(s, "SKILL.md") == md
+            assert s.index_entry.get_view("source").is_some() && well_known_skill_digest(s) == s.digest
+            assert rt_file_text(found[1].skill, "refs/guide.md") == "guide"
         }
         remove_all(root)?
     }
@@ -164,22 +162,18 @@ test "v1 indexes load every listed file or fail" {
         let md = rt_skill_page("foo", "")
         let routes: Vec<(str, HttpResp)> = [("$RT_V1_DIR/index.json", rt_v1_index([rt_v1_item("foo", ["SKILL.md", "refs/ref.md"])])), ("$RT_V1_DIR/foo/SKILL.md", page(200, md)), ("$RT_V1_DIR/foo/refs/ref.md", page(200, "ref"))]
         provide { App.Live(rt_remote_boot(root, [])), Http.Fake(routes.clone()) } {
-            if rt_remote_ready() {
-                let found = wkn_discover("https://h.test/", false, true)?
-                let s = found[0].skill
-                assert found.len() == 1 && s.version == "0.1.0" && s.digest == "" && s.files.len() == 2 && rt_file_text(s, "refs/ref.md") == "ref" && s.source_url == "$RT_V1_DIR/foo/SKILL.md"
-                let late = wkn_discover("https://h.test/", false, false)?
-                assert late[0].skill.files.len() == 1 && std.text.join(late[0].paths, " ") == "SKILL.md refs/ref.md"
-                assert fetch_well_known_entry(found[0].entry)?.files.len() == 2
-            }
+            let found = wkn_discover("https://h.test/", false, true)?
+            let s = found[0].skill
+            assert found.len() == 1 && s.version == "0.1.0" && s.digest == "" && s.files.len() == 2 && rt_file_text(s, "refs/ref.md") == "ref" && s.source_url == "$RT_V1_DIR/foo/SKILL.md"
+            let late = wkn_discover("https://h.test/", false, false)?
+            assert late[0].skill.files.len() == 1 && std.text.join(late[0].paths, " ") == "SKILL.md refs/ref.md"
+            assert fetch_well_known_entry(found[0].entry)?.files.len() == 2
         }
         routes[0].1 = rt_v1_index([rt_v1_item("foo", ["SKILL.md", "refs/ref.md", "gone.md"])])
         provide { App.Live(rt_remote_boot(root, [])), Http.Fake(routes) } {
-            if rt_remote_ready() {
-                let got = try wkn_discover("https://h.test/", false, true)
-                assert got is .Err(_)
-                assert wkn_discover("https://h.test/", false, false)?.len() == 1
-            }
+            let got = try wkn_discover("https://h.test/", false, true)
+            assert got is .Err(_)
+            assert wkn_discover("https://h.test/", false, false)?.len() == 1
         }
         remove_all(root)?
     }
@@ -214,7 +208,7 @@ test "a scoped url never widens to the root index" {
         routes.push(("$docs/index.json", rt_v1_index([rt_v1_item("docskill", ["SKILL.md"])])))
         routes.push(("$docs/docskill/SKILL.md", page(200, rt_skill_page("docskill", ""))))
         provide { App.Live(rt_remote_boot(root, [])), Http.Fake(routes) } {
-            if rt_remote_ready() { assert rt_discovered("https://h.test/docs/", false) == "docskill" }
+            assert rt_discovered("https://h.test/docs/", false) == "docskill"
         }
         provide { App.Live(rt_remote_boot(root, [])), Http.Fake([]) } { assert rt_discovered("https://h.test/docs", false) == "" && rt_discovered("https://h.test", false) == "" }
         remove_all(root)?
@@ -226,10 +220,10 @@ test "internal skills need the flag or the variable" {
         let root = test_root("wkint")
         let routes: Vec<(str, HttpResp)> = [("$RT_V1_DIR/index.json", rt_v1_index([rt_v1_item("pub", ["SKILL.md"]), rt_v1_item("secret", ["SKILL.md"])])), ("$RT_V1_DIR/pub/SKILL.md", page(200, rt_skill_page("pub", ""))), ("$RT_V1_DIR/secret/SKILL.md", page(200, rt_skill_page("secret", "metadata:\n  internal: true\n")))]
         provide { App.Live(rt_remote_boot(root, [])), Http.Fake(routes.clone()) } {
-            if rt_remote_ready() { assert rt_discovered("https://h.test", true) == "pub secret" && rt_discovered("https://h.test", false) == "pub" }
+            assert rt_discovered("https://h.test", true) == "pub secret" && rt_discovered("https://h.test", false) == "pub"
         }
         provide { App.Live(rt_remote_boot(root, [("INSTALL_INTERNAL_SKILLS", "1")])), Http.Fake(routes) } {
-            if rt_remote_ready() && should_install_internal_skills() { assert rt_discovered("https://h.test", false) == "pub secret" }
+            if should_install_internal_skills() { assert rt_discovered("https://h.test", false) == "pub secret" }
         }
         remove_all(root)?
     }

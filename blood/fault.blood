@@ -18,7 +18,7 @@ pub fn diag_fix(code: str, why: str, fix: str) -> Fault { Fault { code: "SKILLS_
 
 pub fn Fault.text(f: Fault) -> str { if f.fix.is_empty() { f.why.clone() } else { "${f.why}\n${f.fix}" } }
 
-pub fn Fault.is_code(f: Fault, code: str) -> bool { f.code.len() == code.len() + 7 && f.code.starts_with("SKILLS_") && f.code.ends_with(code) }
+pub fn Fault.is_code(f: Fault, code: str) -> bool { (f.tag == .InvalidLocalLock && code == "INVALID_LOCAL_LOCK") || (f.code.len() == code.len() + 7 && f.code.starts_with("SKILLS_") && f.code.ends_with(code)) }
 
 pub fn Fault.is_diagnostic(f: Fault) -> bool { !f.code.is_empty() || f.tag == .InvalidLocalLock }
 
@@ -76,7 +76,6 @@ pub fn err_prompt_requires_tty() -> Fault {
 }
 pub fn err_missing_argument(name: str) -> Fault { diag("MISSING_ARGUMENT", "Missing required argument: $name") }
 pub fn err_multiple_sources(received: Vec<str>) -> Fault { diag("MULTIPLE_SOURCES", "Expected one source, received ${received.len()}: ${std.text.join(received, ", ")}") }
-pub fn err_unknown_command(command: str) -> Fault { diag_fix("UNKNOWN_COMMAND", "Unknown command: $command", "Run skills --help for usage.") }
 pub fn err_remove_globally_tracked(skills: Vec<str>) -> Fault {
     diag_fix("REMOVE_GLOBALLY_TRACKED", "Tracked in the global lock: ${std.text.join(skills, ", ")}", "Remove globally with: skills remove ${std.text.join(skills, " ")} -g")
 }
@@ -128,9 +127,6 @@ pub fn err_well_known_index() -> Fault {
     diag("WELLKNOWN_INDEX_NOT_FOUND", "No skills found at this URL. Make sure the server has a /.well-known/agent-skills/index.json or /.well-known/skills/index.json file.")
 }
 pub fn err_lock_missing_source_url(skill: str) -> Fault { diag("LOCK_MISSING_SOURCE_URL", "Cannot restore $skill: skills-lock.json is missing sourceUrl for this generic Git source") }
-pub fn err_invalid_local_lock_file(path: str, reason: str) -> Fault {
-    Fault { code: "SKILLS_INVALID_LOCAL_LOCK", why: "Invalid $path: $reason. Fix or delete the file, then retry.", tag: .InvalidLocalLock }
-}
 pub fn err_invalid_global_lock_file(path: str, reason: str) -> Fault { diag("INVALID_GLOBAL_LOCK", "Invalid $path: $reason. Fix or delete the file, then retry.") }
 pub fn err_no_target_agents() -> Fault { diag("NO_TARGET_AGENTS", "No target agents resolved for this operation") }
 pub fn err_local_lock_busy(path: str) -> Fault {

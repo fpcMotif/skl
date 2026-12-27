@@ -2,8 +2,6 @@ namespace skl
 
 const DC_CONTAINER_LEVELS: u64 = 3
 const DC_SWEEP_LEVELS: u64 = 5
-const DC_LOAD_TILE: u64 = 32
-
 @derive(Copy)
 pub struct DiscoverOptions {
     pub include_internal: bool = false
@@ -184,7 +182,7 @@ priv fn dc_accept(mut run: DcRun, move s: Skill) needs { App } {
 priv fn dc_collect(mut run: DcRun, mut w: DcWalk) needs { World } {
     let found = std.mem.take(mut w.found)
     let internal = run.opts.include_internal
-    let loaded = std.tasks.par_map_dynamic(found, DC_LOAD_TILE) { f => try dc_load(f, internal) }
+    let loaded = std.tasks.for_n_bounded(found.len(), FS_LANES) { i => try dc_load(found[i], internal) }
     for i in 0..found.len() {
         match loaded[i] {
             .Err(e) => dc_warn_skipped(found[i].dir, e.text())

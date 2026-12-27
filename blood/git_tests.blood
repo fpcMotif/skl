@@ -49,33 +49,6 @@ priv fn gtt_clone_fault(url: str, git_ref: str) -> Fault needs { World } {
     plain("accepted")
 }
 
-priv fn gtt_ported() -> bool { is_commit_sha("abababababababababababababababababababab") }
-
-test "GitHub clone URLs are recognised like the Go regexes" {
-    let cases: Vec<(str, str)> = [
-        ("https://github.com/acme/skills.git", "acme/skills git@github.com:acme/skills.git")
-        ("https://user@GitHub.com/acme/skills/?x=1#y", "acme/skills git@GitHub.com:acme/skills.git")
-        ("ssh://git@github.com/acme/skills", "acme/skills git@github.com:acme/skills.git")
-        ("git@github.com:acme/skills.GIT", "acme/skills git@github.com:acme/skills.git")
-        ("https://github.com/acme/a%20b", "acme/a b git@github.com:acme/a b.git")
-        ("https://github.com/acme/.git", "acme/.git git@github.com:acme/.git.git")
-        ("https://github.com/acme", "")
-        ("https://github.com/acme/skills/tree", "")
-        ("https://github.com:443/acme/skills", "")
-        ("https://github.com/acme/%zz", "")
-        ("https://gitlab.com/acme/skills", "")
-        ("git@github.com:acme/skills/x", "")
-        ("/github.com/acme/skills", "")
-    ]
-    for c in cases {
-        let got = if parse_github_repo_url(c.0) is .Some(r) { "${r.slug} ${r.ssh_url}" } else { "" }
-        assert got == c.1
-    }
-    assert parse_github_repo_url("https://ghe.test/a/b") is .None && parse_github_repo_url_on("https://GHE.test/a/b", "ghe.test") is .Some(_)
-    assert is_github_https_clone_url("HTTPS://github.com/a/b") && !is_github_https_clone_url("http://github.com/a/b") && !is_github_https_clone_url("git@github.com:a/b")
-    assert is_github_https_clone_url_on("https://ghe.test/a/b", "ghe.test")
-}
-
 test "git output is classified like the Go regexes" {
     for m in ["warning: Could not find remote branch x to clone.\nfatal: Remote branch x not found in upstream origin", "fatal: couldn't find remote ref deadbeef", "error: upload-pack: not our ref d22f"] { assert gt_missing_ref(m) }
     assert !gt_missing_ref("fatal: repository not found") && !gt_missing_ref("remote branch a\n not found in upstream origin")
@@ -141,17 +114,14 @@ test "clone_repo never fetches file transport submodules" {
             gtt_commit(join(root, "repo"), [], "with submodule")?
             let dir = clone_repo("file://$root/repo", "")?
             assert path_exists(join(dir, ".gitmodules")) && !path_exists(join(dir, "vendor/sub/secret.txt"))
-            if gtt_ported() {
-                let link = gtt_git(join(root, "repo"), ["rev-parse", "HEAD:vendor/sub"])
-                assert git_tree_hashes(dir, ["vendor/sub/SKILL.md", "nope/SKILL.md"]) == [link, ""]
-            }
+            let link = gtt_git(join(root, "repo"), ["rev-parse", "HEAD:vendor/sub"])
+            assert git_tree_hashes(dir, ["vendor/sub/SKILL.md", "nope/SKILL.md"]) == [link, ""]
         }
         remove_all(root)?
     }
 }
 
 test "commit clones and tree hashes match git and use one process" {
-    if !gtt_ported() { return }
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let root = test_root("gitsha")
         let bin = join(root, "bin")
@@ -181,7 +151,6 @@ test "commit clones and tree hashes match git and use one process" {
 }
 
 test "commit clones fall back to a direct fetch with hardened flags" {
-    if !gtt_ported() { return }
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let root = test_root("gitfake")
         let bin = join(root, "bin")

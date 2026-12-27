@@ -29,11 +29,6 @@ pub fn ParsedCli.values(p: ParsedCli, name: str) -> Vec<str> {
     found
 }
 
-pub fn ParsedCli.has_value(p: ParsedCli, name: str) -> bool {
-    for kv in p.strings { if kv.0 == name { return true } }
-    false
-}
-
 priv fn opt_named(spec: Vec<CliOpt>, name: str) -> Option<u64> {
     for i in 0..spec.len() { if spec[i].name == name { return .Some(i) } }
     .None

@@ -159,7 +159,7 @@ priv fn up_install_all(jobs: Vec<UpJob>, ctx: UpCtx) -> Vec<UpDone> needs { Worl
     if up_independent(jobs) {
         let site = up_site(ctx, canonical)
         site.roots = probe_project_agent_roots(up_targets(site, []), ctx.global, ctx.cwd)
-        return std.tasks.par_map_dynamic(jobs, 1) { j => up_run_job(j, site) }
+        return std.tasks.for_n_bounded(jobs.len(), FS_LANES) { i => up_run_job(jobs[i], site) }
     }
     let done: Vec<UpDone> = []
     for j in jobs { done.push(up_run_job(j, up_site(ctx, canonical))) }

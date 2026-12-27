@@ -377,7 +377,6 @@ priv fn art_source_fault(url: str, limits: DownloadLimits) -> Fault needs { Worl
 priv fn art_body(body: Vec<u8>) -> HttpResp { HttpResp { status: 200, body: body.clone() } }
 
 test "download_source stages a raw SKILL.md once frontmatter parsing is ported" {
-    if (try parse_frontmatter(ART_SKILL)).is_err() { return }
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let root = test_root("dlmd")
         provide { App.Live(test_boot(root, [("SKILLS_DOWNLOAD_MAX_BYTES", "1000000")])), Http.Fake([("https://x.test/SKILL.md", page(200, ART_SKILL)), ("https://x.test/half", page(200, "---\nname: x\n---\n"))]) } {

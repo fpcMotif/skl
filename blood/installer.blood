@@ -8,7 +8,7 @@ priv fn in_overlap(a: str, b: str) -> bool { is_within(a, b) || is_within(b, a) 
 
 priv fn in_eval(mut batch: InstallBatch, dir: str) -> Option<str> needs { World } {
     if batch.eval_dirs.get_view(dir) is .Some(hit) { return .Some(hit.to_owned()) }
-    let .Some(real) = in_real(dir) else { return .None }
+    let .Some(real) = eval_symlinks(dir) else { return .None }
     batch.eval_dirs.insert(dir.clone(), real.clone())
     .Some(real)
 }
@@ -133,11 +133,6 @@ priv fn in_places(skill: Skill, agent: str, opts: InstallOptions, mode: InstallM
     }
 }
 
-pub fn install_skill_for_agent(skill: Skill, agent: str, opts: InstallOptions) -> InstallResult needs { World } {
-    let batch = new_install_batch(opts.global, opts.cwd, "", Map.new())
-    install_skill_with_batch(skill, agent, opts, mut batch)
-}
-
 pub fn install_skill_with_batch(skill: Skill, agent: str, opts: InstallOptions, mut batch: InstallBatch) -> InstallResult needs { World } {
     let mode: InstallMode = if opts.mode == .Unset { .Symlink } else { opts.mode }
     if !is_agent(agent) { return InstallResult { mode, error: "unknown agent type: $agent" } }
@@ -223,9 +218,9 @@ priv fn in_symlink(target: str, link: str, mut batch: InstallBatch) -> bool need
     let real_target = join(in_eval(mut batch, target_up) ?? target_up, base_name(to))
     let known = in_eval(mut batch, up)
     if real_target == join(known ?? up, base_name(at)) { return true }
-    if known.is_none() { if (try in_make_dirs(up)).is_err() { return false } }
+    if known.is_none() { if (try mkdir_all(up)).is_err() { return false } }
     else if link_stat(at) is .Some(st) {
-        if (in_real(to) ?? to) == (in_real(at) ?? at) { return true }
+        if (eval_symlinks(to) ?? to) == (eval_symlinks(at) ?? at) { return true }
         if !in_clear_link(at, st.kind)? { return false }
     }
     let real_up = known ?? (in_eval(mut batch, up) ?? up)

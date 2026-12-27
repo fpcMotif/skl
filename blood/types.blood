@@ -14,10 +14,6 @@ pub fn InstallMode.name(m: InstallMode) -> str {
     }
 }
 
-pub fn install_mode_of(s: str) -> InstallMode {
-    if s == "symlink" { .Symlink } else if s == "copy" { .Copy } else if s == "link" { .Link } else { .Unset }
-}
-
 pub struct Skill {
     pub name: str = ""
     pub description: str = ""

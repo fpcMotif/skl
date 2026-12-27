@@ -1,5 +1,7 @@
 namespace skl
 
+pub const FS_LANES: u64 = 4
+
 pub fn follow_stat(p: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
     match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p)) {
         .Ok(st) => .Some(st)
@@ -41,8 +43,8 @@ pub fn write_file(p: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { F
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(p), .Truncate, mode) catch { e => fail fault_of("open", e) }
     let wrote = try std.sys.Fs.write_all(fd, bytes)
     let closed = try std.sys.Fs.close(move fd)
-    if wrote is .Err(e) { fail fault_of("write", e) }
-    if closed is .Err(e) { fail fault_of("close", e) }
+    if wrote is .Err(e) { fail fault_of("write", std.sys.IoError { kind: e.kind, path: p.clone() }) }
+    if closed is .Err(e) { fail fault_of("close", std.sys.IoError { kind: e.kind, path: p.clone() }) }
 }
 
 pub fn write_text_file(p: str, text: str) needs { std.sys.Fs } fails { Fault } { write_file(p, text, 420)? }
@@ -52,7 +54,17 @@ pub fn write_atomic_file(p: str, bytes: [u8]) needs { std.sys.Fs } fails { Fault
 }
 
 pub fn mkdir_all(p: str) needs { std.sys.Fs } fails { Fault } {
-    std.sys.Fs.make_dir_all(p) catch { e => fail fault_of("mkdir", e) }
+    let first = try std.sys.Fs.create_dir_mode(p, 493)
+    let .Err(e) = first else { return }
+    if e.kind is .NotFound | .NotDir {
+        let up = dir_name(p)
+        if up == p { fail fault_of("mkdir", e) }
+        mkdir_all(up)?
+        std.sys.Fs.create_dir_mode(p, 493) catch { again => if !is_dir(p) { fail fault_of("mkdir", again) } }
+        return
+    }
+    let .Some(st) = follow_stat(p) else { fail fault_of("mkdir", e) }
+    if st.kind != .Dir { fail Fault { why: "mkdir $p: not a directory", tag: .NotDir } }
 }
 
 pub fn remove_all(p: str) needs { std.sys.Fs } fails { Fault } {
@@ -91,7 +103,7 @@ pub fn read_symlink(p: str) -> Option<str> needs { std.sys.Fs } {
 
 pub fn eval_symlinks(p: str) -> Option<str> needs { std.sys.Fs } {
     match try std.sys.Fs.resolve(p) {
-        .Ok(real) => .Some(real)
+        .Ok(real) => if link_exists(real) { .Some(real) } else { .None }
         .Err(_) => .None
     }
 }

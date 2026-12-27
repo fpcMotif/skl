@@ -165,6 +165,23 @@ test "tarballs are cached with their ETag and revalidated" {
     }
 }
 
+test "a missing tarball is remembered until its mark goes away" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("repoabsent")
+        let body = art_repo([ArtTar { name: "SKILL.md", body: "x" }])
+        let dir = join(root, "home/.cache/skl")
+        provide { App.Live(test_boot(root, [])), Http.Fake([(ART_URL, HttpResp { status: 404 })]) } {
+            assert download_repo_tarball("acme/skills", "", "") is .None && list_dir(dir).len() == 1
+        }
+        provide { App.Live(test_boot(root, [])), Http.Etag("\"v1\"", body.clone()) } {
+            assert download_repo_tarball("acme/skills", "", "") is .None
+            for e in list_dir(dir) { remove_path(join(dir, e.name))? }
+            assert download_repo_tarball("acme/skills", "", "").is_some()
+        }
+        remove_all(root)?
+    }
+}
+
 test "an unpacked tarball has the tree hashes of the real clone" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let root = test_root("repohash")

@@ -1,6 +1,6 @@
 namespace skl
 
-const CP_TILE: u64 = 4
+const CP_PARALLEL_FROM: u64 = 32
 
 @derive(Copy, Eq)
 priv enum CpKind { Warn, Folder, File, EveFile }
@@ -16,25 +16,6 @@ priv struct CpWalk {
     eve: bool
     steps: Vec<CpStep> = []
     trail: Vec<str> = []
-}
-
-priv fn in_real(p: str) -> Option<str> needs { std.sys.Fs } {
-    let .Some(real) = eval_symlinks(p) else { return .None }
-    if link_exists(real) { .Some(real) } else { .None }
-}
-
-priv fn in_make_dirs(p: str) needs { std.sys.Fs } fails { Fault } {
-    let first = try std.sys.Fs.create_dir_mode(p, 493)
-    let .Err(e) = first else { return }
-    if e.kind is .NotFound | .NotDir {
-        let up = dir_name(p)
-        if up == p { fail fault_of("mkdir", e) }
-        in_make_dirs(up)?
-        std.sys.Fs.create_dir_mode(p, 493) catch { again => if !is_dir(p) { fail fault_of("mkdir", again) } }
-        return
-    }
-    let .Some(st) = follow_stat(p) else { fail fault_of("mkdir", e) }
-    if st.kind != .Dir { fail Fault { why: "mkdir $p: not a directory", tag: .NotDir } }
 }
 
 pub fn find_category_dir_skills(target: str) -> Vec<str> needs { World } {
@@ -57,7 +38,7 @@ priv fn in_empty_dir(p: str) needs { World } fails { Fault } {
         in_refuse_category_dir(p)?
         let _ = try remove_all(p)
     }
-    in_make_dirs(p)?
+    mkdir_all(p)?
 }
 
 priv fn cp_excluded(name: str, dir: bool) -> bool {
@@ -79,7 +60,7 @@ priv fn cp_source_root(src: str) -> str needs { std.sys.Fs } fails { Fault } {
 priv fn cp_warn(mut w: CpWalk, why: str, path: str) { w.steps.push(CpStep { kind: .Warn, src: "$why: $path" }) }
 
 priv fn cp_link_target(mut w: CpWalk, path: str, name: str) -> Option<(str, bool)> needs { std.sys.Fs } {
-    let .Some(real) = in_real(path) else {
+    let .Some(real) = eval_symlinks(path) else {
         cp_warn(mut w, "Skipping broken symlink", path)
         return .None
     }
@@ -118,7 +99,7 @@ priv fn cp_walk(mut w: CpWalk, src: str, real: str, dest: str) needs { std.sys.F
     }
     let depth = w.trail.len()
     w.trail.push(real.clone())
-    in_make_dirs(dest)?
+    mkdir_all(dest)?
     w.steps.push(CpStep { kind: .Folder, dest: dest.clone() })
     for e in read_dir(src)? { cp_entry(mut w, e, src, real, dest)? }
     w.trail.truncate(depth)
@@ -166,7 +147,8 @@ priv fn cp_tree(src: str, dest: str, agent: str, verbose: bool, fresh: bool) nee
     let root = cp_source_root(src)?
     let w = CpWalk { root: root.clone(), eve: agent == "eve" }
     let walked = try cp_walk(mut w, src, root, dest)
-    let done = std.tasks.par_map_dynamic(w.steps, CP_TILE) { s => try cp_apply(s, fresh) }
+    let writers = if w.steps.len() < CP_PARALLEL_FROM { 1 } else { FS_LANES }
+    let done = std.tasks.for_n_bounded(w.steps.len(), writers) { i => try cp_apply(w.steps[i], fresh) }
     for i in 0..done.len() {
         match done[i] {
             .Ok(size) => cp_report(w.steps[i], size, verbose)

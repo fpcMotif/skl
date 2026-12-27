@@ -36,7 +36,6 @@ test "Notion names, ids and selectors match Go" {
 }
 
 test "Notion page URLs parse once is_http_url is ported" {
-    if !is_http_url("https://x.test") { return }
     let id = "01234567-89ab-cdef-0123-456789abcdef"
     let cases: Vec<(str, str)> = [
         ("https://www.notion.so/acme/My-Skill-0123456789abcdef0123456789ABCDEF", id.clone())

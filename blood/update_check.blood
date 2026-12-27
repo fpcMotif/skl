@@ -112,6 +112,7 @@ priv fn up_wk_contents(entries: Vec<WellKnownEntry>, unread: Vec<UpSkill>) -> Op
     for i in 0..got.len() {
         match got[i] {
             .Ok(s) => {
+                if s.install_name.is_empty() { continue }
                 read += 1
                 digests.insert(s.install_name.clone(), well_known_skill_digest(s))
             }
