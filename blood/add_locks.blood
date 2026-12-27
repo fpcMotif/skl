@@ -1,0 +1,178 @@
+namespace skl
+
+priv struct AdPrepared { url: str = "", unlockable: bool = false, unit_hash: Option<str> = .None, global_hash: str = "" }
+
+priv struct AdRecorded { hashes: Map<str, str> = Map.new(), failures: Vec<str> = [] }
+
+priv fn ad_installed_path(res: InstallResult) -> str { non_empty(res.canonical_path, res.path) }
+
+priv fn ad_download_url(src: FetchedSource, skill: FetchedSkill) -> str {
+    if src.source_type == "download" { non_empty(skill.source_url, src.source_url) } else { src.source_url.clone() }
+}
+
+priv fn ad_unit_hash(src: FetchedSource, skill: FetchedSkill, installed: str) -> str needs { World } fails { Fault } {
+    if skill.skill.renamed_from.is_empty() && src.via == "blob" && !skill.computed_hash.is_empty() { return skill.computed_hash.clone() }
+    if src.source_type == "well-known" && !installed.is_empty() { return skill_folder_hash(installed)? }
+    source_skill_hash(skill.skill)?
+}
+
+priv fn ad_global_hash(src: FetchedSource, skill: FetchedSkill, tree: str) -> str needs { World } {
+    if src.source_type == "well-known" { return "" }
+    if src.source_type == "download" { return source_skill_hash(skill.skill) ?? "" }
+    if !skill.folder_hash.is_empty() { return skill.folder_hash.clone() }
+    if src.source_type == "github" { return tree.clone() }
+    skill_folder_hash(skill.skill.path) ?? ""
+}
+
+priv fn ad_same_content(src: FetchedSource, skill: FetchedSkill) -> bool {
+    src.source_type == "download" || (src.source_type == "local" && skill.skill.renamed_from.is_empty() && skill.folder_hash.is_empty())
+}
+
+priv fn ad_prepare(src: FetchedSource, skill: FetchedSkill, installed: str, tree: str, global: bool, want_hashes: bool) -> AdPrepared needs { World } {
+    let url = ad_download_url(src, skill)
+    let p = AdPrepared { unlockable: src.source_type == "download" && !ad_lockable_url(url), url }
+    if p.unlockable && (global || !want_hashes) { return p }
+    if global {
+        p.global_hash = ad_global_hash(src, skill, tree)
+        if !want_hashes { return p }
+        if !p.global_hash.is_empty() && ad_same_content(src, skill) {
+            p.unit_hash = .Some(p.global_hash.clone())
+            return p
+        }
+    }
+    if (try ad_unit_hash(src, skill, installed)) is .Ok(h) { p.unit_hash = .Some(h.clone()) }
+    p
+}
+
+priv fn ad_tree_hashes(plan: AdPlan, sources: Vec<FetchedSource>, firsts: Vec<Option<u64>>) -> Vec<str> needs { World } {
+    let hashes: Vec<str> = []
+    for _ in plan.units { hashes.push("") }
+    if !plan.global { return hashes }
+    for si in 0..sources.len() {
+        if sources[si].source_type != "github" || sources[si].via != "clone" { continue }
+        let at: Vec<u64> = []
+        let paths: Vec<str> = []
+        for i in 0..plan.units.len() {
+            if plan.units[i].src != si || firsts[i].is_none() || !plan.units[i].skill.folder_hash.is_empty() || plan.units[i].skill.skill_path.is_empty() { continue }
+            at.push(i)
+            paths.push(plan.units[i].skill.skill_path.clone())
+        }
+        if paths.is_empty() { continue }
+        let got = git_tree_hashes(sources[si].root_dir, paths)
+        for k in 0..at.len() { if k < got.len() { hashes[at[k]] = got[k].clone() } }
+    }
+    hashes
+}
+
+priv fn ad_global_entry(src: FetchedSource, skill: FetchedSkill, p: AdPrepared, locked_copy: bool) -> SkillLockEntry {
+    let e = SkillLockEntry {
+        source: src.source.clone()
+        source_type: src.source_type.clone()
+        source_url: src.source_url.clone()
+        skill_name: skill.skill.renamed_from.clone()
+        plugin_name: skill.skill.plugin_name.clone()
+        install_mode: if locked_copy { "copy" } else { "" }
+        skill_folder_hash: p.global_hash.clone()
+    }
+    if src.source_type == "well-known" {
+        e.source_base_url = src.source_url.clone()
+        e.source_url = non_empty(skill.source_url, src.source_url)
+        e.well_known_digest = skill.well_known_digest.clone()
+        return e
+    }
+    if src.source_type == "download" {
+        e.source_url = p.url.clone()
+        e.skill_path = skill.skill_path.clone()
+        return e
+    }
+    e.git_ref = src.git_ref.clone()
+    if src.source_type == "local" { return e }
+    e.commit = src.commit.clone()
+    e.skill_path = skill.skill_path.clone()
+    e
+}
+
+priv fn ad_local_entry(src: FetchedSource, skill: FetchedSkill, p: AdPrepared, plan: AdPlan) -> LocalLockEntry {
+    let e = LocalLockEntry {
+        source: src.source.clone()
+        source_type: src.source_type.clone()
+        skill_name: skill.skill.renamed_from.clone()
+        computed_hash: p.unit_hash.clone() ?? ""
+        install_mode: if plan.locked_copy { "copy" } else { "" }
+        subagents: plan.subagents.clone()
+        via: plan.via.clone()
+    }
+    if src.source_type == "well-known" {
+        e.source_url = src.source_url.clone()
+        e.well_known_digest = skill.well_known_digest.clone()
+        return e
+    }
+    if src.source_type == "download" {
+        e.source_url = p.url.clone()
+        e.skill_path = skill.skill_path.clone()
+        return e
+    }
+    if src.source_type == "local" { return e }
+    if src.source_type == "git" || src.source_type == "gitlab" { e.source_url = src.source_url.clone() }
+    e.git_ref = src.git_ref.clone()
+    e.commit = src.commit.clone()
+    e.skill_path = skill.skill_path.clone()
+    e
+}
+
+priv fn ad_not_locked_text(url: str, names: Vec<str>) -> str {
+    diag_fix(
+        "DOWNLOAD_NOT_LOCKED"
+        "Not recording ${std.text.join(names, ", ")} in the lock file: ${ad_redacted_url(url)} has a query string or credentials, which may be secret"
+        "To let `skills update` fetch it again, serve it from a URL without them."
+    ).format()
+}
+
+priv fn ad_write_locks(plan: AdPlan, globals: Vec<(str, SkillLockEntry)>, locals: Vec<(str, LocalLockEntry)>) -> Vec<str> needs { World } {
+    let failures: Vec<str> = []
+    if !globals.is_empty() {
+        if (try add_skills_to_lock(globals)) is .Err(e) {
+            let path = skill_lock_path()
+            for item in globals { failures.push(ad_lock_failure(item.0, path, e)) }
+        }
+    }
+    if !locals.is_empty() {
+        if (try add_skills_to_local_lock(locals, plan.cwd)) is .Err(e) {
+            let path = local_lock_path(plan.cwd)
+            for item in locals { failures.push(ad_lock_failure(item.0, path, e)) }
+        }
+    }
+    failures
+}
+
+priv fn ad_lock_failure(name: str, path: str, e: Fault) -> str { "Installed ${strip_terminal_escapes(name)} but could not record it in $path: ${e.text()}" }
+
+priv fn ad_record_locks(plan: AdPlan, sources: Vec<FetchedSource>, results: Vec<AdResult>, want_hashes: bool) -> AdRecorded needs { World } {
+    let firsts = ad_first_success(plan, results)
+    let trees = ad_tree_hashes(plan, sources, firsts)
+    let order: Vec<u64> = []
+    let paths: Vec<str> = []
+    for i in 0..plan.units.len() {
+        paths.push(if firsts[i] is .Some(k) { ad_installed_path(results[k].res) } else { "" })
+        if firsts[i].is_some() { order.push(i) }
+    }
+    let prepared = std.tasks.par_map_dynamic(order, 1, { (i: u64) -> AdPrepared =>
+        ad_prepare(sources[plan.units[i].src], plan.units[i].skill, paths[i], trees[i], plan.global, want_hashes)
+    })
+    let recorded = AdRecorded {}
+    let withheld: Map<str, Vec<str>> = Map.new()
+    let globals: Vec<(str, SkillLockEntry)> = []
+    let locals: Vec<(str, LocalLockEntry)> = []
+    for k in 0..order.len() {
+        let i = order[k]
+        let si = plan.units[i].src
+        let name = plan.units[i].skill.skill.name.clone()
+        if prepared[k].unit_hash is .Some(h) { recorded.hashes.insert(name.clone(), h.clone()) }
+        if prepared[k].unlockable { withheld.push_entry(prepared[k].url.clone(), name) }
+        else if plan.global { globals.push((name, ad_global_entry(sources[si], plan.units[i].skill, prepared[k], plan.locked_copy))) }
+        else if prepared[k].unit_hash.is_some() { locals.push((name, ad_local_entry(sources[si], plan.units[i].skill, prepared[k], plan))) }
+    }
+    recorded.failures = ad_write_locks(plan, globals, locals)
+    for url in withheld.keys() { errln(ad_not_locked_text(url, withheld.get_cloned(url) ?? [])) }
+    recorded
+}

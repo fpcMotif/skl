@@ -1,0 +1,238 @@
+namespace skl
+
+priv struct AdGroups { titles: Vec<str> = [], members: Vec<Vec<u64>> = [], loose: Vec<u64> = [] }
+
+priv fn ad_group_by_plugin(plugins: Vec<str>) -> AdGroups {
+    let found: Map<str, Vec<u64>> = Map.new()
+    let g = AdGroups {}
+    for i in 0..plugins.len() { if plugins[i].is_empty() { g.loose.push(i) } else { found.push_entry(plugins[i].clone(), i) } }
+    let keys = found.keys()
+    keys.sort()
+    for k in keys {
+        g.titles.push(ad_title(k))
+        g.members.push(found.get_cloned(k) ?? [])
+    }
+    g
+}
+
+priv fn ad_available_text(skills: Vec<FetchedSkill>) -> str {
+    let plugins: Vec<str> = []
+    for s in skills { plugins.push(s.skill.plugin_name.clone()) }
+    let g = ad_group_by_plugin(plugins)
+    let s = "\nAvailable Skills\n"
+    for k in 0..g.titles.len() {
+        s.push("${g.titles[k]}\n")
+        for i in g.members[k] { s.push("  ${ad_name(skills[i].skill)}\n    ${skills[i].skill.description}\n") }
+        s.push("\n")
+    }
+    if !g.loose.is_empty() && !g.titles.is_empty() { s.push("General\n") }
+    for i in g.loose {
+        s.push("  ${ad_name(skills[i].skill)}\n    ${skills[i].skill.description}\n")
+        if skills[i].well_known_file_paths.len() > 1 { s.push("    Files: ${std.text.join(skills[i].well_known_file_paths, ", ")}\n") }
+    }
+    s.push("\n")
+    s
+}
+
+priv fn ad_push_list(mut lines: Vec<str>, label: str, names: Vec<str>, note: str) {
+    if !names.is_empty() { lines.push("  $label ${ad_short_list(names, 5)}$note") }
+}
+
+priv fn ad_target_lines(universal: Vec<str>, linked: Vec<str>, subagents: Vec<str>, mode: InstallMode) -> Vec<str> {
+    let lines: Vec<str> = []
+    ad_push_list(mut lines, "universal:", ad_labels(universal), "")
+    ad_push_list(mut lines, if mode == .Symlink { "symlink →" } else { "copy →" }, ad_labels(linked), "")
+    ad_push_list(mut lines, "copy →", subagents, "")
+    lines
+}
+
+priv fn ad_conflict_line(name: str, conflict: AdConflict, c: Ansi) -> str {
+    let shown = if conflict.skills.len() > 3 { "${std.text.join(conflict.skills.slice(0, 3), ", ")}, …" } else { std.text.join(conflict.skills, ", ") }
+    "  ${c.red}conflicts with category:${c.reset} $name ${c.dim}(${base_name(conflict.path)}/ contains $shown)${c.reset}"
+}
+
+priv fn ad_summary_lines(plan: AdPlan, unit: u64, mut known: Map<str, bool>) -> Vec<str> needs { World } {
+    let folder = sanitize_name(plan.units[unit].skill.skill.name)
+    let solo_eve = plan.targets.len() == 1 && plan.targets[0].agent == "eve"
+    let home = if solo_eve { plan.bases[0].clone() } else { plan.canonical_base.clone() }
+    let lines: Vec<str> = [shorten_path(join(home, folder), plan.cwd)]
+    let roots: Vec<str> = []
+    let subagents: Vec<str> = []
+    let overwrites: Vec<str> = []
+    let clashes: Vec<str> = []
+    let c = ansi()
+    for ti in 0..plan.targets.len() {
+        let t = plan.targets[ti].clone()
+        let label = ad_target_name(t)
+        if ad_conflict(plan, unit, ti) is .Some(k) {
+            clashes.push(ad_conflict_line(label, plan.conflicts[k], c))
+            continue
+        }
+        if t.eve_subagent.is_empty() { roots.push(t.agent.clone()) } else { subagents.push(label.clone()) }
+        let installable = is_agent(t.agent) && (!plan.global || agent_has_global(t.agent))
+        if installable && ad_known_dir(mut known, join(plan.bases[ti], folder)) { overwrites.push(label) }
+    }
+    let (universal, linked) = split_agents_by_type(roots, plan.global)
+    lines.append_cloned(ad_target_lines(universal, linked, subagents, plan.mode))
+    ad_push_list(mut lines, "overwrites:", overwrites, "")
+    lines.append_cloned(clashes)
+    lines
+}
+
+priv fn ad_summary_text(plan: AdPlan) -> str needs { World } {
+    let known: Map<str, bool> = Map.new()
+    let s = "\nInstallation Summary\n"
+    for i in 0..plan.units.len() {
+        if i > 0 { s.push("\n") }
+        s.push(ad_lines(ad_summary_lines(plan, i, mut known)))
+    }
+    s
+}
+
+priv fn ad_copy_lines(name: str, paths: Vec<str>, skipped: Vec<str>) -> Vec<str> {
+    let lines: Vec<str> = ["✓ $name (copied)"]
+    let seen: Vec<str> = []
+    for p in paths {
+        if seen.contains(p) { continue }
+        seen.push(p.clone())
+        lines.push("  → $p")
+    }
+    ad_push_list(mut lines, "skipped:", skipped, " (project directory not found)")
+    lines
+}
+
+priv fn ad_link_lines(plan: AdPlan, results: Vec<AdResult>, at: Vec<u64>, universal: Vec<str>, linked: Vec<str>) -> Vec<str> {
+    let shared = ad_labels(universal)
+    let direct: Vec<str> = []
+    let copied: Vec<str> = []
+    let skipped: Vec<str> = []
+    for i in at {
+        let t = plan.targets[results[i].target].clone()
+        let name = ad_target_name(t)
+        if results[i].res.skipped {
+            if results[i].res.skip_reason == AD_SKIPPED_ROOT && linked.contains(t.agent) { skipped.push(name) }
+        } else if results[i].res.symlink_failed { copied.push(name) }
+        else if !shared.contains(name) { direct.push(name) }
+    }
+    let lines: Vec<str> = []
+    ad_push_list(mut lines, "universal:", shared, "")
+    ad_push_list(mut lines, "symlinked:", direct, "")
+    ad_push_list(mut lines, "copied:", copied, "")
+    ad_push_list(mut lines, "skipped:", skipped, " (project directory not found)")
+    lines
+}
+
+priv fn ad_by_unit(results: Vec<AdResult>) -> Map<u64, Vec<u64>> {
+    let found: Map<u64, Vec<u64>> = Map.new()
+    for i in 0..results.len() { found.push_entry(results[i].unit, i) }
+    found
+}
+
+priv fn ad_skill_lines(plan: AdPlan, results: Vec<AdResult>, at: Vec<u64>, universal: Vec<str>, linked: Vec<str>) -> Vec<str> needs { World } {
+    let name = ad_name(plan.units[results[at[0]].unit].skill.skill)
+    if results[at[0]].res.mode == .Copy {
+        let paths: Vec<str> = []
+        let skipped: Vec<str> = []
+        for i in at {
+            if results[i].res.skip_reason == AD_SKIPPED_ROOT { skipped.push(ad_target_name(plan.targets[results[i].target])) }
+            else { paths.push(shorten_path(results[i].res.path, plan.cwd)) }
+        }
+        return ad_copy_lines(name, paths, skipped)
+    }
+    let canonical = results[at[0]].res.canonical_path.clone()
+    let lines: Vec<str> = ["✓ ${if canonical.is_empty() { name } else { shorten_path(canonical, plan.cwd) }}"]
+    lines.append_cloned(ad_link_lines(plan, results, at, universal, linked))
+    lines
+}
+
+priv fn ad_results_text(plan: AdPlan, results: Vec<AdResult>) -> str needs { World } {
+    let done: Vec<Vec<u64>> = []
+    let plugins: Vec<str> = []
+    let failed_links: Vec<str> = []
+    let by_unit = ad_by_unit(results)
+    for id in by_unit.keys() {
+        let good: Vec<u64> = []
+        for i in by_unit.get_cloned(id) ?? [] { if results[i].res.success { good.push(i) } }
+        if good.is_empty() { continue }
+        done.push(good)
+        plugins.push(plan.units[id].skill.skill.plugin_name.clone())
+    }
+    if done.is_empty() { return "" }
+    for r in results { if r.res.success && r.res.mode == .Symlink && r.res.symlink_failed { failed_links.push(ad_target_name(plan.targets[r.target])) } }
+    let (universal, linked) = split_agents_by_type(plan.agents, plan.global)
+    let g = ad_group_by_plugin(plugins)
+    let s = "\nInstalled ${done.len()} skill${plural(done.len())}\n"
+    for k in 0..g.titles.len() {
+        s.push("\n${g.titles[k]}\n")
+        for d in g.members[k] { s.push(ad_lines(ad_skill_lines(plan, results, done[d], universal, linked))) }
+    }
+    if !g.loose.is_empty() && !g.titles.is_empty() { s.push("\nGeneral\n") }
+    for d in g.loose { s.push(ad_lines(ad_skill_lines(plan, results, done[d], universal, linked))) }
+    if !failed_links.is_empty() {
+        s.push("Symlinks failed for: ${ad_short_list(failed_links, 5)}\n")
+        s.push("  Files were copied instead. On Windows, enable Developer Mode for symlink support.\n")
+    }
+    s
+}
+
+priv fn ad_failure_lines(plan: AdPlan, results: Vec<AdResult>) -> Vec<str> {
+    let lines: Vec<str> = []
+    for r in results {
+        if r.res.success { continue }
+        lines.push("${ad_name(plan.units[r.unit].skill.skill)} → ${ad_target_name(plan.targets[r.target])}: ${r.res.error}")
+    }
+    lines
+}
+
+priv fn ad_conflict_warnings(plan: AdPlan) -> str {
+    let s = ""
+    let seen: Vec<u64> = []
+    for slot in plan.slots {
+        if slot == 0 || seen.contains(slot) { continue }
+        seen.push(slot)
+        s.push(err_category_dir_conflict(plan.conflicts[slot - 1].path, plan.conflicts[slot - 1].skills).format())
+        s.push("\n")
+    }
+    s
+}
+
+priv fn ad_json_source(src: FetchedSource) -> str {
+    if !src.source.is_empty() { return src.source.clone() }
+    if src.parsed.kind == "local" { src.parsed.local_path.clone() } else { src.parsed.url.clone() }
+}
+
+priv fn ad_unit_json(plan: AdPlan, src: FetchedSource, unit: u64, results: Vec<AdResult>, mine: Vec<u64>, hash: Option<str>) -> std.json.Value {
+    let name = ad_name(plan.units[unit].skill.skill)
+    if mine.is_empty() { return ad_json_other(name, "skipped", "Conflicts with a category directory", "") }
+    let written = mine[0]
+    let settled = false
+    let agents: Vec<str> = []
+    for i in mine {
+        if !results[i].res.success { return ad_json_other(name, "failed", "", non_empty(results[i].res.error, "Installation failed")) }
+        if !settled && results[i].res.skip_reason != AD_SKIPPED_ROOT {
+            written = i
+            settled = true
+        }
+        if !results[i].res.skipped { agents.push(ad_target_name(plan.targets[results[i].target])) }
+    }
+    ad_json_installed(AdInstalled {
+        name, agents
+        source: ad_json_source(src)
+        git_ref: src.git_ref.clone()
+        hash: hash.clone()
+        path: ad_installed_path(results[written].res)
+        global: plan.global
+        mode: if results[written].res.mode == .Unset { plan.mode } else { results[written].res.mode }
+        fallback: src.blob_fallback.clone()
+    })
+}
+
+priv fn ad_json_entries(plan: AdPlan, sources: Vec<FetchedSource>, results: Vec<AdResult>, hashes: Map<str, str>) -> Vec<std.json.Value> {
+    let entries: Vec<std.json.Value> = []
+    let by_unit = ad_by_unit(results)
+    for i in 0..plan.units.len() {
+        let mine = by_unit.get_cloned(plan.units[i].id) ?? []
+        entries.push(ad_unit_json(plan, sources[plan.units[i].src], i, results, mine, hashes.get_cloned(plan.units[i].skill.skill.name)))
+    }
+    entries
+}

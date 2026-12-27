@@ -1,0 +1,122 @@
+namespace skl
+
+const AD_AGY_TIP: str = "💡 No active AI agents detected. We highly recommend installing agy-cli: curl -fsSL https://antigravity.google/cli/install.sh | bash"
+
+priv fn ad_suggest_agy(to: Sink, t: Term, yes: bool) needs { Session } {
+    if yes || !t.interactive {
+        emit(to, "${AD_AGY_TIP}\n")
+        return
+    }
+    emit(to, "💡 No active AI agents detected on your system.\n")
+    let wants = t.confirm(ConfirmOptions { message: "Would you like to get agy-cli (the premium Antigravity agent CLI)?" }) ?? false
+    if !wants { return }
+    emit(to, "\n🚀 Excellent choice! To get agy-cli, run:\n   curl -fsSL https://antigravity.google/cli/install.sh | bash\n   Or visit: https://antigravity.google/docs/cli-overview for documentation.\n\n")
+}
+
+priv fn ad_skill_order(a: FetchedSkill, b: FetchedSkill) -> Ordering {
+    if a.skill.plugin_name.is_empty() != b.skill.plugin_name.is_empty() { return if b.skill.plugin_name.is_empty() { .Less } else { .Greater } }
+    if a.skill.plugin_name != b.skill.plugin_name { return collate_cmp(a.skill.plugin_name, b.skill.plugin_name) }
+    collate_cmp(ad_name(a.skill), ad_name(b.skill))
+}
+
+priv fn ad_flat_choices(skills: Vec<FetchedSkill>, pack: bool) -> SearchMultiSelectOptions {
+    let items: Vec<SearchItem> = []
+    let initial: Vec<u64> = []
+    for i in 0..skills.len() {
+        items.push(SearchItem { label: ad_name(skills[i].skill), hint: ad_hint(skills[i].skill.description) })
+        if pack { initial.push(i) }
+    }
+    SearchMultiSelectOptions { message: "Select skills to install", items, initial, required: true, max_visible: 20, select_all: true }
+}
+
+priv fn ad_grouped_choices(skills: Vec<FetchedSkill>, note: str) -> SearchMultiSelectOptions {
+    let grouped = false
+    for s in skills { if !s.skill.plugin_name.is_empty() { grouped = true } }
+    let items: Vec<SearchItem> = []
+    for s in skills {
+        let group = if !grouped { "" } else if s.skill.plugin_name.is_empty() { "Other" } else { ad_title(s.skill.plugin_name) }
+        items.push(SearchItem { label: ad_name(s.skill), detail: s.skill.description.clone(), group })
+    }
+    SearchMultiSelectOptions {
+        message: if grouped { "Select skills to install $note" } else { "Select skills to install" }
+        items, required: true, max_visible: 20, select_all: true, no_search: grouped, show_detail: true, hide_selected_summary: true, select_groups: grouped
+    }
+}
+
+priv fn ad_ask_skills(t: Term, skills: Vec<FetchedSkill>, well_known: bool, pack: bool) -> Vec<FetchedSkill> needs { Session } fails { Fault } {
+    let sorted = skills.clone()
+    sorted.sort_by { a, b => ad_skill_order(a, b) }
+    let options = if well_known { ad_flat_choices(sorted, pack) } else { ad_grouped_choices(sorted, t.paint("(space to toggle)", [.Dim])) }
+    let picked: Vec<FetchedSkill> = []
+    for i in t.search_multi_select(options)? { picked.push(sorted[i].clone()) }
+    picked
+}
+
+priv fn ad_scoped_agents(agents: Vec<str>, global: bool) -> Vec<str> {
+    let kept: Vec<str> = []
+    for a in agents { if !global || agent_has_global(a) { kept.push(a.clone()) } }
+    kept
+}
+
+priv fn ad_agent_positions(agents: Vec<str>, wanted: Vec<str>) -> Vec<u64> {
+    let at: Vec<u64> = []
+    for w in wanted { for i in 0..agents.len() { if agents[i] == w { at.push(i) } } }
+    at
+}
+
+priv fn ad_ask_agents(t: Term, global: bool) -> Vec<str> needs { Session } fails { Fault } {
+    if !t.interactive { fail err_prompt_requires_tty() }
+    let universal = ad_scoped_agents(universal_agents(), global)
+    let visible = ad_scoped_agents(visible_universal_agents(), global)
+    let others: Vec<str> = []
+    for a in ad_scoped_agents(non_universal_agents(), global) { if a != "eve" && a != "universal" { others.push(a.clone()) } }
+    let locked = LockedSection { title: "Universal (.agents/skills)", hidden_count: universal.len() - visible.len() }
+    for a in visible { locked.items.push(SearchItem { value: a.clone(), label: agent_display(a) }) }
+    let items: Vec<SearchItem> = []
+    for a in others { items.push(SearchItem { value: a.clone(), label: agent_display(a), hint: if global { agent_global_dir(a) } else { agent_dir(a) } }) }
+    let last = last_selected_agents() ?? []
+    let initial: Vec<u64> = []
+    for i in 0..others.len() { if last.contains(others[i]) { initial.push(i) } }
+    let selected = visible.clone()
+    for i in t.search_multi_select(SearchMultiSelectOptions { message: "Which agents do you want to install to?", items, initial, locked: .Some(locked) })? { selected.push(others[i].clone()) }
+    let _ = try save_selected_agents(selected)
+    selected
+}
+
+priv fn ad_ask_any_agents(t: Term) -> Vec<str> needs { Session } fails { Fault } {
+    let choices: Vec<str> = []
+    let items: Vec<SearchItem> = []
+    for a in all_agent_keys() {
+        if a == "eve" { continue }
+        choices.push(a.clone())
+        items.push(SearchItem { value: a.clone(), label: agent_display(a) })
+    }
+    let initial = ad_agent_positions(choices, last_selected_agents() ?? [])
+    if initial.is_empty() { initial = ad_agent_positions(choices, ["claude-code", "opencode", "codex", "grok"]) }
+    let selected: Vec<str> = []
+    for i in t.search_multi_select(SearchMultiSelectOptions { message: "Which agents do you want to install to?", items, initial, required: true })? { selected.push(choices[i].clone()) }
+    let _ = try save_selected_agents(selected)
+    selected
+}
+
+priv fn ad_ask_subagents(t: Term, available: Vec<str>) -> Vec<str> needs { Session } fails { Fault } {
+    let options: Vec<PromptOption> = [PromptOption { value: "", label: "Root agent", hint: "agent/skills" }]
+    for name in available { options.push(PromptOption { value: name.clone(), label: name.clone(), hint: "agent/subagents/$name/skills" }) }
+    t.multi_select(MultiSelectOptions { message: "Where should Eve skills be installed?", options, initial: [""] })?
+}
+
+priv fn ad_ask_global(t: Term) -> bool needs { Session } fails { Fault } {
+    let picked = t.select(SelectOptions { message: "Installation scope", options: [
+        PromptOption { value: "project", label: "Project", hint: "Install in current directory (committed with your project)" }
+        PromptOption { value: "global", label: "Global", hint: "Install in home directory (available across all projects)" }
+    ] })?
+    picked == "global"
+}
+
+priv fn ad_ask_copy(t: Term) -> bool needs { Session } fails { Fault } {
+    let picked = t.select(SelectOptions { message: "Installation method", options: [
+        PromptOption { value: "symlink", label: "Symlink (Recommended)", hint: "Single source of truth, easy updates" }
+        PromptOption { value: "copy", label: "Copy to all agents", hint: "Independent copies for each agent" }
+    ] })?
+    picked == "copy"
+}

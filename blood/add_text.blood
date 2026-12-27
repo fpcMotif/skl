@@ -1,0 +1,182 @@
+namespace skl
+
+const AD_SKIPPED_ROOT: str = "missing-agent-project-directory"
+
+priv fn ad_name(s: Skill) -> str { non_empty(s.name, base_name(s.path)) }
+
+priv fn ad_names(skills: Vec<FetchedSkill>) -> Vec<str> {
+    let names: Vec<str> = []
+    for s in skills { names.push(ad_name(s.skill)) }
+    names
+}
+
+priv fn ad_labels(agents: Vec<str>) -> Vec<str> {
+    let labels: Vec<str> = []
+    for a in agents { labels.push(agent_display(a)) }
+    labels
+}
+
+priv fn ad_target_name(t: InstallTarget) -> str {
+    let label = agent_display(t.agent)
+    if t.eve_subagent.is_empty() { label } else { "$label (${t.eve_subagent})" }
+}
+
+priv fn ad_short_list(items: Vec<str>, most: u64) -> str {
+    if items.len() <= most { return std.text.join(items, ", ") }
+    "${std.text.join(items.slice(0, most), ", ")} +${items.len() - most} more"
+}
+
+priv fn ad_title(s: str) -> str {
+    let words: Vec<str> = []
+    for w in s.split("-") {
+        if w.is_empty() || w.byte(0) >= 128 { words.push(w.clone()) } else { words.push("${std.text.upper(w[0..1])}${w[1..w.len()]}") }
+    }
+    std.text.join(words, " ")
+}
+
+priv fn ad_hint(text: str) -> str {
+    let kept = ""
+    let count: u64 = 0
+    for c in text.chars() {
+        if count < 57 { std.text.push_scalar(mut kept, c) }
+        count += 1
+    }
+    if count > 60 { "$kept…" } else { text.clone() }
+}
+
+priv fn ad_lines(lines: Vec<str>) -> str {
+    let s = ""
+    for l in lines {
+        s.push(l)
+        s.push("\n")
+    }
+    s
+}
+
+priv fn ad_source_line(p: ParsedSource) -> str {
+    let s = "Source: "
+    s.push(if p.kind == "local" && !p.local_path.is_empty() { p.local_path } else { p.url })
+    if !p.git_ref.is_empty() { s.push(" @ ${p.git_ref}") }
+    if !p.subpath.is_empty() { s.push(" (${p.subpath})") }
+    if !p.skill_filter.is_empty() { s.push(" @${p.skill_filter}") }
+    s
+}
+
+priv fn ad_pointer_name(name: str) -> str {
+    let s = ""
+    let gap = false
+    for c in std.text.lower(name).chars() {
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+            if gap && !s.is_empty() { s.push("-") }
+            gap = false
+            std.text.push_scalar(mut s, c)
+        } else { gap = true }
+    }
+    s
+}
+
+priv struct AdUrl { scheme: str = "", host: str = "", path: str = "", secret: bool = false }
+
+priv fn ad_scheme_len(raw: str) -> Option<u64> {
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if std.text.is_ascii_lower(b) || std.text.is_ascii_upper(b) { continue }
+        if b == ':' { return if i == 0 { .None } else { .Some(i) } }
+        if i == 0 || !(std.text.is_ascii_digit(b) || b == '+' || b == '-' || b == '.') { return .Some(0) }
+    }
+    .Some(0)
+}
+
+priv fn ad_port_ok(host: str) -> bool {
+    let mark = if host.starts_with("[") { "]" } else { ":" }
+    let .Some((_, tail)) = cut_last(host, mark) else { return mark == ":" }
+    let after = if mark == ":" { ":$tail" } else { tail.clone() }
+    if after.is_empty() { return true }
+    if !after.starts_with(":") { return false }
+    for i in 1..after.len() { if !std.text.is_ascii_digit(after.byte(i)) { return false } }
+    true
+}
+
+priv fn ad_url_parts(raw: str) -> Option<AdUrl> {
+    for i in 0..raw.len() { if raw.byte(i) < 0x20 || raw.byte(i) == 0x7f { return .None } }
+    let whole = if cut(raw, "#") is .Some(kv) { kv.0.clone() } else { raw.clone() }
+    let .Some(colon) = ad_scheme_len(whole) else { return .None }
+    let scheme = whole[0..colon].clone()
+    let u = AdUrl { scheme: std.text.ascii_lower_str(scheme), secret: whole.contains("?") }
+    let rest = if colon == 0 { whole.clone() } else { whole[colon + 1..whole.len()].clone() }
+    if cut(rest, "?") is .Some(kv) { rest = kv.0.clone() }
+    if !rest.starts_with("/") {
+        if colon > 0 { return .Some(u) }
+        let first = if cut(rest, "/") is .Some(kv) { kv.0.clone() } else { rest.clone() }
+        if first.contains(":") { return .None }
+    }
+    if rest.starts_with("//") && (colon > 0 || !rest.starts_with("///")) {
+        let at = index_of(rest[2..rest.len()], "/") ?? rest.len() - 2
+        let authority = rest[2..2 + at].clone()
+        rest = rest[2 + at..rest.len()].clone()
+        if cut_last(authority, "@") is .Some(kv) {
+            u.secret = true
+            authority = kv.1.clone()
+        }
+        if !ad_port_ok(authority) { return .None }
+        u.host = authority
+    }
+    let path = ""
+    let decoded = try std.url.decode_segment(rest, mut path)
+    if decoded.is_err() { return .None }
+    u.path = path
+    .Some(u)
+}
+
+priv fn ad_lockable_url(raw: str) -> bool { if ad_url_parts(raw) is .Some(u) { !u.secret } else { false } }
+
+priv fn ad_redacted_url(raw: str) -> str {
+    let .Some(u) = ad_url_parts(raw) else { return raw.clone() }
+    if u.scheme.is_empty() { raw.clone() } else { "${u.scheme}://${u.host}${u.path}" }
+}
+
+priv fn ad_json_text(entries: Vec<std.json.Value>) -> str {
+    let raw = json_pretty(jlist(entries), .Js)
+    "${raw.replace("\u{2028}", "\\u${"2028"}").replace("\u{2029}", "\\u${"2029"}")}\n"
+}
+
+priv fn ad_json_other(name: str, status: str, reason: str, error: str) -> std.json.Value {
+    let o = JsonObj {}
+    o.set_opt("name", name)
+    o.set_str("status", status)
+    o.set_opt("reason", reason)
+    o.set_opt("error", error)
+    o.value()
+}
+
+priv struct AdInstalled {
+    name: str = ""
+    source: str = ""
+    git_ref: str = ""
+    hash: Option<str> = .None
+    path: str = ""
+    global: bool = false
+    agents: Vec<str> = []
+    mode: InstallMode = .Unset
+    fallback: str = ""
+}
+
+priv fn ad_json_installed(e: AdInstalled) -> std.json.Value {
+    let o = JsonObj {}
+    o.set_opt("name", e.name)
+    o.set_str("status", "installed")
+    o.set_opt("source", e.source)
+    o.set("ref", if e.git_ref.is_empty() { .Null } else { jstr(e.git_ref) })
+    o.set("hash", if e.hash is .Some(h) { jstr(h) } else { .Null })
+    o.set_opt("path", e.path)
+    o.set_str("scope", if e.global { "global" } else { "project" })
+    o.set("agents", jstrs(e.agents))
+    o.set_opt("mode", e.mode.name())
+    o.set("security", .Null)
+    if !e.fallback.is_empty() {
+        let why = JsonObj {}
+        why.set_str("reason", e.fallback)
+        o.set("fallback", why.value())
+    }
+    o.value()
+}

@@ -1,0 +1,99 @@
+namespace skl
+
+priv fn ad_spec() -> Vec<CliOpt> {
+    [
+        CliOpt { name: "global", short: "g" }
+        CliOpt { name: "project", short: "p" }
+        CliOpt { name: "yes", short: "y" }
+        CliOpt { name: "list", short: "l" }
+        CliOpt { name: "all" }
+        CliOpt { name: "copy" }
+        CliOpt { name: "full-depth" }
+        CliOpt { name: "json" }
+        CliOpt { name: "verbose", short: "v" }
+        CliOpt { name: "agent", kind: .List, short: "a", value: "an agent name" }
+        CliOpt { name: "skill", kind: .List, short: "s", value: "a skill name" }
+        CliOpt { name: "subagent", kind: .List, value: "a subagent name" }
+        CliOpt { name: "metadata", kind: .One, value: "a JSON value" }
+        CliOpt { name: "rename", kind: .One, value: "a skill name" }
+    ]
+}
+
+priv fn ad_scope_named(args: Vec<str>) -> bool {
+    let cli = parse_cli_args(args, ad_spec())
+    cli.flag("global") || cli.flag("project")
+}
+
+priv fn ad_global_last(cli: ParsedCli) -> bool {
+    let global = false
+    for flag in cli.flag_order {
+        if flag == "global" { global = true }
+        if flag == "project" { global = false }
+    }
+    global
+}
+
+priv fn ad_list_values(cli: ParsedCli, name: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for token in cli.values(name) {
+        for part in token.split(",") {
+            let v = trim_space(part)
+            if !v.is_empty() { found.push(v) }
+        }
+    }
+    found
+}
+
+priv fn ad_source_like(token: str) -> bool {
+    token.contains("/") || token.contains("\\") || token.contains(":") || token.starts_with(".") || token.starts_with("~")
+}
+
+priv fn ad_reclaim_tail(mut sources: Vec<str>, mut values: Vec<str>, agents: bool) {
+    if values.len() < 2 { return }
+    let last = values.len() - 1
+    let tail = values[last].clone()
+    let is_source = if agents { !is_agent(tail) && tail != "*" } else { ad_source_like(tail) }
+    if !is_source { return }
+    sources.push(tail)
+    values.truncate(last)
+}
+
+priv fn ad_rename_fault(name: str) -> Option<Fault> {
+    let safe = sanitize_name(name)
+    if !name.is_empty() && safe == name { return .None }
+    .Some(err_invalid_option_value("--rename", "a skill name of lowercase letters, digits, \".\", \"_\" and \"-\" (e.g. $safe)"))
+}
+
+pub fn parse_add_cli_options(args: Vec<str>) -> ParsedAdd {
+    let cli = parse_cli_args(args, ad_spec())
+    let errors = cli.errors.clone()
+    let sources = cli.positionals.clone()
+    let o = AddOptions {
+        global: ad_global_last(cli)
+        yes: cli.flag("yes")
+        list: cli.flag("list")
+        all: cli.flag("all")
+        copy: cli.flag("copy")
+        full_depth: cli.flag("full-depth")
+        json: cli.flag("json")
+        verbose: cli.flag("verbose")
+        agent: ad_list_values(cli, "agent")
+        skill: ad_list_values(cli, "skill")
+        subagent: ad_list_values(cli, "subagent")
+    }
+    let renames = cli.values("rename")
+    if !renames.is_empty() {
+        let name = renames[renames.len() - 1].clone()
+        if ad_rename_fault(name) is .Some(f) { errors.push(f.clone()) } else { o.rename = name }
+    }
+    for m in cli.values("metadata") {
+        if json_parse(m).is_some() { o.metadata = m.clone() } else { errors.push(err_invalid_option_value("--metadata", "valid JSON")) }
+    }
+    if sources.is_empty() {
+        let list = cli.trailing_list_option.clone()
+        if list == "agent" { ad_reclaim_tail(mut sources, mut o.agent, true) }
+        if list == "skill" { ad_reclaim_tail(mut sources, mut o.skill, false) }
+        if list == "subagent" { ad_reclaim_tail(mut sources, mut o.subagent, false) }
+    }
+    ParsedAdd { sources, options: o, errors }
+}

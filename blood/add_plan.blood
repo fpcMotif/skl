@@ -1,0 +1,206 @@
+namespace skl
+
+priv struct AdUnit { src: u64 = 0, id: u64 = 0, skill: FetchedSkill = FetchedSkill {} }
+
+priv struct AdConflict { path: str = "", skills: Vec<str> = [] }
+
+priv struct AdResult { unit: u64 = 0, target: u64 = 0, res: InstallResult = InstallResult {} }
+
+priv struct AdPlan {
+    units: Vec<AdUnit> = []
+    targets: Vec<InstallTarget> = []
+    agents: Vec<str> = []
+    bases: Vec<str> = []
+    canonical_base: str = ""
+    global: bool = false
+    mode: InstallMode = .Symlink
+    locked_copy: bool = false
+    explicit: Vec<str> = []
+    cwd: str = ""
+    subagents: Vec<str> = []
+    verbose: bool = false
+    via: str = ""
+    conflicts: Vec<AdConflict> = []
+    slots: Vec<u64> = []
+}
+
+priv fn ad_units(src: u64, skills: Vec<FetchedSkill>) -> Vec<AdUnit> {
+    let units: Vec<AdUnit> = []
+    for s in skills { units.push(AdUnit { src, skill: s.clone() }) }
+    units
+}
+
+priv fn ad_number_units(mut units: Vec<AdUnit>) {
+    let seen: Map<str, u64> = Map.new()
+    for i in 0..units.len() {
+        let key = "${units[i].src}\n${units[i].skill.skill.path}\n${units[i].skill.skill.name}"
+        let at = seen.ensure(key, i)
+        units[i].id = seen.values_view()[at]
+    }
+}
+
+priv fn ad_target_bases(targets: Vec<InstallTarget>, global: bool, cwd: str, canonical_base: str) -> Vec<str> needs { World } {
+    let bases: Vec<str> = []
+    for t in targets { bases.push(agent_base_dir_with_canonical(t.agent, global, cwd, t.eve_subagent, canonical_base)) }
+    bases
+}
+
+priv fn ad_conflict_at(mut conflicts: Vec<AdConflict>, mut known: Map<str, u64>, path: str) -> u64 needs { World } {
+    if known.get_cloned(path) is .Some(n) { return n }
+    let skills = find_category_dir_skills(path)
+    let slot: u64 = 0
+    if !skills.is_empty() {
+        conflicts.push(AdConflict { path: path.clone(), skills })
+        slot = conflicts.len()
+    }
+    known.insert(path.clone(), slot)
+    slot
+}
+
+priv fn ad_find_conflicts(mut plan: AdPlan) needs { World } {
+    let live: Vec<bool> = []
+    let known_dirs: Map<str, bool> = Map.new()
+    for b in plan.bases { live.push(ad_known_dir(mut known_dirs, b)) }
+    let canonical_live = plan.mode != .Copy && ad_known_dir(mut known_dirs, plan.canonical_base)
+    let known: Map<str, u64> = Map.new()
+    let slots: Vec<u64> = []
+    for u in plan.units {
+        let folder = sanitize_name(ad_name(u.skill.skill))
+        let canonical = join(plan.canonical_base, folder)
+        let shared = if canonical_live { ad_conflict_at(mut plan.conflicts, mut known, canonical) } else { 0 }
+        for ti in 0..plan.bases.len() {
+            let path = join(plan.bases[ti], folder)
+            let hit = if live[ti] { ad_conflict_at(mut plan.conflicts, mut known, path) } else { 0 }
+            if hit == 0 && shared != 0 && !paths_overlap(path, canonical) { hit = shared }
+            slots.push(hit)
+        }
+    }
+    if !plan.conflicts.is_empty() { plan.slots = slots }
+}
+
+priv fn ad_known_dir(mut known: Map<str, bool>, path: str) -> bool needs { std.sys.Fs } {
+    if known.get_cloned(path) is .Some(there) { return there }
+    let there = path_exists(path)
+    known.insert(path.clone(), there)
+    there
+}
+
+priv fn ad_conflict(plan: AdPlan, unit: u64, target: u64) -> Option<u64> {
+    if plan.slots.is_empty() { return .None }
+    let slot = plan.slots[unit * plan.targets.len() + target]
+    if slot == 0 { .None } else { .Some(slot - 1) }
+}
+
+priv struct AdUnitRun { results: Vec<AdResult> = [], roots: Map<str, bool> = Map.new() }
+
+priv fn ad_no_root_exists(plan: AdPlan, eligible: Vec<u64>, mut batch: InstallBatch) -> bool needs { World } {
+    if plan.mode != .Copy || eligible.is_empty() { return false }
+    for ti in eligible {
+        let agent = plan.targets[ti].agent.clone()
+        if !should_skip_project_agent_dir(agent, plan.global, plan.cwd, plan.explicit.contains(agent), mut batch) { return false }
+    }
+    true
+}
+
+priv fn ad_rename_installed(name: str, mut res: InstallResult, mut done: Map<str, str>) needs { World } {
+    if !res.success || (res.skipped && res.skip_reason.is_empty()) { return }
+    for p in [res.canonical_path.clone(), res.path.clone()] {
+        if p.is_empty() { continue }
+        if !done.contains(p) {
+            let failure = if (try set_installed_skill_name(p, name)) is .Err(e) { e.text() } else { "" }
+            done.insert(p.clone(), failure)
+        }
+        let failure = done.get_cloned(p) ?? ""
+        if !failure.is_empty() {
+            res.success = false
+            res.error = failure
+            return
+        }
+    }
+}
+
+priv fn ad_execute_unit(plan: AdPlan, unit: u64, seed: Map<str, bool>) -> AdUnitRun needs { World } {
+    let eligible: Vec<u64> = []
+    for ti in 0..plan.targets.len() { if ad_conflict(plan, unit, ti).is_none() { eligible.push(ti) } }
+    let batch = new_install_batch(plan.global, plan.cwd, plan.canonical_base, seed)
+    let create_all = ad_no_root_exists(plan, eligible, mut batch)
+    let renamed: Map<str, str> = Map.new()
+    let run = AdUnitRun {}
+    for ti in eligible {
+        let target = plan.targets[ti].clone()
+        let opts = InstallOptions {
+            global: plan.global
+            cwd: plan.cwd.clone()
+            mode: plan.mode
+            eve_subagent: target.eve_subagent.clone()
+            create_missing_agent_root: create_all || plan.explicit.contains(target.agent)
+            verbose: plan.verbose
+        }
+        let res = install_skill_with_batch(plan.units[unit].skill.skill, target.agent, opts, mut batch)
+        if !plan.units[unit].skill.skill.renamed_from.is_empty() { ad_rename_installed(plan.units[unit].skill.skill.name, mut res, mut renamed) }
+        run.results.push(AdResult { unit: plan.units[unit].id, target: ti, res })
+    }
+    run.roots = batch.root_exists.clone()
+    run
+}
+
+priv fn ad_names_collide(units: Vec<AdUnit>) -> bool {
+    let seen: Map<str, bool> = Map.new()
+    for u in units {
+        let folder = sanitize_name(ad_name(u.skill.skill))
+        if seen.contains(folder) { return true }
+        seen.insert(folder, true)
+    }
+    false
+}
+
+priv fn ad_roots_depend(plan: AdPlan, seed: Map<str, bool>) -> bool {
+    let created: Vec<str> = []
+    for t in plan.targets {
+        let root = agent_root_segment(agent_dir(t.agent))
+        if plan.explicit.contains(t.agent) && !is_universal_agent(t.agent) && !(seed.get_cloned(root) ?? false) { created.push(root) }
+    }
+    if created.is_empty() { return false }
+    for t in plan.targets {
+        if !plan.explicit.contains(t.agent) && !is_universal_agent(t.agent) && created.contains(agent_root_segment(agent_dir(t.agent))) { return true }
+    }
+    false
+}
+
+priv fn ad_can_parallel(plan: AdPlan, seed: Map<str, bool>) -> bool {
+    if plan.verbose || plan.units.len() < 2 || ad_names_collide(plan.units) { return false }
+    if plan.global { return true }
+    if plan.mode == .Copy && !plan.conflicts.is_empty() { return false }
+    !ad_roots_depend(plan, seed)
+}
+
+priv fn ad_execute(plan: AdPlan) -> Vec<AdResult> needs { World } {
+    let results: Vec<AdResult> = []
+    let seed = probe_project_agent_roots(plan.targets, plan.global, plan.cwd)
+    if ad_can_parallel(plan, seed) {
+        let order = Vec.from_fn(plan.units.len(), { i => i })
+        let runs = std.tasks.par_map_dynamic(order, 1, { (i: u64) -> AdUnitRun => ad_execute_unit(plan, i, seed) })
+        for run in move runs { results.append_move(run.results) }
+        return results
+    }
+    for i in 0..plan.units.len() {
+        let run = ad_execute_unit(plan, i, seed)
+        seed = run.roots.clone()
+        results.append_cloned(run.results)
+    }
+    results
+}
+
+priv fn ad_first_success(plan: AdPlan, results: Vec<AdResult>) -> Vec<Option<u64>> {
+    let firsts: Vec<Option<u64>> = []
+    for _ in plan.units { firsts.push(.None) }
+    for i in 0..results.len() {
+        if !results[i].res.success { continue }
+        let id = results[i].unit
+        let better = if firsts[id] is .Some(k) { results[k].res.skip_reason == AD_SKIPPED_ROOT && results[i].res.skip_reason != AD_SKIPPED_ROOT } else { true }
+        if better { firsts[id] = .Some(i) }
+    }
+    let per_unit: Vec<Option<u64>> = []
+    for u in plan.units { per_unit.push(firsts[u.id]) }
+    per_unit
+}

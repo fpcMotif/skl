@@ -1,0 +1,70 @@
+namespace skl
+
+priv struct AdFrozen { name: str = "", hash: Option<str> = .None }
+
+priv fn ad_frozen_before(f: FetchedSource, skill: FetchedSkill) -> AdFrozen needs { World } {
+    let got = if f.source_type == "well-known" { try staged_copy_hash_for_skill(skill.skill) } else { try ad_unit_hash(f, skill, "") }
+    AdFrozen { name: skill.skill.name.clone(), hash: got.ok() }
+}
+
+priv fn ad_frozen_after(f: FetchedSource, skill: FetchedSkill, installed: str) -> AdFrozen needs { World } {
+    AdFrozen { name: skill.skill.name.clone(), hash: (try ad_unit_hash(f, skill, installed)).ok() }
+}
+
+priv fn ad_frozen_error(lock: LocalLockFile, checks: Vec<AdFrozen>) -> str {
+    let changes: Vec<str> = []
+    for c in checks {
+        let .Some(h) = c.hash else { continue }
+        let reason = lock_change_reason(lock, c.name, LocalLockEntry { computed_hash: h.clone() })
+        if !reason.is_empty() { changes.push(reason) }
+    }
+    if changes.is_empty() { "" } else { frozen_lockfile_fault(changes).text() }
+}
+
+priv fn ad_recheck_frozen(f: FetchedSource, plan: AdPlan, results: Vec<AdResult>, firsts: Vec<Option<u64>>, lock: LocalLockFile) -> str needs { World } {
+    if f.source_type != "well-known" { return "" }
+    let order: Vec<u64> = []
+    let paths: Vec<str> = []
+    for i in 0..plan.units.len() {
+        if firsts[i] is .Some(k) {
+            order.push(i)
+            paths.push(ad_installed_path(results[k].res))
+        } else { paths.push("") }
+    }
+    ad_frozen_error(lock, std.tasks.par_map_dynamic(order, 1, { (i: u64) -> AdFrozen => ad_frozen_after(f, plan.units[i].skill, paths[i]) }))
+}
+
+pub fn install_from_source(f: FetchedSource, o: InstallFromSourceOptions) -> SourceInstallResult needs { World } {
+    let cwd = install_cwd(o.cwd)
+    let selected = if o.skills.is_empty() { f.skills.clone() } else { filter_fetched_by_names(f.skills, o.skills) }
+    if selected.is_empty() { return SourceInstallResult { error: "No matching skills found" } }
+    if o.frozen_lock is .Some(lock) {
+        let refused = ad_frozen_error(lock, std.tasks.par_map_dynamic(selected, 1, { (s: FetchedSkill) -> AdFrozen => ad_frozen_before(f, s) }))
+        if !refused.is_empty() { return SourceInstallResult { error: refused } }
+    }
+    let mode = if o.install_mode == .Unset { InstallMode.Symlink } else { o.install_mode }
+    let targets = build_install_targets(o.agents, [])
+    let canonical_base = canonical_skills_dir(false, cwd)
+    let plan = AdPlan {
+        units: ad_units(0, selected)
+        targets: targets.clone()
+        agents: o.agents.clone()
+        bases: ad_target_bases(targets, false, cwd, canonical_base)
+        canonical_base, mode, cwd
+        locked_copy: mode == .Copy
+        explicit: o.agents.clone()
+        via: o.via.clone()
+    }
+    ad_number_units(mut plan.units)
+    let results = ad_execute(plan)
+    let firsts = ad_first_success(plan, results)
+    let done = SourceInstallResult { failed: ad_failure_lines(plan, results) }
+    for i in 0..plan.units.len() { if firsts[i].is_some() { done.installed.push(ad_name(plan.units[i].skill.skill)) } }
+    if o.frozen_lock is .Some(lock) {
+        done.error = ad_recheck_frozen(f, plan, results, firsts, lock)
+        return done
+    }
+    let recorded = ad_record_locks(plan, [f.clone()], results, false)
+    done.error = std.text.join(recorded.failures, "\n")
+    done
+}

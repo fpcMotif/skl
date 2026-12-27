@@ -1,0 +1,365 @@
+namespace skl
+
+priv fn ad_parse_of(args: Vec<str>) -> ParsedAdd { parse_add_cli_options(args) }
+
+priv fn ad_test_skill(name: str, plugin: str, description: str) -> FetchedSkill {
+    FetchedSkill { skill: Skill { name: name.clone(), plugin_name: plugin.clone(), description: description.clone(), path: "/src/$name" } }
+}
+
+priv fn ad_test_plan(units: Vec<AdUnit>) -> AdPlan {
+    let targets: Vec<InstallTarget> = [
+        InstallTarget { agent: "codex" }
+        InstallTarget { agent: "claude-code" }
+        InstallTarget { agent: "windsurf" }
+        InstallTarget { agent: "eve", eve_subagent: "research" }
+    ]
+    let plan = AdPlan { units: units.clone(), targets, agents: ["codex", "claude-code", "windsurf", "eve"], cwd: "/c" }
+    ad_number_units(mut plan.units)
+    plan
+}
+
+priv fn ad_done(target: u64, res: InstallResult) -> AdResult { AdResult { unit: 0, target, res: InstallResult { success: true, ..res.clone() } } }
+
+priv struct AdSeen { code: u8 = 0, out: str = "", err: str = "" }
+
+priv fn ad_seen(args: Vec<str>) -> AdSeen needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Poll, std.tasks.Tasks } fails { std.Malformed } {
+    let seen = AdSeen {}
+    provide { std.sys.Stdio.Capture, App.Live(Boot { args: args.clone() }), Http.Fake([]) } {
+        seen.code = run_add(args)
+        seen.out = std.sys.Stdio.Capture.stdout_text()?
+        seen.err = std.sys.Stdio.Capture.stderr_text()?
+    }
+    seen
+}
+
+test "add options split lists and keep flags" {
+    let p = ad_parse_of(["owner/repo", "-a", "claude-code", "cursor,codex", "-s", "Convex Best Practices", "pr-review", "--subagent", "root", "research", "-g", "--copy", "--full-depth", "--json", "-y", "--metadata", "{\"a\":1}"])
+    assert p.errors.is_empty()
+    assert p.sources == ["owner/repo"]
+    assert p.options.agent == ["claude-code", "cursor", "codex"]
+    assert p.options.skill == ["Convex Best Practices", "pr-review"]
+    assert p.options.subagent == ["root", "research"]
+    assert p.options.global && p.options.copy && p.options.full_depth && p.options.json && p.options.yes
+    assert !p.options.list && !p.options.all && !p.options.verbose
+    assert p.options.metadata == "{\"a\":1}"
+}
+
+test "add takes the last scope flag and knows a scope was named" {
+    assert !ad_parse_of(["-g", "-p", "x"]).options.global
+    assert ad_parse_of(["-p", "-g", "x"]).options.global
+    assert ad_scope_named(["add", "x", "-p"]) && ad_scope_named(["x", "--global"])
+    assert !ad_scope_named(["add", "x", "-y", "-s", "p"])
+}
+
+test "add reclaims a trailing source from a greedy list" {
+    let skill = ad_parse_of(["-s", "alpha", "./skills"])
+    assert skill.sources == ["./skills"] && skill.options.skill == ["alpha"]
+    let agent = ad_parse_of(["-a", "codex", "o/r"])
+    assert agent.sources == ["o/r"] && agent.options.agent == ["codex"]
+    let sub = ad_parse_of(["--subagent", "root", "./x"])
+    assert sub.sources == ["./x"] && sub.options.subagent == ["root"]
+}
+
+test "add keeps list values that are not sources" {
+    let known = ad_parse_of(["-a", "claude-code", "codex"])
+    assert known.sources.is_empty() && known.options.agent.len() == 2
+    let single = ad_parse_of(["-a", "bogus"])
+    assert single.sources.is_empty() && single.options.agent == ["bogus"]
+    let path = ad_parse_of(["-s", "./skills"])
+    assert path.sources.is_empty() && path.options.skill == ["./skills"]
+    let comma = ad_parse_of(["-a", "codex,o/r"])
+    assert comma.sources.is_empty() && comma.options.agent == ["codex", "o/r"]
+    assert ad_parse_of(["-s", "a", "b"]).sources.is_empty()
+}
+
+test "add reports bad option values" {
+    let rename = ad_parse_of(["src", "--rename", "Bad Name"])
+    assert rename.errors.len() == 1 && rename.options.rename == ""
+    assert rename.errors[0].format() == "[SKILLS_INVALID_OPTION_VALUE] --rename must be a skill name of lowercase letters, digits, \".\", \"_\" and \"-\" (e.g. bad-name)"
+    let twice = ad_parse_of(["src", "--rename", "ok", "--rename", ""])
+    assert twice.options.rename == "ok" && twice.errors[0].format() == "[SKILLS_OPTION_REQUIRES_VALUE] --rename requires a skill name"
+    assert ad_parse_of(["--metadata"]).errors[0].text() == "--metadata requires a JSON value"
+    assert ad_parse_of(["src", "--metadata", "{nope"]).errors[0].text() == "--metadata must be valid JSON"
+    assert ad_parse_of(["--yes=1", "x"]).errors[0].format() == "[SKILLS_OPTION_TAKES_NO_VALUE] --yes does not take a value"
+    let unknown = ad_parse_of(["x", "--bogus"])
+    assert unknown.errors.is_empty() && unknown.sources == ["x"]
+}
+
+test "add accepts exactly the JSON that Go accepts as metadata" {
+    for good in [" 1 ", "{\"a\":1,\"a\":2}", "\"\\u${"d800"}\"", "1e999", "-0", "[[[[]]]]"] {
+        assert ad_parse_of(["x", "--metadata=$good"]).options.metadata == good
+    }
+    for bad in ["01", "[1,]", "nul", "{\"a\":1} x", "\"a\tb\"", "1."] {
+        assert ad_parse_of(["x", "--metadata=$bad"]).errors.len() == 1
+    }
+}
+
+test "rename keeps the source name and clears it when renamed back" {
+    let s = Skill { name: "alpha", path: "/p" }
+    let one = rename_skill(s, "beta")
+    assert one.name == "beta" && one.renamed_from == "alpha" && one.path == "/p"
+    let two = rename_skill(one, "gamma")
+    assert two.name == "gamma" && two.renamed_from == "alpha"
+    let back = rename_skill(two, "alpha")
+    assert back.name == "alpha" && back.renamed_from == ""
+    assert rename_skill(one, "beta").renamed_from == "alpha"
+    assert rename_fetched_skill(FetchedSkill { skill: s.clone(), install_name: "alpha" }, "beta").install_name == "beta"
+    assert rename_fetched_skill(FetchedSkill { skill: s.clone() }, "beta").install_name == ""
+}
+
+test "download skill paths are relative to the root" {
+    assert download_skill_path("/r", "/r/a/b") == "a/b/SKILL.md"
+    assert download_skill_path("/r", "/r") == "SKILL.md"
+    assert download_skill_path("/r/x", "/r/y") == "../y/SKILL.md"
+}
+
+test "download URLs with secrets are not lockable and are redacted" {
+    let cases: Vec<(str, bool, str)> = [
+        ("https://example.com/a.zip", true, "https://example.com/a.zip")
+        ("https://b.example.com/s.zip?x=1", false, "https://b.example.com/s.zip")
+        ("https://u:p@h.com/x%20y", false, "https://h.com/x y")
+        ("https://h.com/x?", false, "https://h.com/x")
+        ("https://h.com/x??", false, "https://h.com/x")
+        ("https://a@b@c/d", false, "https://c/d")
+        ("https://h.com#x?y", true, "https://h.com")
+        ("https://h.com:/p", true, "https://h.com:/p")
+        ("HTTPS://Ex.com:8080/a#f?x", true, "https://Ex.com:8080/a")
+        ("https://h.com:80a/x", false, "https://h.com:80a/x")
+        ("https://h.com/%zz", false, "https://h.com/%zz")
+        ("https://[::1]:80/a", true, "https://[::1]:80/a")
+        ("https://[::1/a", false, "https://[::1/a")
+        ("notion://packs/abc", true, "notion://packs/abc")
+        ("mailto:x", true, "mailto://")
+        ("//host/p", true, "//host/p")
+        ("/abs/path", true, "/abs/path")
+        ("a/b:c", true, "a/b:c")
+        ("a:b/c", true, "a://")
+        ("1a:b", false, "1a:b")
+        (":x", false, ":x")
+        ("", true, "")
+    ]
+    for c in cases {
+        assert ad_lockable_url(c.0) == c.1
+        assert ad_redacted_url(c.0) == c.2
+    }
+}
+
+test "add text helpers match the Go layout" {
+    assert ad_title("web-design") == "Web Design" && ad_title("a--b") == "A  B" && ad_title("-x") == " X" && ad_title("") == "" && ad_title("a-1b") == "A 1b"
+    assert ad_hint("0123456789012345678901234567890123456789012345678901234567890") == "012345678901234567890123456789012345678901234567890123456…"
+    assert ad_hint("012345678901234567890123456789012345678901234567890123456789").len() == 60
+    assert ad_short_list(["a", "b", "c"], 3) == "a, b, c" && ad_short_list(["a", "b", "c", "d"], 2) == "a, b +2 more"
+    assert ad_pointer_name("Web Design!") == "web-design" && ad_pointer_name("--a__b--") == "a-b" && ad_pointer_name("ÄBC d") == "bc-d" && ad_pointer_name("") == ""
+    assert ad_target_name(InstallTarget { agent: "eve", eve_subagent: "research" }) == "Eve (research)" && ad_target_name(InstallTarget { agent: "codex" }) == "Codex"
+    assert ad_name(Skill { path: "/a/loose" }) == "loose"
+}
+
+test "the source line shows ref, subpath and skill" {
+    assert ad_source_line(ParsedSource { kind: "github", url: "https://github.com/o/r.git", git_ref: "main", subpath: "skills/x", skill_filter: "y" }) == "Source: https://github.com/o/r.git @ main (skills/x) @y"
+    assert ad_source_line(ParsedSource { kind: "local", url: "./x", local_path: "/abs/x" }) == "Source: /abs/x"
+}
+
+test "available skills are grouped by plugin" {
+    let loose = FetchedSkill { skill: Skill { path: "/x/loose", description: "dl" }, well_known_file_paths: ["SKILL.md", "b.md"] }
+    let text = ad_available_text([ad_test_skill("z", "web-tools", "dz"), loose, ad_test_skill("a", "alpha-pack", "da"), ad_test_skill("b", "web-tools", "db")])
+    assert text == "\nAvailable Skills\nAlpha Pack\n  a\n    da\n\nWeb Tools\n  z\n    dz\n  b\n    db\n\nGeneral\n  loose\n    dl\n    Files: SKILL.md, b.md\n\n"
+    assert ad_available_text([ad_test_skill("a", "", "da")]) == "\nAvailable Skills\n  a\n    da\n\n"
+}
+
+test "target lines name the install method" {
+    assert ad_target_lines(["codex"], ["claude-code", "windsurf"], ["Eve (research)"], .Symlink) == ["  universal: Codex", "  symlink → Claude Code, Windsurf", "  copy → Eve (research)"]
+    assert ad_target_lines([], ["claude-code"], [], .Copy) == ["  copy → Claude Code"]
+}
+
+test "category conflicts list three skills" {
+    let four = AdConflict { path: "/a/cat", skills: ["a", "b", "c", "d"] }
+    assert ad_conflict_line("Codex", four, Ansi {}) == "  conflicts with category: Codex (cat/ contains a, b, c, …)"
+    assert ad_conflict_line("Codex", AdConflict { path: "/a/cat", skills: ["a", "b"] }, ansi_on()) == "  \u{1b}[31mconflicts with category:\u{1b}[0m Codex \u{1b}[38;5;102m(cat/ contains a, b)\u{1b}[0m"
+    let plan = ad_test_plan([AdUnit { skill: ad_test_skill("s", "", "") }])
+    plan.conflicts = [four]
+    plan.slots = [0, 1, 1, 0]
+    assert ad_conflict(plan, 0, 0).is_none() && ad_conflict(plan, 0, 2) is .Some(0)
+    let warnings = ad_conflict_warnings(plan)
+    assert warnings.starts_with("[SKILLS_CATEGORY_DIR_CONFLICT] Refusing to replace /a/cat:") && warnings.split("Refusing").len() == 2
+}
+
+test "result lines split universal, linked, copied and skipped" {
+    let plan = ad_test_plan([AdUnit { skill: ad_test_skill("s", "", "") }])
+    let results: Vec<AdResult> = [
+        ad_done(0, InstallResult { path: "/c/s" })
+        ad_done(1, InstallResult { symlink_failed: true })
+        ad_done(2, InstallResult { skipped: true, skip_reason: AD_SKIPPED_ROOT })
+        ad_done(3, InstallResult { path: "/c/s" })
+    ]
+    assert ad_link_lines(plan, results, [0, 1, 2, 3], ["codex"], ["claude-code", "windsurf", "eve"]) == [
+        "  universal: Codex", "  symlinked: Eve (research)", "  copied: Claude Code", "  skipped: Windsurf (project directory not found)"
+    ]
+    assert ad_copy_lines("s", ["./s", "./t", "./s"], ["Windsurf"]) == ["✓ s (copied)", "  → ./s", "  → ./t", "  skipped: Windsurf (project directory not found)"]
+}
+
+test "add JSON keeps field order and explicit nulls" {
+    let mark = "\u{2028}"
+    let text = ad_json_text([
+        ad_json_installed(AdInstalled { name: "alpha", source: "o/r", git_ref: "v1", hash: .Some("ab<c>&${mark}é"), path: "/p", agents: ["Codex", "Claude Code"], mode: .Symlink, fallback: "rate-limited" })
+        ad_json_installed(AdInstalled { name: "beta", global: true, mode: .Copy })
+        ad_json_other("gamma", "skipped", "No matching skill found in source", "")
+        ad_json_other("", "failed", "", "a\nb \"q\"")
+    ])
+    let escaped = "\\u${"2028"}"
+    assert text == """
+        [
+          {
+            "name": "alpha",
+            "status": "installed",
+            "source": "o/r",
+            "ref": "v1",
+            "hash": "ab<c>&${escaped}é",
+            "path": "/p",
+            "scope": "project",
+            "agents": [
+              "Codex",
+              "Claude Code"
+            ],
+            "mode": "symlink",
+            "security": null,
+            "fallback": {
+              "reason": "rate-limited"
+            }
+          },
+          {
+            "name": "beta",
+            "status": "installed",
+            "ref": null,
+            "hash": null,
+            "scope": "global",
+            "agents": [],
+            "mode": "copy",
+            "security": null
+          },
+          {
+            "name": "gamma",
+            "status": "skipped",
+            "reason": "No matching skill found in source"
+          },
+          {
+            "status": "failed",
+            "error": "a\\nb \\"q\\""
+          }
+        ]
+
+        """
+    assert ad_json_text([]) == "[]\n"
+}
+
+test "JSON entries report written paths, failures and conflicts" {
+    let plan = ad_test_plan([AdUnit { skill: ad_test_skill("a", "", "") }, AdUnit { skill: ad_test_skill("b", "", "") }, AdUnit { skill: ad_test_skill("c", "", "") }])
+    plan.mode = .Copy
+    let results: Vec<AdResult> = [
+        AdResult { unit: 0, target: 2, res: InstallResult { success: true, skipped: true, skip_reason: AD_SKIPPED_ROOT, path: "/none" } }
+        AdResult { unit: 0, target: 1, res: InstallResult { success: true, path: "/c/.claude/skills/a" } }
+        AdResult { unit: 1, target: 1, res: InstallResult { success: true } }
+        AdResult { unit: 1, target: 0, res: InstallResult {} }
+    ]
+    let hashes: Map<str, str> = Map.new()
+    hashes.insert("a", "h1")
+    let entries = ad_json_entries(plan, [FetchedSource { parsed: ParsedSource { kind: "local", local_path: "/src" } }], results, hashes)
+    assert json_str(entries[0], "path") == "/c/.claude/skills/a" && json_str(entries[0], "hash") == "h1" && json_str(entries[0], "source") == "/src" && json_str(entries[0], "mode") == "copy"
+    assert json_strs(entries[0].get("agents")?) == ["Claude Code"]
+    assert json_str(entries[1], "status") == "failed" && json_str(entries[1], "error") == "Installation failed"
+    assert json_str(entries[2], "status") == "skipped" && json_str(entries[2], "reason") == "Conflicts with a category directory"
+    assert ad_failure_lines(plan, results) == ["b → Codex: "]
+}
+
+test "the first written target wins over a skipped one" {
+    let same = AdUnit { skill: ad_test_skill("a", "", "") }
+    let plan = ad_test_plan([same.clone(), AdUnit { skill: ad_test_skill("b", "", "") }, same])
+    assert plan.units[2].id == 0 && plan.units[1].id == 1
+    let results: Vec<AdResult> = [
+        AdResult { unit: 0, target: 0, res: InstallResult {} }
+        AdResult { unit: 0, target: 1, res: InstallResult { success: true, skipped: true, skip_reason: AD_SKIPPED_ROOT } }
+        AdResult { unit: 0, target: 2, res: InstallResult { success: true } }
+        AdResult { unit: 0, target: 3, res: InstallResult { success: true } }
+    ]
+    let firsts = ad_first_success(plan, results)
+    assert firsts[0] is .Some(2) && firsts[1].is_none() && firsts[2] is .Some(2)
+}
+
+test "colliding names install one after another" {
+    let plan = ad_test_plan([AdUnit { skill: ad_test_skill("A b", "", "") }, AdUnit { skill: ad_test_skill("a-b", "", "") }])
+    assert ad_names_collide(plan.units) && !ad_can_parallel(plan, Map.new())
+    let apart = ad_test_plan([AdUnit { skill: ad_test_skill("a", "", "") }, AdUnit { skill: ad_test_skill("b", "", "") }])
+    assert ad_can_parallel(apart, Map.new())
+    apart.verbose = true
+    assert !ad_can_parallel(apart, Map.new())
+}
+
+test "global lock entries follow the source type" {
+    let p = AdPrepared { url: "https://e.com/s.zip", global_hash: "g", unit_hash: .Some("u") }
+    let skill = FetchedSkill { skill: Skill { name: "n", renamed_from: "o", plugin_name: "pl" }, skill_path: "s/SKILL.md", source_url: "https://wk/s", well_known_digest: "sha256:a" }
+    let hub = ad_global_entry(FetchedSource { source_type: "github", source: "o/r", source_url: "https://github.com/o/r.git", git_ref: "v1", commit: "c1" }, skill, p, true)
+    assert hub.git_ref == "v1" && hub.commit == "c1" && hub.skill_path == "s/SKILL.md" && hub.skill_folder_hash == "g" && hub.install_mode == "copy" && hub.skill_name == "o" && hub.plugin_name == "pl"
+    let known = ad_global_entry(FetchedSource { source_type: "well-known", source: "e.com", source_url: "https://e.com", git_ref: "x" }, skill, AdPrepared {}, false)
+    assert known.git_ref == "" && known.source_base_url == "https://e.com" && known.source_url == "https://wk/s" && known.well_known_digest == "sha256:a" && known.skill_path == "" && known.install_mode == ""
+    let zip = ad_global_entry(FetchedSource { source_type: "download", source: "e", git_ref: "x", commit: "c" }, skill, p, false)
+    assert zip.source_url == "https://e.com/s.zip" && zip.git_ref == "" && zip.commit == "" && zip.skill_path == "s/SKILL.md"
+    let local = ad_global_entry(FetchedSource { source_type: "local", source: "/s", source_url: "/s" }, skill, p, false)
+    assert local.skill_path == "" && local.commit == "" && local.skill_folder_hash == "g" && local.source_url == "/s"
+}
+
+test "project lock entries follow the source type" {
+    let p = AdPrepared { url: "https://e.com/s.zip", unit_hash: .Some("u") }
+    let skill = FetchedSkill { skill: Skill { name: "n" }, skill_path: "s/SKILL.md", well_known_digest: "sha256:a" }
+    let plan = AdPlan { subagents: ["", "research"], via: "pkg", locked_copy: true }
+    let hub = ad_local_entry(FetchedSource { source_type: "github", source: "o/r", source_url: "https://github.com/o/r.git", git_ref: "v1", commit: "c1" }, skill, p, plan)
+    assert hub.source_url == "" && hub.git_ref == "v1" && hub.commit == "c1" && hub.skill_path == "s/SKILL.md" && hub.computed_hash == "u" && hub.subagents == ["", "research"] && hub.via == "pkg" && hub.install_mode == "copy"
+    assert ad_local_entry(FetchedSource { source_type: "gitlab", source_url: "https://gitlab.com/o/r.git" }, skill, p, plan).source_url == "https://gitlab.com/o/r.git"
+    let local = ad_local_entry(FetchedSource { source_type: "local", source: "/s", source_url: "/s" }, skill, p, plan)
+    assert local.source == "/s" && local.source_url == "" && local.skill_path == ""
+    let known = ad_local_entry(FetchedSource { source_type: "well-known", source_url: "https://e.com" }, skill, p, plan)
+    assert known.source_url == "https://e.com" && known.well_known_digest == "sha256:a" && known.skill_path == ""
+}
+
+test "lock notices name the skills and hide secrets" {
+    assert ad_not_locked_text("https://b.com/s.zip?sig=s3cr3t", ["a", "b"]) == "[SKILLS_DOWNLOAD_NOT_LOCKED] Not recording a, b in the lock file: https://b.com/s.zip has a query string or credentials, which may be secret\n╰▶ fix: To let `skills update` fetch it again, serve it from a URL without them."
+    assert ad_lock_failure("a\u{1b}[31mb", "/l", plain("boom")) == "Installed ab but could not record it in /l: boom"
+}
+
+priv fn ad_pinned(repo: str, skill: str) -> AdUnit { AdUnit { skill: FetchedSkill { pack_pointer: .Some(PackPointer { repo: repo.clone(), skill: skill.clone() }) } } }
+
+test "pack pointers group by repository" {
+    let groups = ad_pointer_groups([ad_pinned("Acme/Skills", "one"), AdUnit {}, ad_pinned("other/r", "two"), ad_pinned("acme/skills", "three")])
+    assert groups.len() == 2 && groups[0].repo == "Acme/Skills" && groups[0].units == [0, 3] && groups[0].skills == ["one", "three"]
+    assert groups[1].units == [2]
+    let skills: Vec<FetchedSkill> = [ad_test_skill("Web Design", "", ""), FetchedSkill { skill: Skill { name: "x", path: "/r/pr_review" } }]
+    assert ad_pointer_match(skills, "web-design") is .Some(0) && ad_pointer_match(skills, "pr-review") is .Some(1) && ad_pointer_match(skills, "none").is_none()
+}
+
+test "add refuses missing and repeated sources" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let none = ad_seen(["-y"])?
+        assert none.code == 1 && none.out == ""
+        assert none.err == "ERROR Missing required argument: source\n\n  Usage:\n    skl add <source> [options]\n\n  Example:\n    skl add vercel-labs/agent-skills\n"
+        let two = ad_seen(["a", "b"])?
+        assert two.code == 1 && two.err == "[SKILLS_MULTIPLE_SOURCES] Expected one source, received 2: a, b\n"
+    }
+}
+
+test "add JSON guards print one array" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let plain_run = ad_seen(["src", "--json"])?
+        assert plain_run.code == 1 && plain_run.err == "The --json flag requires --yes (or --all) to run non-interactively.\n"
+        assert plain_run.out == "[\n  {\n    \"status\": \"failed\",\n    \"error\": \"The --json flag requires --yes (or --all) to run non-interactively.\"\n  }\n]\n"
+        let listed = ad_seen(["src", "--json", "-y", "-l"])?
+        assert listed.code == 1 && listed.err == "The --json flag cannot be combined with --list.\n"
+        let empty = ad_seen(["--json", "-y"])?
+        assert empty.code == 1 && empty.err.ends_with("vercel-labs/agent-skills\nMissing required argument: source\n")
+    }
+}
+
+test "add rejects unknown agents before it fetches" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let seen = ad_seen(["owner/repo", "-a", "claude-code", "not-an-agent", "-y"])?
+        assert seen.code == 1 && seen.err.starts_with("[SKILLS_INVALID_AGENTS] Invalid agents: not-an-agent\n╰▶ fix: Valid agents: adal, ")
+        assert !seen.out.contains("Source:")
+    }
+}
