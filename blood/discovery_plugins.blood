@@ -1,0 +1,110 @@
+namespace skl
+
+priv struct DcPlugin {
+    base: str
+    name: str = ""
+    skills: Vec<str> = []
+}
+
+priv fn dc_field(v: std.json.Value, name: str) -> std.json.Value {
+    let .Object { keys, values } = v else { return .Null }
+    let found: std.json.Value = .Null
+    for i in 0..keys.len() { if std.text.eq_fold(keys[i], name) { found = values[i].clone() } }
+    found
+}
+
+priv fn dc_is_record(v: std.json.Value) -> bool { match v { .Object { .. } | .Null => true, _ => false } }
+
+priv fn dc_text(v: std.json.Value) -> Option<str> {
+    match v {
+        .Null => .Some("")
+        .Str { value } => .Some(value.clone())
+        _ => .None
+    }
+}
+
+priv fn dc_texts(v: std.json.Value) -> Option<Vec<str>> {
+    if v is .Null { return .Some([]) }
+    let .List { items } = v else { return .None }
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        let .Some(s) = dc_text(items[i]) else { return .None }
+        out.push(s)
+    }
+    .Some(out)
+}
+
+priv fn dc_plugin(base: str, v: std.json.Value) -> Option<DcPlugin> {
+    if !dc_is_record(v) { return .None }
+    let .Some(name) = dc_text(dc_field(v, "name")) else { return .None }
+    let .Some(skills) = dc_texts(dc_field(v, "skills")) else { return .None }
+    .Some(DcPlugin { base: base.clone(), name, skills })
+}
+
+priv fn dc_plugin_source(v: std.json.Value) -> Option<str> {
+    match dc_field(v, "source") {
+        .Null => .Some("")
+        .Str { value } => if value.starts_with("./") { .Some(value.clone()) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn dc_manifest(base: str, name: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let .Some(text) = read_opt(join3(base, ".claude-plugin", name)) else { return .None }
+    json_parse(text)
+}
+
+priv fn dc_marketplace(base: str) -> Option<Vec<DcPlugin>> needs { std.sys.Fs, App } {
+    let .Some(m) = dc_manifest(base, "marketplace.json") else { return .None }
+    let meta = dc_field(m, "metadata")
+    if !dc_is_record(m) || !dc_is_record(meta) { return .None }
+    let given = dc_field(meta, "pluginRoot")
+    let .Some(root) = dc_text(given) else { return .None }
+    if given is .Null {} else if !root.starts_with("./") { return .None }
+    let out: Vec<DcPlugin> = []
+    let entries = dc_field(m, "plugins")
+    if entries is .Null { return .Some(out) }
+    let .List { items } = entries else { return .None }
+    for i in 0..items.len() {
+        let .Some(p) = dc_plugin(base, items[i]) else { return .None }
+        let .Some(source) = dc_plugin_source(items[i]) else { continue }
+        p.base = join3(base, root, source)
+        if is_within(abs_path(base), abs_path(p.base)) { out.push(p) }
+    }
+    .Some(out)
+}
+
+priv fn dc_plugins(base: str) -> Vec<DcPlugin> needs { std.sys.Fs, App } {
+    let out = dc_marketplace(base) ?? []
+    if dc_manifest(base, "plugin.json") is .Some(v) { if dc_plugin(base, v) is .Some(p) { out.push(p) } }
+    out
+}
+
+priv fn dc_plugin_paths(base: str, plugins: Vec<DcPlugin>) -> Vec<str> needs { App } {
+    let out: Vec<str> = []
+    for p in plugins {
+        for s in p.skills {
+            let dir = dir_name(join(p.base, s))
+            if s.starts_with("./") && is_within(abs_path(base), abs_path(dir)) { out.push(dir) }
+        }
+        out.push(join(p.base, "skills"))
+    }
+    out
+}
+
+priv fn dc_plugin_groups(base: str, plugins: Vec<DcPlugin>) -> Map<str, str> needs { App } {
+    let groups: Map<str, str> = Map.new()
+    for p in plugins {
+        let name = sanitize_metadata(p.name)
+        if name.is_empty() { continue }
+        for s in p.skills {
+            let dir = abs_path(join(p.base, s))
+            if s.starts_with("./") && is_within(abs_path(base), dir) { groups.insert(dir, name.clone()) }
+        }
+    }
+    groups
+}
+
+pub fn plugin_skill_paths(base_path: str) -> Vec<str> needs { World } { dc_plugin_paths(base_path, dc_plugins(base_path)) }
+
+pub fn plugin_groupings(base_path: str) -> Map<str, str> needs { World } { dc_plugin_groups(base_path, dc_plugins(base_path)) }

@@ -1,0 +1,773 @@
+namespace skl
+
+@derive(Copy, Eq)
+priv enum FyKind {
+    StreamStart, StreamEnd, Version, TagRule, DocStart, DocEnd, SeqStart, MapStart, BlockEnd, FlowSeqStart, FlowSeqEnd
+    FlowMapStart, FlowMapEnd, Entry, FlowEntry, Key, Value, Alias, Anchor, Tag, Scalar
+}
+
+@derive(Copy)
+priv struct FyMark { index: u64 = 0, line: u64 = 0, column: i64 = 0 }
+
+@derive(Copy)
+priv struct FyKey { possible: bool = false, required: bool = false, token: u64 = 0, mark: FyMark = FyMark {} }
+
+priv struct FyToken { kind: FyKind, line: u64, end_line: u64, value: str = "", suffix: str = "", plain: bool = false }
+
+@derive(Copy, Eq)
+priv enum FyShape { Scalar, Map, Seq, Alias }
+
+priv struct FyNode { shape: FyShape, tag: str, value: str, line: u64, kids: Vec<u64> = [], target: u64 = 0 }
+
+priv struct FyParser {
+    text: str
+    limit: u64
+    bad: str
+    pos: u64 = 0
+    mark: FyMark = FyMark {}
+    newlines: u64 = 0
+    tokens: Vec<FyToken> = []
+    head: u64 = 0
+    ready: bool = false
+    keys: Vec<FyKey> = []
+    by_token: Map<u64, u64> = Map.new()
+    key_allowed: bool = true
+    indent: i64 = -1
+    indents: Vec<i64> = []
+    flow: u64 = 0
+    tags: Vec<(str, str)> = []
+    anchors: Map<str, u64> = Map.new()
+    nodes: Vec<FyNode> = []
+    depth: u64 = 0
+}
+
+priv fn fy_err(line: u64, why: str) -> Fault { plain(if line == 0 { "yaml: $why" } else { "yaml: line $line: $why" }) }
+
+priv fn fy_scan_err(p: FyParser, context: u64, why: str) -> Fault {
+    let line = if context != 0 { context } else { p.mark.line }
+    fy_err(if line == 0 { 0 } else { line + 1 }, why)
+}
+
+priv fn fy_width(b: u8) -> u64 { if b < 0x80 { 1 } else if b < 0xe0 { 2 } else if b < 0xf0 { 3 } else { 4 } }
+
+priv fn fy_need_slow(p: FyParser, chars: u64) fails { Fault } {
+    let at = p.pos
+    for _ in 0..chars {
+        if at >= p.limit { fail fy_err(0, p.bad) }
+        at += fy_width(p.text.byte(at))
+    }
+}
+
+priv fn fy_need(p: FyParser, chars: u64) fails { Fault } { if p.pos + 4 * chars > p.limit { fy_need_slow(p, chars)? } }
+
+priv fn fy_at(p: FyParser, off: u64) -> u8 {
+    let i = p.pos + off
+    if i < p.text.len() { p.text.byte(i) } else { 0 }
+}
+
+priv fn fy_blank(b: u8) -> bool { b == ' ' || b == '\t' }
+
+priv fn fy_break(p: FyParser, off: u64) -> u64 {
+    let b = fy_at(p, off)
+    if b == '\n' { return 1 }
+    if b == '\r' { return if fy_at(p, off + 1) == '\n' { 2 } else { 1 } }
+    if b == 0xc2 { return if fy_at(p, off + 1) == 0x85 { 2 } else { 0 } }
+    if b == 0xe2 && fy_at(p, off + 1) == 0x80 && (fy_at(p, off + 2) == 0xa8 || fy_at(p, off + 2) == 0xa9) { return 3 }
+    0
+}
+
+priv fn fy_breakz(p: FyParser, off: u64) -> bool { fy_at(p, off) == 0 || fy_break(p, off) > 0 }
+
+priv fn fy_blankz(p: FyParser, off: u64) -> bool { fy_blank(fy_at(p, off)) || fy_breakz(p, off) }
+
+priv fn fy_skip(mut p: FyParser) {
+    let b = fy_at(p, 0)
+    if !fy_blank(b) { p.newlines = 0 }
+    p.mark.index += 1
+    p.mark.column += 1
+    p.pos += fy_width(b)
+}
+
+priv fn fy_skip_line(mut p: FyParser) {
+    let size = fy_break(p, 0)
+    if size == 0 { return }
+    p.mark.index += if fy_at(p, 0) == '\r' { size } else { 1 }
+    p.mark.column = 0
+    p.mark.line += 1
+    p.newlines += 1
+    p.pos += size
+}
+
+priv fn fy_read(mut p: FyParser, mut out: str) {
+    let from = p.pos
+    fy_skip(mut p)
+    out.push(p.text[from..p.pos])
+}
+
+priv fn fy_read_line(mut p: FyParser, mut out: str) {
+    let from = p.pos
+    let size = fy_break(p, 0)
+    if size == 0 { return }
+    fy_skip_line(mut p)
+    out.push(if size == 3 { p.text[from..p.pos] } else { "\n" })
+}
+
+priv fn fy_skip_blanks(mut p: FyParser) fails { Fault } {
+    fy_need(p, 1)?
+    while fy_blank(fy_at(p, 0)) {
+        fy_skip(mut p)
+        fy_need(p, 1)?
+    }
+}
+
+priv fn fy_push(mut p: FyParser, kind: FyKind, line: u64) {
+    let end = p.mark.line
+    p.tokens.push(FyToken { kind, line, end_line: end })
+}
+
+priv fn fy_push_mark(mut p: FyParser, kind: FyKind, width: u64) {
+    let line = p.mark.line
+    for _ in 0..width { fy_skip(mut p) }
+    fy_push(mut p, kind, line)
+}
+
+priv fn fy_insert(mut p: FyParser, at: u64, kind: FyKind, line: u64) {
+    if at < p.head || at >= p.tokens.len() { p.tokens.push(FyToken { kind, line, end_line: line }); return }
+    p.tokens.insert(at, FyToken { kind, line, end_line: line }) catch { NotFound { .. } => return }
+}
+
+priv fn fy_key_valid(mut p: FyParser, at: u64) -> bool fails { Fault } {
+    if at >= p.keys.len() || !p.keys[at].possible { return false }
+    let key = p.keys[at]
+    if key.mark.line >= p.mark.line && key.mark.index + 1024 >= p.mark.index { return true }
+    if key.required { fail fy_scan_err(p, key.mark.line, "could not find expected ':'") }
+    p.keys[at].possible = false
+    false
+}
+
+priv fn fy_drop_key(mut p: FyParser) fails { Fault } {
+    let at = p.keys.len() - 1
+    let key = p.keys[at]
+    if !key.possible { return }
+    if key.required { fail fy_scan_err(p, key.mark.line, "could not find expected ':'") }
+    p.keys[at].possible = false
+    let _ = p.by_token.remove(key.token)
+}
+
+priv fn fy_save_key(mut p: FyParser) fails { Fault } {
+    if !p.key_allowed { return }
+    let key = FyKey { possible: true, required: p.flow == 0 && p.indent == p.mark.column, token: p.tokens.len(), mark: p.mark }
+    fy_drop_key(mut p)?
+    let at = p.keys.len() - 1
+    p.keys[at] = key
+    p.by_token.insert(key.token, at)
+}
+
+priv fn fy_roll(mut p: FyParser, column: i64, at: u64, kind: FyKind, line: u64) fails { Fault } {
+    if p.flow > 0 || p.indent >= column { return }
+    p.indents.push(p.indent)
+    p.indent = column
+    if p.indents.len() > 10000 { fail fy_scan_err(p, p.keys[p.keys.len() - 1].mark.line, "exceeded max depth of 10000") }
+    fy_insert(mut p, at, kind, line)
+}
+
+priv fn fy_unroll(mut p: FyParser, column: i64, line: u64) {
+    if p.flow > 0 { return }
+    while p.indent > column {
+        p.tokens.push(FyToken { kind: .BlockEnd, line, end_line: line })
+        p.indent = p.indents.try_pop() ?? -1
+    }
+}
+
+priv fn fy_eat_comment(mut p: FyParser, seen: u64) fails { Fault } {
+    while true {
+        fy_need(p, 1)?
+        if !fy_breakz(p, 0) { fy_skip(mut p); continue }
+        if p.mark.index >= seen { return }
+        fy_need(p, 2)?
+        fy_skip_line(mut p)
+    }
+}
+
+priv fn fy_line_comment(mut p: FyParser) fails { Fault } {
+    if p.newlines > 0 { return }
+    for peek in 0..512 {
+        fy_need(p, peek + 1)?
+        let b = fy_at(p, peek)
+        if fy_blank(b) { continue }
+        if b == '#' {
+            let seen = p.mark.index + peek
+            fy_eat_comment(mut p, seen)?
+        }
+        return
+    }
+}
+
+priv fn fy_comments(mut p: FyParser) fails { Fault } {
+    let peek: u64 = 0
+    while peek < 512 {
+        fy_need(p, peek + 1)?
+        let b = fy_at(p, peek)
+        if fy_blank(b) || fy_break(p, peek) > 0 { peek += 1; continue }
+        if b != '#' { return }
+        let seen = p.mark.index + peek
+        fy_eat_comment(mut p, seen)?
+        peek = 1
+    }
+}
+
+priv fn fy_to_token(mut p: FyParser) fails { Fault } {
+    while true {
+        fy_need(p, 1)?
+        if p.mark.index == 0 && fy_at(p, 0) == 0xef && fy_at(p, 1) == 0xbb && fy_at(p, 2) == 0xbf { fy_skip(mut p) }
+        fy_need(p, 1)?
+        while fy_at(p, 0) == ' ' || ((p.flow > 0 || !p.key_allowed) && fy_at(p, 0) == '\t') {
+            fy_skip(mut p)
+            fy_need(p, 1)?
+        }
+        if fy_at(p, 0) == '#' { fy_comments(mut p)? }
+        if fy_break(p, 0) == 0 { return }
+        fy_need(p, 2)?
+        fy_skip_line(mut p)
+        if p.flow == 0 { p.key_allowed = true }
+    }
+}
+
+priv fn fy_doc_mark(p: FyParser, b: u8) -> bool {
+    p.mark.column == 0 && fy_at(p, 0) == b && fy_at(p, 1) == b && fy_at(p, 2) == b && fy_blankz(p, 3)
+}
+
+priv fn fy_starts_plain(p: FyParser, b: u8) -> bool {
+    if b == '-' { return !fy_blank(fy_at(p, 1)) }
+    if b == '?' || b == ':' { return p.flow == 0 && !fy_blankz(p, 1) }
+    if fy_blankz(p, 0) { return false }
+    b >= 0x80 || !",[]{}#&*!|>'\"%@`".contains(std.text.from_scalar(b.to_u32()))
+}
+
+priv fn fy_fetch_token(mut p: FyParser, b: u8) fails { Fault } {
+    let flowing = p.flow > 0
+    if b == '[' { return fy_flow_open(mut p, .FlowSeqStart)? }
+    if b == '{' { return fy_flow_open(mut p, .FlowMapStart)? }
+    if b == ']' { return fy_flow_close(mut p, .FlowSeqEnd)? }
+    if b == '}' { return fy_flow_close(mut p, .FlowMapEnd)? }
+    if b == ',' { return fy_flow_entry(mut p)? }
+    if b == '-' && fy_blankz(p, 1) { return fy_block_entry(mut p)? }
+    if b == '?' && (flowing || fy_blankz(p, 1)) { return fy_explicit_key(mut p)? }
+    if b == ':' && (flowing || fy_blankz(p, 1)) { return fy_value_mark(mut p)? }
+    if b == '|' && !flowing { return fy_block_scalar(mut p, true)? }
+    if b == '>' && !flowing { return fy_block_scalar(mut p, false)? }
+    let quoted = b == '\'' || b == '"'
+    if b != '*' && b != '&' && b != '!' && !quoted && !fy_starts_plain(p, b) {
+        fail fy_scan_err(p, p.mark.line, "found character that cannot start any token")
+    }
+    fy_save_key(mut p)?
+    p.key_allowed = false
+    if b == '*' { return fy_anchor(mut p, .Alias)? }
+    if b == '&' { return fy_anchor(mut p, .Anchor)? }
+    if b == '!' { return fy_tag(mut p)? }
+    if quoted { fy_quoted_scalar(mut p, b)? } else { fy_plain_scalar(mut p)? }
+}
+
+priv fn fy_reset(mut p: FyParser) fails { Fault } {
+    let line = p.mark.line
+    fy_unroll(mut p, -1, line)
+    fy_drop_key(mut p)?
+    p.key_allowed = false
+}
+
+priv fn fy_fetch(mut p: FyParser) fails { Fault } {
+    fy_need(p, 1)?
+    let line = p.mark.line
+    fy_to_token(mut p)?
+    let column = p.mark.column
+    fy_unroll(mut p, column, line)
+    fy_need(p, 4)?
+    let b = fy_at(p, 0)
+    if b == 0 {
+        if column != 0 {
+            p.mark.column = 0
+            p.mark.line += 1
+        }
+        fy_reset(mut p)?
+        return fy_push_mark(mut p, .StreamEnd, 0)
+    }
+    if column == 0 && b == '%' {
+        fy_reset(mut p)?
+        return fy_directive(mut p)?
+    }
+    if fy_doc_mark(p, '-') || fy_doc_mark(p, '.') {
+        fy_reset(mut p)?
+        return fy_push_mark(mut p, if b == '-' { .DocStart } else { .DocEnd }, 3)
+    }
+    fy_fetch_token(mut p, b)?
+    if p.tokens[p.tokens.len() - 1].kind != .Entry { fy_line_comment(mut p)? }
+}
+
+priv fn fy_flow_open(mut p: FyParser, kind: FyKind) fails { Fault } {
+    fy_save_key(mut p)?
+    p.keys.push(FyKey { token: p.tokens.len(), mark: p.mark })
+    p.flow += 1
+    if p.flow > 10000 { fail fy_scan_err(p, p.mark.line, "exceeded max depth of 10000") }
+    p.key_allowed = true
+    fy_push_mark(mut p, kind, 1)
+}
+
+priv fn fy_flow_close(mut p: FyParser, kind: FyKind) fails { Fault } {
+    fy_drop_key(mut p)?
+    if p.flow > 0 {
+        p.flow -= 1
+        if p.keys.try_pop() is .Some(key) { let _ = p.by_token.remove(key.token) }
+    }
+    p.key_allowed = false
+    fy_push_mark(mut p, kind, 1)
+}
+
+priv fn fy_flow_entry(mut p: FyParser) fails { Fault } {
+    fy_drop_key(mut p)?
+    p.key_allowed = true
+    fy_push_mark(mut p, .FlowEntry, 1)
+}
+
+priv fn fy_open_block(mut p: FyParser, kind: FyKind, why: str) fails { Fault } {
+    if p.flow > 0 { return }
+    if !p.key_allowed { fail fy_scan_err(p, p.mark.line, why) }
+    let column = p.mark.column
+    let line = p.mark.line
+    let at = p.tokens.len()
+    fy_roll(mut p, column, at, kind, line)?
+}
+
+priv fn fy_block_entry(mut p: FyParser) fails { Fault } {
+    fy_open_block(mut p, .SeqStart, "block sequence entries are not allowed in this context")?
+    fy_drop_key(mut p)?
+    p.key_allowed = true
+    fy_push_mark(mut p, .Entry, 1)
+}
+
+priv fn fy_explicit_key(mut p: FyParser) fails { Fault } {
+    fy_open_block(mut p, .MapStart, "mapping keys are not allowed in this context")?
+    fy_drop_key(mut p)?
+    p.key_allowed = p.flow == 0
+    fy_push_mark(mut p, .Key, 1)
+}
+
+priv fn fy_value_mark(mut p: FyParser) fails { Fault } {
+    let at = p.keys.len() - 1
+    if fy_key_valid(mut p, at)? {
+        let key = p.keys[at]
+        fy_insert(mut p, key.token, .Key, key.mark.line)
+        fy_roll(mut p, key.mark.column, key.token, .MapStart, key.mark.line)?
+        p.keys[at].possible = false
+        let _ = p.by_token.remove(key.token)
+        p.key_allowed = false
+    } else {
+        fy_open_block(mut p, .MapStart, "mapping values are not allowed in this context")?
+        p.key_allowed = p.flow == 0
+    }
+    fy_push_mark(mut p, .Value, 1)
+}
+
+priv fn fy_push_text(mut p: FyParser, kind: FyKind, line: u64, end_line: u64, move value: str, plain: bool) {
+    p.tokens.push(FyToken { kind, line, end_line, value, plain })
+}
+
+priv fn fy_anchor(mut p: FyParser, kind: FyKind) fails { Fault } {
+    let line = p.mark.line
+    fy_skip(mut p)
+    fy_need(p, 1)?
+    let name = ""
+    while fm_word(fy_at(p, 0)) {
+        fy_read(mut p, mut name)
+        fy_need(p, 1)?
+    }
+    let b = fy_at(p, 0)
+    let ends = fy_blankz(p, 0) || (b < 0x80 && "?:,]}%@`".contains(std.text.from_scalar(b.to_u32())))
+    if name.is_empty() || !ends { fail fy_scan_err(p, line, "did not find expected alphabetic or numeric character") }
+    fy_push_text(mut p, kind, line, line, move name, false)
+}
+
+priv fn fy_tag(mut p: FyParser) fails { Fault } {
+    let line = p.mark.line
+    fy_need(p, 2)?
+    let handle = ""
+    let suffix = ""
+    if fy_at(p, 1) == '<' {
+        fy_skip(mut p)
+        fy_skip(mut p)
+        suffix = fy_tag_uri(mut p, "", line)?
+        if fy_at(p, 0) != '>' { fail fy_scan_err(p, line, "did not find the expected '>'") }
+        fy_skip(mut p)
+    } else {
+        handle = fy_tag_handle(mut p, false, line)?
+        if handle.len() > 1 && handle.ends_with("!") {
+            suffix = fy_tag_uri(mut p, "", line)?
+        } else {
+            suffix = fy_tag_uri(mut p, handle, line)?
+            handle = "!"
+            if suffix.is_empty() {
+                handle = ""
+                suffix = "!"
+            }
+        }
+    }
+    fy_need(p, 1)?
+    if !fy_blankz(p, 0) { fail fy_scan_err(p, line, "did not find expected whitespace or line break") }
+    p.tokens.push(FyToken { kind: .Tag, line, end_line: line, value: handle, suffix })
+}
+
+priv fn fy_tag_handle(mut p: FyParser, rule: bool, line: u64) -> str fails { Fault } {
+    fy_need(p, 1)?
+    if fy_at(p, 0) != '!' { fail fy_scan_err(p, line, "did not find expected '!'") }
+    let out = ""
+    fy_read(mut p, mut out)
+    fy_need(p, 1)?
+    while fm_word(fy_at(p, 0)) {
+        fy_read(mut p, mut out)
+        fy_need(p, 1)?
+    }
+    if fy_at(p, 0) == '!' { fy_read(mut p, mut out) }
+    else if rule && out != "!" { fail fy_scan_err(p, line, "did not find expected '!'") }
+    out
+}
+
+priv fn fy_uri_byte(b: u8) -> bool { fm_word(b) || (b > ' ' && b < 0x7f && ";/?:@&=+$$,.!~*'()[]%".contains(std.text.from_scalar(b.to_u32()))) }
+
+priv fn fy_tag_uri(mut p: FyParser, head: str, line: u64) -> str fails { Fault } {
+    let out: Vec<u8> = []
+    if head.len() > 1 { out.push_str(head[1..head.len()]) }
+    let found = !head.is_empty()
+    fy_need(p, 1)?
+    while fy_uri_byte(fy_at(p, 0)) {
+        if fy_at(p, 0) == '%' { fy_uri_escape(mut p, mut out, line)? } else {
+            out.push(fy_at(p, 0))
+            fy_skip(mut p)
+        }
+        fy_need(p, 1)?
+        found = true
+    }
+    if !found { fail fy_scan_err(p, line, "did not find expected tag URI") }
+    std.text.from_utf8_lossy(out.view_range(0, out.len()))
+}
+
+priv fn fy_hex(p: FyParser, off: u64) -> Option<u32> {
+    let .Some(n) = std.enc.hex_nibble(fy_at(p, off)) else { return .None }
+    .Some(n.to_u32())
+}
+
+priv fn fy_uri_escape(mut p: FyParser, mut out: Vec<u8>, line: u64) fails { Fault } {
+    let left: u64 = 0
+    let first = true
+    while first || left > 0 {
+        fy_need(p, 3)?
+        if fy_at(p, 0) != '%' { fail fy_scan_err(p, line, "did not find URI escaped octet") }
+        let .Some(high) = fy_hex(p, 1) else { fail fy_scan_err(p, line, "did not find URI escaped octet") }
+        let .Some(low) = fy_hex(p, 2) else { fail fy_scan_err(p, line, "did not find URI escaped octet") }
+        let octet = std.num.min(high * 16 + low, 255).to_u8()
+        if first {
+            if (octet >= 0x80 && octet < 0xc0) || octet >= 0xf8 { fail fy_scan_err(p, line, "found an incorrect leading UTF-8 octet") }
+            left = fy_width(octet)
+        } else if octet < 0x80 || octet >= 0xc0 { fail fy_scan_err(p, line, "found an incorrect trailing UTF-8 octet") }
+        out.push(octet)
+        for _ in 0..3 { fy_skip(mut p) }
+        first = false
+        left -= 1
+    }
+}
+
+priv fn fy_directive(mut p: FyParser) fails { Fault } {
+    let line = p.mark.line
+    fy_skip(mut p)
+    fy_need(p, 1)?
+    let name = ""
+    while fm_word(fy_at(p, 0)) {
+        fy_read(mut p, mut name)
+        fy_need(p, 1)?
+    }
+    if name.is_empty() { fail fy_scan_err(p, line, "could not find expected directive name") }
+    if !fy_blankz(p, 0) { fail fy_scan_err(p, line, "found unexpected non-alphabetical character") }
+    if name == "YAML" {
+        let version = fy_version(mut p, line)?
+        fy_push_text(mut p, .Version, line, line, move version, false)
+    } else if name == "TAG" { fy_tag_rule(mut p, line)? }
+    else { fail fy_scan_err(p, line, "found unknown directive name") }
+    fy_skip_blanks(mut p)?
+    if fy_at(p, 0) == '#' {
+        while !fy_breakz(p, 0) {
+            fy_skip(mut p)
+            fy_need(p, 1)?
+        }
+    }
+    if !fy_breakz(p, 0) { fail fy_scan_err(p, line, "did not find expected comment or line break") }
+    fy_need(p, 2)?
+    fy_skip_line(mut p)
+}
+
+priv fn fy_version(mut p: FyParser, line: u64) -> str fails { Fault } {
+    fy_skip_blanks(mut p)?
+    let major = fy_version_number(mut p, line)?
+    if fy_at(p, 0) != '.' { fail fy_scan_err(p, line, "did not find expected digit or '.' character") }
+    fy_skip(mut p)
+    let minor = fy_version_number(mut p, line)?
+    "$major.$minor"
+}
+
+priv fn fy_version_number(mut p: FyParser, line: u64) -> u32 fails { Fault } {
+    fy_need(p, 1)?
+    let value: u32 = 0
+    let count: u64 = 0
+    while std.text.is_ascii_digit(fy_at(p, 0)) {
+        count += 1
+        if count > 2 { fail fy_scan_err(p, line, "found extremely long version number") }
+        value = value * 10 + (fy_at(p, 0) - '0').to_u32()
+        fy_skip(mut p)
+        fy_need(p, 1)?
+    }
+    if count == 0 { fail fy_scan_err(p, line, "did not find expected version number") }
+    value
+}
+
+priv fn fy_tag_rule(mut p: FyParser, line: u64) fails { Fault } {
+    fy_skip_blanks(mut p)?
+    let handle = fy_tag_handle(mut p, true, line)?
+    fy_need(p, 1)?
+    if !fy_blank(fy_at(p, 0)) { fail fy_scan_err(p, line, "did not find expected whitespace") }
+    fy_skip_blanks(mut p)?
+    let prefix = fy_tag_uri(mut p, "", line)?
+    fy_need(p, 1)?
+    if !fy_blankz(p, 0) { fail fy_scan_err(p, line, "did not find expected whitespace or line break") }
+    p.tokens.push(FyToken { kind: .TagRule, line, end_line: line, value: handle, suffix: prefix })
+}
+
+priv fn fy_chomp(mut p: FyParser) -> i64 {
+    let b = fy_at(p, 0)
+    if b != '+' && b != '-' { return 0 }
+    fy_skip(mut p)
+    if b == '+' { 1 } else { -1 }
+}
+
+priv fn fy_indent_hint(mut p: FyParser, line: u64) -> i64 fails { Fault } {
+    let b = fy_at(p, 0)
+    if !std.text.is_ascii_digit(b) { return 0 }
+    if b == '0' { fail fy_scan_err(p, line, "found an indentation indicator equal to 0") }
+    fy_skip(mut p)
+    (b - '0').to_i64()
+}
+
+priv fn fy_block_scalar(mut p: FyParser, literal: bool) fails { Fault } {
+    fy_drop_key(mut p)?
+    p.key_allowed = true
+    let line = p.mark.line
+    fy_skip(mut p)
+    fy_need(p, 1)?
+    let chomp = fy_chomp(mut p)
+    fy_need(p, 1)?
+    let hint = fy_indent_hint(mut p, line)?
+    fy_need(p, 1)?
+    if chomp == 0 && hint > 0 { chomp = fy_chomp(mut p) }
+    fy_skip_blanks(mut p)?
+    if fy_at(p, 0) == '#' {
+        fy_line_comment(mut p)?
+        while !fy_breakz(p, 0) {
+            fy_skip(mut p)
+            fy_need(p, 1)?
+        }
+    }
+    if !fy_breakz(p, 0) { fail fy_scan_err(p, line, "did not find expected comment or line break") }
+    if fy_break(p, 0) > 0 {
+        fy_need(p, 2)?
+        fy_skip_line(mut p)
+    }
+    let indent = if hint == 0 { 0 } else if p.indent >= 0 { p.indent + hint } else { hint }
+    let out = ""
+    let lead = ""
+    let trail = ""
+    indent = fy_block_breaks(mut p, indent, mut trail, line)?
+    fy_need(p, 1)?
+    let was_blank = false
+    while p.mark.column == indent && fy_at(p, 0) != 0 {
+        let is_blank = fy_blank(fy_at(p, 0))
+        if !literal && !was_blank && !is_blank && lead.starts_with("\n") {
+            if trail.is_empty() { out.push(" ") }
+        } else { out.push(lead) }
+        out.push(trail)
+        lead = ""
+        trail = ""
+        was_blank = is_blank
+        let from = p.pos
+        while !fy_breakz(p, 0) {
+            fy_skip(mut p)
+            fy_need(p, 1)?
+        }
+        out.push(p.text[from..p.pos])
+        fy_need(p, 2)?
+        fy_read_line(mut p, mut lead)
+        indent = fy_block_breaks(mut p, indent, mut trail, line)?
+    }
+    if chomp != -1 { out.push(lead) }
+    if chomp == 1 { out.push(trail) }
+    fy_push_text(mut p, .Scalar, line, line, move out, false)
+}
+
+priv fn fy_block_breaks(mut p: FyParser, known: i64, mut breaks: str, line: u64) -> i64 fails { Fault } {
+    let deepest: i64 = 0
+    while true {
+        fy_need(p, 1)?
+        while (known == 0 || p.mark.column < known) && fy_at(p, 0) == ' ' {
+            fy_skip(mut p)
+            fy_need(p, 1)?
+        }
+        deepest = std.num.max(deepest, p.mark.column)
+        if (known == 0 || p.mark.column < known) && fy_at(p, 0) == '\t' {
+            fail fy_scan_err(p, line, "found a tab character where an indentation space is expected")
+        }
+        if fy_break(p, 0) == 0 { break }
+        fy_need(p, 2)?
+        fy_read_line(mut p, mut breaks)
+    }
+    if known == 0 { std.num.max(std.num.max(deepest, p.indent + 1), 1) } else { known }
+}
+
+priv fn fy_fold(mut out: str, lead: str, trail: str) {
+    if !lead.starts_with("\n") { out.push(lead) } else if trail.is_empty() { out.push(" ") }
+    out.push(trail)
+}
+
+priv struct FyGap { spaces: str = "", lead: str = "", trail: str = "", broken: bool = false }
+
+priv fn fy_close_gap(mut out: str, mut gap: FyGap) {
+    if gap.broken { fy_fold(mut out, gap.lead, gap.trail) } else { out.push(gap.spaces) }
+    gap = FyGap {}
+}
+
+priv fn fy_read_gap(mut p: FyParser, mut gap: FyGap) fails { Fault } {
+    if fy_blank(fy_at(p, 0)) {
+        if gap.broken { fy_skip(mut p) } else { fy_read(mut p, mut gap.spaces) }
+    } else {
+        fy_need(p, 2)?
+        if gap.broken { fy_read_line(mut p, mut gap.trail) } else {
+            gap.spaces = ""
+            fy_read_line(mut p, mut gap.lead)
+            gap.broken = true
+        }
+    }
+    fy_need(p, 1)?
+}
+
+priv fn fy_quoted_scalar(mut p: FyParser, quote: u8) fails { Fault } {
+    let line = p.mark.line
+    fy_skip(mut p)
+    let out = ""
+    while true {
+        fy_need(p, 4)?
+        if fy_doc_mark(p, '-') || fy_doc_mark(p, '.') { fail fy_scan_err(p, line, "found unexpected document indicator") }
+        if fy_at(p, 0) == 0 { fail fy_scan_err(p, line, "found unexpected end of stream") }
+        let gap = FyGap {}
+        while !fy_blankz(p, 0) {
+            let b = fy_at(p, 0)
+            if quote == '\'' && b == '\'' && fy_at(p, 1) == '\'' {
+                out.push("'")
+                fy_skip(mut p)
+                fy_skip(mut p)
+            } else if b == quote { break } else if quote == '"' && b == '\\' && fy_break(p, 1) > 0 {
+                fy_need(p, 3)?
+                fy_skip(mut p)
+                fy_skip_line(mut p)
+                gap.broken = true
+                break
+            } else if quote == '"' && b == '\\' { fy_escape(mut p, mut out, line)? } else { fy_read(mut p, mut out) }
+            fy_need(p, 2)?
+        }
+        fy_need(p, 1)?
+        if fy_at(p, 0) == quote { break }
+        while fy_blank(fy_at(p, 0)) || fy_break(p, 0) > 0 { fy_read_gap(mut p, mut gap)? }
+        fy_close_gap(mut out, mut gap)
+    }
+    fy_skip(mut p)
+    fy_push_text(mut p, .Scalar, line, line, move out, false)
+}
+
+priv fn fy_escape_char(b: u8) -> Option<u32> {
+    match b {
+        '0' => .Some(0)
+        'a' => .Some(7)
+        'b' => .Some(8)
+        't' => .Some(9)
+        '\t' => .Some(9)
+        'n' => .Some(10)
+        'v' => .Some(11)
+        'f' => .Some(12)
+        'r' => .Some(13)
+        'e' => .Some(27)
+        ' ' => .Some(32)
+        '"' => .Some(34)
+        '\'' => .Some(39)
+        '\\' => .Some(92)
+        'N' => .Some(0x85)
+        '_' => .Some(0xa0)
+        'L' => .Some(0x2028)
+        'P' => .Some(0x2029)
+        _ => .None
+    }
+}
+
+priv fn fy_escape(mut p: FyParser, mut out: str, line: u64) fails { Fault } {
+    let b = fy_at(p, 1)
+    if fy_escape_char(b) is .Some(c) {
+        std.text.push_scalar(mut out, c)
+        fy_skip(mut p)
+        fy_skip(mut p)
+        return
+    }
+    let digits: u64 = if b == 'x' { 2 } else if b == 'u' { 4 } else if b == 'U' { 8 } else { 0 }
+    if digits == 0 { fail fy_scan_err(p, line, "found unknown escape character") }
+    fy_skip(mut p)
+    fy_skip(mut p)
+    fy_need(p, digits)?
+    let value: u64 = 0
+    for k in 0..digits {
+        let .Some(n) = fy_hex(p, k) else { fail fy_scan_err(p, line, "did not find expected hexdecimal number") }
+        value = value * 16 + n.to_u64()
+    }
+    if (value >= 0xd800 && value <= 0xdfff) || value > 0x10ffff { fail fy_scan_err(p, line, "found invalid Unicode character escape code") }
+    std.text.push_scalar(mut out, value.to_u32())
+    for _ in 0..digits { fy_skip(mut p) }
+}
+
+priv fn fy_plain_stops(p: FyParser) -> bool {
+    let b = fy_at(p, 0)
+    if fy_blankz(p, 0) || (b == ':' && fy_blankz(p, 1)) { return true }
+    p.flow > 0 && (b == ',' || b == '?' || b == '[' || b == ']' || b == '{' || b == '}')
+}
+
+priv fn fy_plain_scalar(mut p: FyParser) fails { Fault } {
+    let indent = p.indent + 1
+    let line = p.mark.line
+    let end_line = line
+    let out = ""
+    let gap = FyGap {}
+    while true {
+        fy_need(p, 4)?
+        if fy_doc_mark(p, '-') || fy_doc_mark(p, '.') || fy_at(p, 0) == '#' { break }
+        if !fy_plain_stops(p) {
+            fy_close_gap(mut out, mut gap)
+            let from = p.pos
+            while !fy_plain_stops(p) {
+                fy_skip(mut p)
+                fy_need(p, 2)?
+            }
+            out.push(p.text[from..p.pos])
+            end_line = p.mark.line
+        }
+        if !fy_blank(fy_at(p, 0)) && fy_break(p, 0) == 0 { break }
+        fy_need(p, 1)?
+        while fy_blank(fy_at(p, 0)) || fy_break(p, 0) > 0 {
+            if gap.broken && p.mark.column < indent && fy_at(p, 0) == '\t' {
+                fail fy_scan_err(p, line, "found a tab character that violates indentation")
+            }
+            fy_read_gap(mut p, mut gap)?
+        }
+        if p.flow == 0 && p.mark.column < indent { break }
+    }
+    fy_push_text(mut p, .Scalar, line, end_line, move out, true)
+    if gap.broken { p.key_allowed = true }
+}

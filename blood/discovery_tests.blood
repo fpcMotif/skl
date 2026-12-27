@@ -1,0 +1,217 @@
+namespace skl
+
+priv fn dct_skill(root: str, dir: str, name: str) needs { std.sys.Fs } fails { Fault } {
+    mkdir_all(join(root, dir))?
+    write_text_file(join3(root, dir, "SKILL.md"), "---\nname: $name\ndescription: About $name\n---\nBody\n")?
+}
+
+priv fn dct_file(root: str, path: str, text: str) needs { std.sys.Fs } fails { Fault } {
+    mkdir_all(dir_name(join(root, path)))?
+    write_text_file(join(root, path), text)?
+}
+
+priv fn dct_names(skills: Vec<Skill>) -> str {
+    let names: Vec<str> = []
+    for s in skills { names.push(if s.plugin_name.is_empty() { s.name.clone() } else { "${s.name}@${s.plugin_name}" }) }
+    std.text.join(names, " ")
+}
+
+priv fn dct_found(root: str, opts: DiscoverOptions) -> str needs { World } {
+    dct_names(discover_skills(root, "", opts) catch { e => return e.format() })
+}
+
+test "a root skill hides the rest unless full depth is asked" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("dc-root")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]) } {
+            let repo = join(root, "work")
+            dct_skill(repo, ".", "root")?
+            dct_skill(repo, "skills/a", "a")?
+            dct_skill(repo, "deep/x/y", "deep")?
+            dct_skill(repo, "other/a", "a")?
+            assert dct_found(repo, DiscoverOptions {}) == "root"
+            assert dct_found(repo, DiscoverOptions { full_depth: true }) == "root a deep"
+            assert dct_found(repo, DiscoverOptions { full_depth: true, include_duplicate_names: true }) == "root a deep a"
+            let first = discover_skills(repo, "", DiscoverOptions {})?[0]
+            assert first.path == repo && first.description == "About root" && first.raw_content.ends_with("---\nBody\n")
+        }
+        remove_all(root)?
+    }
+}
+
+test "containers are walked three levels and found skills are not entered" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("dc-nest")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]) } {
+            let repo = join(root, "work")
+            for s in [("skills/flat", "flat"), ("skills/pa/one", "one"), ("skills/pb/sub/three", "three"), ("skills/a/b/c/four", "four"), ("skills/outer", "outer"), ("skills/outer/inner", "inner"), ("skills/node_modules/in/pkg", "pkg"), ("skills/.curated/cur", "cur")] { dct_skill(repo, s.0, s.1)? }
+            assert dct_found(repo, DiscoverOptions {}) == "cur flat outer one three"
+            for s in [(".claude/skills/cl", "cl"), (".codex/skills/cx", "cx"), (".agents/skills/group/ag", "ag")] { dct_skill(repo, s.0, s.1)? }
+            assert dct_found(repo, DiscoverOptions {}) == "cur flat outer one three ag cl cx"
+        }
+        remove_all(root)?
+    }
+}
+
+test "the fallback search is five levels deep and skips build output" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("dc-sweep")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]) } {
+            let repo = join(root, "work")
+            for s in [("some/where/deep", "deep"), ("node_modules/x/pkg", "nm"), ("a/dist/x", "dist"), ("a/.git/x", "git"), ("a/b/c/d/e", "five"), ("a/b/c/d/f/g", "six")] { dct_skill(repo, s.0, s.1)? }
+            assert dct_found(repo, DiscoverOptions {}) == "five deep"
+        }
+        remove_all(root)?
+    }
+}
+
+test "linked directories collapse and escaping links are ignored" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("dc-link")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]) } {
+            let repo = join(root, "work")
+            dct_skill(repo, ".agents/skills/alpha", "alpha")?
+            make_symlink(join(repo, ".agents"), join(repo, ".claude"))?
+            dct_skill(root, "outside", "stolen")?
+            mkdir_all(join(repo, "skills/evil"))?
+            make_symlink(join(root, "outside/SKILL.md"), join(repo, "skills/evil/SKILL.md"))?
+            dct_file(repo, "skills/good/real.md", "---\nname: good\ndescription: ok\n---\n")?
+            make_symlink("real.md", join(repo, "skills/good/SKILL.md"))?
+            mkdir_all(join(repo, "skills/dir/SKILL.md"))?
+            assert dct_found(repo, DiscoverOptions { full_depth: true, include_duplicate_names: true }) == "good alpha"
+        }
+        remove_all(root)?
+    }
+}
+
+test "plugin manifests add containers and names" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("dc-plugin")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]) } {
+            let repo = join(root, "work")
+            dct_file(repo, ".claude-plugin/marketplace.json", "{\"metadata\":{\"pluginRoot\":\"./plugins\"},\"plugins\":[{\"name\":\"reviewer\",\"source\":\"./rev\",\"skills\":[\"./skills/review\"]},{\"name\":\"evil\",\"source\":\"./../../outside\",\"skills\":[\"./skills/evil\"]},{\"name\":\"escape\",\"source\":\"./rev\",\"skills\":[\"./../../../../outside/skills/evil\"]},{\"name\":\"remote\",\"source\":{\"source\":\"github\"},\"skills\":[\"./skills/remote\"]},{\"name\":\"plain\",\"source\":\"plain\",\"skills\":[\"./skills/plain\"]}]}")?
+            for s in [("plugins/rev/skills/review", "review"), ("plugins/remote/skills/remote", "remote"), ("plugins/plain/skills/plain", "plain")] { dct_skill(repo, s.0, s.1)? }
+            dct_skill(root, "outside/skills/evil", "evil")?
+            assert dct_found(repo, DiscoverOptions {}) == "review@reviewer"
+            let container = join(repo, "plugins/rev/skills")
+            assert plugin_skill_paths(repo) == [container.clone(), container.clone(), container]
+
+            let solo = join(root, "solo")
+            dct_file(solo, ".claude-plugin/plugin.json", "{\"Name\":\"so\u{1b}[1mlo\\r\\nx\",\"skills\":[\"./skills/a\",\"skills/b\"]}".replace("\u{1b}", "\\\u{75}001b"))?
+            dct_skill(solo, "skills/a", "a")?
+            dct_skill(solo, "skills/b", "b")?
+            assert dct_found(solo, DiscoverOptions {}) == "a@solo x b"
+            assert plugin_groupings(solo).get_cloned(join(solo, "skills/a")) == .Some("solo x") && plugin_groupings(solo).len() == 1
+        }
+        remove_all(root)?
+    }
+}
+
+test "malformed manifests are ignored as a whole" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("dc-bad")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]) } {
+            let repo = join(root, "work")
+            let cases: Vec<(str, u64)> = [
+                ("{\"metadata\":{\"pluginRoot\":\"plugins\"},\"plugins\":[{\"name\":\"p\"}]}", 0), ("{\"metadata\":{\"pluginRoot\":\"\"},\"plugins\":[{}]}", 0), ("{\"metadata\":5,\"plugins\":[{}]}", 0)
+                ("{\"plugins\":[{},{\"skills\":\"x\"}]}", 0), ("{\"plugins\":[{},{\"name\":1}]}", 0), ("{\"plugins\":{}}", 0), ("[]", 0), ("{", 0)
+                ("null", 0), ("{\"plugins\":[null,{\"source\":null},{\"source\":\"./x\",\"skills\":[null,\"./a/b\"]}]}", 4)
+            ]
+            for c in cases {
+                dct_file(repo, ".claude-plugin/marketplace.json", c.0)?
+                assert plugin_skill_paths(repo).len() == c.1 && plugin_groupings(repo).is_empty()
+            }
+        }
+        remove_all(root)?
+    }
+}
+
+test "invalid skills warn and internal skills stay hidden" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("dc-warn")
+        let repo = join(root, "work")
+        dct_skill(repo, "skills/good", "good")?
+        dct_file(repo, "skills/bad/SKILL.md", "---\nname: bad\n---\n")?
+        dct_file(repo, "skills/secret/SKILL.md", "---\nname: secret\ndescription: d\nmetadata:\n  internal: true\n---\n")?
+        provide { App.Live(test_boot(root, [])), Http.Fake([]), std.sys.Stdio.Capture } {
+            assert dct_found(repo, DiscoverOptions {}) == "good"
+            assert std.sys.Stdio.Capture.stderr_text()? == "[SKILLS_SKILL_SKIPPED] ⚠ Skipped $repo/skills/bad/SKILL.md — missing required frontmatter field(s): description\n"
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+            assert dct_found(repo, DiscoverOptions { include_internal: true }) == "good secret"
+        }
+        provide { App.Live(test_boot(root, [("INSTALL_INTERNAL_SKILLS", "true")])), Http.Fake([]), std.sys.Stdio.Capture } { assert dct_found(repo, DiscoverOptions {}) == "good secret" }
+        remove_all(root)?
+    }
+}
+
+test "large repositories keep directory order and warnings" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("dc-many")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]), std.sys.Stdio.Capture } {
+            let repo = join(root, "work")
+            let want: Vec<str> = []
+            for i in 100..300 {
+                if i % 50 == 0 { dct_file(repo, "skills/s$i/SKILL.md", "none")? } else {
+                    dct_skill(repo, "skills/s$i", "n$i")?
+                    want.push("n$i")
+                }
+            }
+            assert dct_found(repo, DiscoverOptions {}) == std.text.join(want, " ")
+            let warned = std.sys.Stdio.Capture.stderr_text()?
+            assert warned.split("\n").len() == 5 && index_of(warned, "/s100/") < index_of(warned, "/s250/")
+        }
+        remove_all(root)?
+    }
+}
+
+test "subpaths stay inside the repository" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("dc-sub")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]) } {
+            let repo = join(root, "work")
+            dct_skill(repo, "packages/x/skills/a", "a")?
+            dct_skill(repo, "skills/b", "b")?
+            assert dct_names(discover_skills(repo, "packages/x", DiscoverOptions {})?) == "a"
+            let caught = ""
+            let escaped: Vec<Skill> = discover_skills(repo, "packages/../..", DiscoverOptions {}) catch { e => {
+                caught = e.code.clone()
+                []
+            } }
+            assert escaped.is_empty() && caught == "SKILLS_SUBPATH_OUTSIDE_REPO"
+        }
+        remove_all(root)?
+    }
+    assert is_subpath_safe("/r", "a/../b") && is_subpath_safe("/r", ".") && is_subpath_safe("/r", "/x") && is_subpath_safe("r", "..x")
+    assert !is_subpath_safe("/r", "a/../../b") && !is_subpath_safe("r", "../x") && !is_subpath_safe("/", "x")
+}
+
+test "copies installed by the source repository are skipped" {
+    let locked: Set<str> = Set.new()
+    locked.insert("my-skill")
+    let run = DcRun { base: "/r", opts: DiscoverOptions {}, locked, agents: [".claude/skills"], groups: Map.new() }
+    let cases = [("/r/.claude/skills/x", "My Skill", true), ("/r/.claude/skills/my_skill", "x", true), ("/r/.claude/skills/x", "x", false), ("/r/skills/my-skill", "my-skill", false), ("/r/.claude/skillset/my-skill", "my-skill", false)]
+    for c in cases { assert dc_is_installed_copy(run, Skill { path: c.0.clone(), name: c.1.clone() }) == c.2 }
+    run.locked = Set.new()
+    assert !dc_is_installed_copy(run, Skill { path: "/r/.claude/skills/my-skill", name: "my-skill" })
+}
+
+test "names become slugs and lock keys" {
+    for c in [("Web Design", "web-design"), ("pr_review", "pr-review"), ("--A!!b--", "ab"), ("x  y__z", "x-y-z"), ("a.-.b", "a-b"), ("Ünï K\u{212a}", "n-kk"), ("", ""), ("日本", "")] { assert to_skill_slug(c.0) == c.1 }
+    for c in [("My_ Skill", "my-skill"), ("a--b", "a--b"), ("a- b", "a--b"), (" x ", "-x-"), ("É_B", "é-b"), ("C++", "c++")] { assert normalize_skill_name(c.0) == c.1 }
+}
+
+test "skills are picked by exact name first and then by slug" {
+    let skills: Vec<Skill> = [Skill { name: "Web Design" }, Skill { name: "pr_review" }, Skill { name: "web-design" }, Skill { name: "Foo" }, Skill { path: "/x/unnamed" }]
+    let cases = [("web-design", "2"), ("WEB DESIGN", "0"), ("pr-review", "1"), ("PR Review", "1"), ("foo,Web Design", "0 3"), ("foo,FOO", "3"), ("unnamed", "4"), ("nope", "")]
+    for c in cases {
+        let asked: Vec<str> = []
+        for part in c.0.split(",") { asked.push(part.clone()) }
+        let picked: Vec<str> = []
+        for i in filter_skill_indexes(dc_display_names(skills), asked) { picked.push("$i") }
+        assert std.text.join(picked, " ") == c.1
+    }
+    assert dct_names(filter_skills(skills, ["foo", "pr review"])) == "pr_review Foo"
+    let fetched: Vec<FetchedSkill> = [FetchedSkill { skill: Skill { name: "a_b" } }, FetchedSkill { skill: Skill { name: "c" } }]
+    assert filter_fetched_skills(fetched, ["A B"]).len() == 1
+    assert missing_requested_skill(skills, ["foo", "nope"]) && !missing_requested_skill(skills, ["*", "foo"]) && !missing_requested_skill(skills, [])
+}

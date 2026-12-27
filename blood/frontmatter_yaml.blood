@@ -1,0 +1,331 @@
+namespace skl
+
+const FY_NO_LIMIT: u64 = 0x4000_0000_0000_0000
+const FY_MAX_DEPTH: u64 = 500
+
+priv fn fy_char_fault(src: [u8], at: u64, width: u64) -> str {
+    let value: u32 = src[at].to_u32()
+    if width == 2 { value -= 0xc0 } else if width == 3 { value -= 0xe0 } else if width == 4 { value -= 0xf0 }
+    for k in 1..width {
+        let b = src[at + k].to_u32()
+        if b < 0x80 || b >= 0xc0 { return "invalid trailing UTF-8 octet" }
+        value = value * 64 + b - 0x80
+    }
+    if (width == 2 && value < 0x80) || (width == 3 && value < 0x800) || (width == 4 && value < 0x10000) { return "invalid length of a UTF-8 sequence" }
+    if (value >= 0xd800 && value <= 0xdfff) || value > 0x10ffff { return "invalid Unicode character" }
+    let fine = value == 9 || value == 10 || value == 13 || (value >= 0x20 && value <= 0x7e) || value == 0x85 || (value >= 0xa0 && value <= 0xfffd) || value > 0xffff
+    if fine { "" } else { "control characters are not allowed" }
+}
+
+priv fn fy_bad_chunk(src: [u8]) -> (u64, str) {
+    let buffer: u64 = 0
+    let start: u64 = if src.len >= 3 && src[0] == 0xef && src[1] == 0xbb && src[2] == 0xbf { 3 } else { 0 }
+    while start < src.len {
+        let end = std.num.min(buffer + 512, src.len)
+        let i = start
+        while i < end {
+            let b = src[i]
+            if b >= 0x20 && b < 0x7f { i += 1; continue }
+            if (b >= 0x80 && b < 0xc0) || b >= 0xf8 { return (start, "invalid leading UTF-8 octet") }
+            let width = fy_width(b)
+            if i + width > end {
+                if i == start { return (i, "incomplete UTF-8 octet sequence") }
+                break
+            }
+            let why = fy_char_fault(src, i, width)
+            if !why.is_empty() { return (start, why) }
+            i += width
+        }
+        start = i
+        buffer = i
+    }
+    (FY_NO_LIMIT, "")
+}
+
+priv fn fy_parse_err(context: u64, line: u64, why: str) -> Fault { fy_err(if context != 0 { context } else { line }, why) }
+
+priv fn fy_line(p: FyParser) -> u64 { p.tokens[p.head].line }
+
+priv fn fy_end_line(p: FyParser) -> u64 { p.tokens[p.head].end_line }
+
+priv fn fy_peek(mut p: FyParser) -> FyKind fails { Fault } {
+    while !p.ready {
+        if p.head + 2 < p.tokens.len() {
+            let waiting = if p.by_token.get_cloned(p.head) is .Some(at) { fy_key_valid(mut p, at)? } else { false }
+            if !waiting {
+                p.ready = true
+                break
+            }
+        }
+        fy_fetch(mut p)?
+    }
+    p.tokens[p.head].kind
+}
+
+priv fn fy_next(mut p: FyParser) {
+    p.ready = false
+    p.head += 1
+}
+
+priv fn fy_step(mut p: FyParser) -> FyKind fails { Fault } {
+    fy_next(mut p)
+    fy_peek(mut p)?
+}
+
+priv fn fy_node(mut p: FyParser, shape: FyShape, tag: str, value: str, line: u64) -> u64 {
+    p.nodes.push(FyNode { shape, tag: tag.clone(), value: value.clone(), line: line + 1 })
+    p.nodes.len() - 1
+}
+
+priv fn fy_empty(mut p: FyParser, line: u64) -> u64 { fy_node(mut p, .Scalar, "!!null", "", line) }
+
+priv fn fy_short_tag(tag: str) -> str { if tag.starts_with("tag:yaml.org,2002:") { "!!${tag[18..tag.len()]}" } else { tag.clone() } }
+
+priv fn fy_rule(mut p: FyParser, handle: str, prefix: str, line: u64, given: bool) fails { Fault } {
+    for i in 0..p.tags.len() {
+        if p.tags[i].0 != handle { continue }
+        if given { fail fy_err(line, "found duplicate %TAG directive") }
+        return
+    }
+    p.tags.push((handle.clone(), prefix.clone()))
+}
+
+priv fn fy_directives(mut p: FyParser) fails { Fault } {
+    let versions: u64 = 0
+    let kind = fy_peek(mut p)?
+    while kind == .Version || kind == .TagRule {
+        let line = fy_line(p)
+        let value = p.tokens[p.head].value.clone()
+        if kind == .Version {
+            versions += 1
+            if versions > 1 { fail fy_err(line, "found duplicate %YAML directive") }
+            if value != "1.1" { fail fy_err(line, "found incompatible YAML document") }
+        } else {
+            let prefix = p.tokens[p.head].suffix.clone()
+            fy_rule(mut p, value, prefix, line, true)?
+        }
+        kind = fy_step(mut p)?
+    }
+    fy_rule(mut p, "!", "!", 0, false)?
+    fy_rule(mut p, "!!", "tag:yaml.org,2002:", 0, false)?
+}
+
+priv fn fy_document(mut p: FyParser) -> Option<u64> fails { Fault } {
+    let _ = fy_peek(mut p)?
+    let kind = fy_step(mut p)?
+    if kind == .StreamEnd { return .None }
+    fy_directives(mut p)?
+    let bare = false
+    if kind == .Version || kind == .TagRule || kind == .DocStart {
+        if fy_peek(mut p)? != .DocStart { fail fy_err(fy_line(p), "did not find expected <document start>") }
+        let next = fy_step(mut p)?
+        bare = next == .Version || next == .TagRule || next == .DocStart || next == .DocEnd || next == .StreamEnd
+    }
+    let line = fy_line(p)
+    let root = if bare { fy_empty(mut p, line) } else { fy_any(mut p, true, false)? }
+    let _ = fy_peek(mut p)?
+    .Some(root)
+}
+
+priv fn fy_alias(mut p: FyParser) -> u64 fails { Fault } {
+    let line = fy_line(p)
+    let name = p.tokens[p.head].value.clone()
+    fy_next(mut p)
+    let .Some(target) = p.anchors.get_cloned(name) else { fail plain("yaml: unknown anchor '$name' referenced") }
+    let at = fy_node(mut p, .Alias, "", name, line)
+    p.nodes[at].target = target
+    at
+}
+
+priv fn fy_full_tag(p: FyParser, at: u64, start: u64) -> str fails { Fault } {
+    let handle = p.tokens[at].value.clone()
+    if handle.is_empty() { return p.tokens[at].suffix.clone() }
+    for i in 0..p.tags.len() { if p.tags[i].0 == handle { return "${p.tags[i].1}${p.tokens[at].suffix}" } }
+    fail fy_parse_err(start, p.tokens[at].line, "found undefined tag handle")
+}
+
+priv struct FyHead { kind: FyKind, anchor: str = "", tag: str = "", line: u64 }
+
+priv fn fy_props(mut p: FyParser) -> FyHead fails { Fault } {
+    let head = FyHead { kind: fy_peek(mut p)?, line: fy_line(p) }
+    let tag_at: Option<u64> = .None
+    for _ in 0..2 {
+        if head.kind == .Anchor && head.anchor.is_empty() { head.anchor = p.tokens[p.head].value.clone() }
+        else if head.kind == .Tag && tag_at.is_none() { tag_at = .Some(p.head) }
+        else { break }
+        head.kind = fy_step(mut p)?
+    }
+    if tag_at is .Some(at) { head.tag = fy_short_tag(fy_full_tag(p, at, head.line)?) }
+    head
+}
+
+priv fn fy_shape_of(kind: FyKind, block: bool, indentless: bool) -> FyShape {
+    if (kind == .Entry && indentless) || kind == .FlowSeqStart || (kind == .SeqStart && block) { return .Seq }
+    if kind == .FlowMapStart || (kind == .MapStart && block) { .Map } else { .Scalar }
+}
+
+priv fn fy_add(mut p: FyParser, head: FyHead, shape: FyShape, fallback: str, value: str) -> u64 {
+    let tag = if head.tag.is_empty() || head.tag == "!" { fallback.clone() } else { head.tag.clone() }
+    let at = fy_node(mut p, shape, tag, value, head.line)
+    if !head.anchor.is_empty() { p.anchors.insert(head.anchor.clone(), at) }
+    at
+}
+
+priv fn fy_scalar(mut p: FyParser, head: FyHead) -> u64 fails { Fault } {
+    if head.kind != .Scalar {
+        if head.anchor.is_empty() && head.tag.is_empty() { fail fy_parse_err(head.line, fy_line(p), "did not find expected node content") }
+        return fy_add(mut p, head, .Scalar, "!!null", "")
+    }
+    let value = p.tokens[p.head].value.clone()
+    let fallback = if !p.tokens[p.head].plain { "!!str" } else if value == "<<" { "!!merge" } else { fy_implicit(value) }
+    let at = fy_add(mut p, head, .Scalar, fallback, value)
+    fy_next(mut p)
+    at
+}
+
+priv fn fy_any(mut p: FyParser, block: bool, indentless: bool) -> u64 fails { Fault } {
+    if fy_peek(mut p)? == .Alias { return fy_alias(mut p)? }
+    if p.depth >= FY_MAX_DEPTH { fail fy_err(0, "exceeded max depth of 10000") }
+    let head = fy_props(mut p)?
+    let kind = head.kind
+    let shape = fy_shape_of(kind, block, indentless)
+    if shape == .Scalar { return fy_scalar(mut p, head)? }
+    let at = fy_add(mut p, head, shape, if shape == .Seq { "!!seq" } else { "!!map" }, "")
+    p.depth += 1
+    if kind == .Entry { fy_indentless(mut p, at)? }
+    else if kind == .SeqStart { fy_block_seq(mut p, at)? }
+    else if kind == .MapStart { fy_block_map(mut p, at)? }
+    else if kind == .FlowSeqStart { fy_flow_seq(mut p, at)? }
+    else { fy_flow_map(mut p, at)? }
+    p.depth -= 1
+    at
+}
+
+priv fn fy_adopt(mut p: FyParser, parent: u64, kid: u64) { p.nodes[parent].kids.push(kid) }
+
+priv fn fy_adopt_empty(mut p: FyParser, parent: u64, line: u64) {
+    let kid = fy_empty(mut p, line)
+    fy_adopt(mut p, parent, kid)
+}
+
+priv fn fy_adopt_any(mut p: FyParser, parent: u64, block: bool, indentless: bool) fails { Fault } {
+    let kid = fy_any(mut p, block, indentless)?
+    fy_adopt(mut p, parent, kid)
+}
+
+priv fn fy_indentless(mut p: FyParser, at: u64) fails { Fault } {
+    while fy_peek(mut p)? == .Entry {
+        let line = fy_end_line(p)
+        let next = fy_step(mut p)?
+        let bare = next == .Entry || next == .Key || next == .Value || next == .BlockEnd
+        if bare { fy_adopt_empty(mut p, at, line) } else { fy_adopt_any(mut p, at, true, false)? }
+    }
+}
+
+priv fn fy_block_seq(mut p: FyParser, at: u64) fails { Fault } {
+    let start = fy_line(p)
+    fy_next(mut p)
+    while fy_peek(mut p)? == .Entry {
+        let line = fy_end_line(p)
+        let next = fy_step(mut p)?
+        if next == .Entry || next == .BlockEnd { fy_adopt_empty(mut p, at, line) } else { fy_adopt_any(mut p, at, true, false)? }
+    }
+    if p.tokens[p.head].kind != .BlockEnd { fail fy_parse_err(start, fy_line(p), "did not find expected '-' indicator") }
+    fy_next(mut p)
+}
+
+priv fn fy_block_part(mut p: FyParser, at: u64) fails { Fault } {
+    let line = fy_end_line(p)
+    let next = fy_step(mut p)?
+    let bare = next == .Key || next == .Value || next == .BlockEnd
+    if bare { fy_adopt_empty(mut p, at, line) } else { fy_adopt_any(mut p, at, true, true)? }
+}
+
+priv fn fy_block_map(mut p: FyParser, at: u64) fails { Fault } {
+    let start = fy_line(p)
+    fy_next(mut p)
+    while fy_peek(mut p)? == .Key {
+        fy_block_part(mut p, at)?
+        if fy_peek(mut p)? == .Value { fy_block_part(mut p, at)?; continue }
+        let line = fy_line(p)
+        fy_adopt_empty(mut p, at, line)
+    }
+    if p.tokens[p.head].kind != .BlockEnd { fail fy_parse_err(start, fy_line(p), "did not find expected key") }
+    fy_next(mut p)
+}
+
+priv fn fy_flow_value(mut p: FyParser, at: u64, close: FyKind) fails { Fault } {
+    let kind = fy_peek(mut p)?
+    let given = kind == .Value
+    if given { kind = fy_step(mut p)? }
+    if given && kind != .FlowEntry && kind != close { return fy_adopt_any(mut p, at, false, false)? }
+    let line = fy_line(p)
+    fy_adopt_empty(mut p, at, line)
+}
+
+priv fn fy_flow_pair(mut p: FyParser, at: u64) fails { Fault } {
+    let line = fy_line(p)
+    let pair = fy_node(mut p, .Map, "!!map", "", line)
+    fy_adopt(mut p, at, pair)
+    let kind = fy_step(mut p)?
+    if kind == .Value || kind == .FlowEntry || kind == .FlowSeqEnd {
+        let end = fy_end_line(p)
+        fy_adopt_empty(mut p, pair, end)
+        fy_next(mut p)
+    } else { fy_adopt_any(mut p, pair, false, false)? }
+    fy_flow_value(mut p, pair, .FlowSeqEnd)?
+}
+
+priv fn fy_flow_seq(mut p: FyParser, at: u64) fails { Fault } {
+    let start = fy_line(p)
+    let kind = fy_step(mut p)?
+    let first = true
+    while kind != .FlowSeqEnd {
+        if !first {
+            if kind != .FlowEntry { fail fy_parse_err(start, fy_line(p), "did not find expected ',' or ']'") }
+            kind = fy_step(mut p)?
+            if kind == .FlowSeqEnd { break }
+        }
+        if kind == .Key { fy_flow_pair(mut p, at)? } else { fy_adopt_any(mut p, at, false, false)? }
+        first = false
+        kind = fy_peek(mut p)?
+    }
+    fy_next(mut p)
+}
+
+priv fn fy_flow_map(mut p: FyParser, at: u64) fails { Fault } {
+    let start = fy_line(p)
+    let kind = fy_step(mut p)?
+    let first = true
+    while kind != .FlowMapEnd {
+        if !first {
+            if kind != .FlowEntry { fail fy_parse_err(start, fy_line(p), "did not find expected ',' or '}'") }
+            kind = fy_step(mut p)?
+            if kind == .FlowMapEnd { break }
+        }
+        fy_flow_member(mut p, at, kind == .Key)?
+        first = false
+        kind = fy_peek(mut p)?
+    }
+    fy_next(mut p)
+}
+
+priv fn fy_flow_member(mut p: FyParser, at: u64, keyed: bool) fails { Fault } {
+    let kind = if keyed { fy_step(mut p)? } else { fy_peek(mut p)? }
+    let line = fy_line(p)
+    if keyed && (kind == .Value || kind == .FlowEntry || kind == .FlowMapEnd) { fy_adopt_empty(mut p, at, line) } else { fy_adopt_any(mut p, at, false, false)? }
+    if keyed { return fy_flow_value(mut p, at, .FlowMapEnd)? }
+    let _ = fy_peek(mut p)?
+    let after = fy_line(p)
+    fy_adopt_empty(mut p, at, after)
+}
+
+priv fn fy_parse(text: str, src: [u8]) -> std.json.Value fails { Fault } {
+    let (limit, bad) = fy_bad_chunk(src)
+    let p = FyParser { text: text.clone(), limit, bad }
+    p.tokens.push(FyToken { kind: .StreamStart, line: 0, end_line: 0 })
+    p.keys.push(FyKey {})
+    if text.starts_with(FM_BOM) { p.pos = 3 }
+    let .Some(root) = fy_document(mut p)? else { return fm_none() }
+    fy_values(p.nodes, root)?
+}

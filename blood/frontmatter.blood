@@ -1,15 +1,257 @@
 namespace skl
 
-pub fn set_frontmatter_name(raw: str, name: str) -> str { "" }
+const FM_BOM: str = "\u{feff}"
 
-pub fn parse_frontmatter(raw: str) -> (std.json.Value, str) fails { Fault } { fail plain("unported") }
+@derive(Copy)
+priv struct FmSplit { start: u64, end: u64, rest: u64 }
 
-pub fn validate_skill_metadata(data: std.json.Value) -> (str, str) fails { Fault } { fail plain("unported") }
+priv struct FmObj { keys: Vec<str> = [], values: Vec<std.json.Value> = [] }
 
-pub fn should_install_internal_skills() -> bool needs { App } { false }
+priv fn fm_at(o: FmObj, key: str) -> Option<u64> {
+    for i in 0..o.keys.len() { if o.keys[i] == key { return .Some(i) } }
+    .None
+}
 
-pub fn parse_skill_md(path: str, include_internal: bool) -> Option<Skill> needs { World } fails { Fault } { fail plain("unported") }
+priv fn fm_set(mut o: FmObj, move key: str, move value: std.json.Value) {
+    if fm_at(o, key) is .Some(i) { o.values[i] = value; return }
+    o.keys.push(key)
+    o.values.push(value)
+}
 
-pub fn parse_skill_md_metadata_only(path: str, include_internal: bool) -> Option<Skill> needs { World } fails { Fault } { fail plain("unported") }
+priv fn fm_done(move o: FmObj) -> std.json.Value {
+    let FmObj { keys, values } = move o
+    std.json.Value.Object { keys: keys.items, values: values.items }
+}
 
-pub fn is_internal_skill(metadata: std.json.Value) -> bool { false }
+priv fn fm_split(raw: str) -> Option<FmSplit> {
+    let bom: u64 = if raw.starts_with(FM_BOM) { 3 } else { 0 }
+    let after = raw[bom..raw.len()]
+    let start = bom + if after.starts_with("---\r\n") { 5 } else if after.starts_with("---\n") { 4 } else { 0 }
+    if start == bom { return .None }
+    let close = std.text.find_from(raw, "\n---", start) catch { NotFound { .. } => return .None }
+    let end = if close > start && raw.byte(close - 1) == '\r' { close - 1 } else { close }
+    let rest = close + 4
+    if rest < raw.len() && raw.byte(rest) == '\r' { rest += 1 }
+    if rest < raw.len() && raw.byte(rest) == '\n' { rest += 1 }
+    .Some(FmSplit { start, end, rest })
+}
+
+priv fn fm_word(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b == '-' }
+
+priv fn fm_yaml11_word(s: str) -> bool {
+    if s.is_empty() || s.len() > 5 { return false }
+    let low = std.text.lower(s)
+    for w in ["y", "n", "yes", "no", "on", "off", "true", "false", "null", "nan", "inf"] { if w == low { return true } }
+    false
+}
+
+priv fn fm_simple_key(s: str) -> bool {
+    if s.is_empty() || !(std.text.is_ascii_alpha(s.byte(0)) || s.byte(0) == '_') { return false }
+    for i in 1..s.len() { if !fm_word(s.byte(i)) { return false } }
+    !fm_yaml11_word(s)
+}
+
+priv fn fm_simple_quoted(s: str) -> Option<std.json.Value> {
+    let quote = s.byte(0)
+    if s.len() < 2 || s.byte(s.len() - 1) != quote { return .None }
+    for i in 1..s.len() - 1 {
+        if s.byte(i) == quote || (quote == '"' && s.byte(i) == '\\') { return .None }
+    }
+    .Some(jstr(s[1..s.len() - 1].clone()))
+}
+
+priv fn fm_simple_scalar(s: str) -> Option<std.json.Value> {
+    for i in 0..s.len() { if s.byte(i) < 0x20 || s.byte(i) > 0x7e { return .None } }
+    let b = s.byte(0)
+    if b == '"' || b == '\'' { return fm_simple_quoted(s) }
+    if s == "true" { return .Some(jbool(true)) }
+    if s == "false" { return .Some(jbool(false)) }
+    if !std.text.is_ascii_alpha(b) || s.ends_with(":") || fm_yaml11_word(s) { return .None }
+    for i in 1..s.len() {
+        if (s.byte(i) == ' ' && s.byte(i - 1) == ':') || (s.byte(i) == '#' && s.byte(i - 1) == ' ') { return .None }
+    }
+    .Some(jstr(s))
+}
+
+priv fn fm_simple(text: str) -> Option<std.json.Value> {
+    let data = FmObj {}
+    let nested = FmObj {}
+    let parent = ""
+    let depth: u64 = 0
+    let pos: u64 = 0
+    while pos <= text.len() {
+        let end = std.text.find_byte_in(text, pos, text.len(), '\n')
+        let line = text[pos..end]
+        pos = end + 1
+        if std.text.find_byte_in(line, 0, line.len(), '\r') < line.len() { return .None }
+        let indent: u64 = 0
+        while indent < line.len() && line.byte(indent) == ' ' { indent += 1 }
+        if indent == line.len() { continue }
+        if line.byte(indent) == '\t' { return .None }
+        if line.byte(indent) == '#' { continue }
+        if indent == 0 {
+            if line == "---" || line == "..." || line.starts_with("--- ") || line.starts_with("... ") { return .None }
+            if !parent.is_empty() {
+                if nested.keys.is_empty() { return .None }
+                fm_set(mut data, move parent, fm_done(move nested))
+                nested = FmObj {}
+                parent = ""
+            }
+            depth = 0
+        } else {
+            if parent.is_empty() || (depth != 0 && indent != depth) { return .None }
+            depth = indent
+        }
+        let colon = std.text.find_byte_in(line, indent, line.len(), ':')
+        if colon == line.len() || !fm_simple_key(line[indent..colon]) { return .None }
+        let key = line[indent..colon].clone()
+        if if indent == 0 { fm_at(data, key).is_some() } else { fm_at(nested, key).is_some() } { return .None }
+        let to = line.len()
+        while to > colon + 1 && line.byte(to - 1) == ' ' { to -= 1 }
+        if to == colon + 1 {
+            if indent > 0 { return .None }
+            parent = key
+            continue
+        }
+        let from = colon + 1
+        while line.byte(from) == ' ' { from += 1 }
+        if from == colon + 1 { return .None }
+        let .Some(value) = fm_simple_scalar(line[from..to].clone()) else { return .None }
+        if indent == 0 { fm_set(mut data, move key, move value) } else { fm_set(mut nested, move key, move value) }
+    }
+    if !parent.is_empty() {
+        if nested.keys.is_empty() { return .None }
+        fm_set(mut data, move parent, fm_done(move nested))
+    }
+    .Some(fm_done(move data))
+}
+
+priv fn fm_none() -> std.json.Value { fm_done(FmObj {}) }
+
+priv fn fm_values(text: str, src: [u8]) -> std.json.Value fails { Fault } {
+    if trim_space(text).is_empty() { return fm_none() }
+    if fm_simple(text) is .Some(v) { return v }
+    fy_parse(text, src)?
+}
+
+priv fn fm_unix(move text: str) -> str { if text.contains("\r") { text.replace("\r\n", "\n") } else { text } }
+
+pub fn parse_frontmatter(raw: str) -> (std.json.Value, str) fails { Fault } {
+    let .Some(at) = fm_split(raw) else { return (fm_none(), raw.clone()) }
+    let text = fm_unix(raw[at.start..at.end].clone())
+    let data = fm_values(text, text)?
+    (data, raw[at.rest..raw.len()].clone())
+}
+
+priv fn fm_raw_block(raw: [u8], bom: bool) -> Vec<u8> {
+    let src: Vec<u8> = []
+    let i: u64 = if bom { 3 } else { 0 }
+    while raw[i] != '\n' { i += 1 }
+    i += 1
+    while i + 3 < raw.len && !(raw[i] == '\n' && raw[i + 1] == '-' && raw[i + 2] == '-' && raw[i + 3] == '-') {
+        if raw[i] != '\r' || raw[i + 1] != '\n' { src.push(raw[i]) }
+        i += 1
+    }
+    src
+}
+
+priv fn fm_file_values(text: str, raw: [u8]) -> std.json.Value fails { Fault } {
+    let .Some(at) = fm_split(text) else { return fm_none() }
+    let body = fm_unix(text[at.start..at.end].clone())
+    if !body.contains("\u{fffd}") { return fm_values(body, body)? }
+    let src = fm_raw_block(raw, text.starts_with(FM_BOM))
+    fm_values(body, src.view_range(0, src.len()))?
+}
+
+priv fn fm_type_name(v: std.json.Value) -> str {
+    match v {
+        .Null => "<nil>"
+        .Bool { .. } => "bool"
+        .Str { .. } => "string"
+        .List { .. } => "[]interface {}"
+        .Object { .. } => "map[string]interface {}"
+        .Number { value } => {
+            let _ = std.text.parse_i64(value.text) catch { std.Malformed { .. } => return "float64", std.Overflow => return "uint64" }
+            "int"
+        }
+    }
+}
+
+priv fn fm_absent(data: std.json.Value, key: str) -> bool {
+    let .Some(v) = data.get_view(key) else { return true }
+    match v {
+        .Null => true
+        .Str { value } => value.is_empty()
+        _ => false
+    }
+}
+
+priv fn fm_both(name: bool, description: bool) -> str {
+    if name && description { "name, description" } else if name { "name" } else { "description" }
+}
+
+pub fn validate_skill_metadata(data: std.json.Value) -> (str, str) fails { Fault } {
+    let no_name = fm_absent(data, "name")
+    let no_text = fm_absent(data, "description")
+    let name = data.get_view("name")
+    let text = data.get_view("description")
+    if no_name || no_text { fail plain("missing required frontmatter field(s): ${fm_both(no_name, no_text)}") }
+    let kinds = (fm_type_name(name ?? std.json.Value.Null), fm_type_name(text ?? std.json.Value.Null))
+    if kinds.0 != "string" || kinds.1 != "string" { fail plain("frontmatter \"name\" and \"description\" must be strings (got ${kinds.0} and ${kinds.1})") }
+    let clean_name = sanitize_metadata(json_str(data, "name"))
+    let clean_text = sanitize_metadata(json_str(data, "description"))
+    if clean_name.is_empty() || clean_text.is_empty() {
+        fail plain("empty required frontmatter field(s): ${fm_both(clean_name.is_empty(), clean_text.is_empty())}")
+    }
+    (clean_name, clean_text)
+}
+
+pub fn should_install_internal_skills() -> bool needs { App } {
+    let v = App.env("INSTALL_INTERNAL_SKILLS")
+    v == "1" || v == "true"
+}
+
+pub fn is_internal_skill(metadata: std.json.Value) -> bool {
+    let .Some(v) = metadata.get_view("internal") else { return false }
+    match v {
+        .Bool { value } => value
+        .Str { value } => value == "true" || value == "1"
+        _ => false
+    }
+}
+
+priv fn fm_confined(path: str) needs { std.sys.Fs, App } fails { Fault } {
+    if !is_symlink(path) { return }
+    let .Some(dir) = eval_symlinks(dir_name(path)) else { return }
+    let .Some(real) = eval_symlinks(path) else { return }
+    if !path_exists(real) || is_within(abs_path(dir), abs_path(real)) { return }
+    fail diag("SYMLINK_OUTSIDE_SKILL", "Skipping symlink that points outside the skill directory: $path")
+}
+
+priv fn fm_read_fault(e: Fault) -> Fault {
+    let why = e.text()
+    if why.ends_with(": is a directory") { why = "read ${strip_prefix(why, "open ")}" }
+    plain("failed to read file: $why")
+}
+
+priv fn fm_load(path: str, include_internal: bool) -> Option<Skill> needs { std.sys.Fs, App } fails { Fault } {
+    let bytes = read_bytes(path) catch { e => fail fm_read_fault(e) }
+    let raw_content = std.text.from_utf8_lossy(bytes)
+    let data = fm_file_values(raw_content, bytes) catch { e => fail plain("YAML parse error: ${e.text()}") }
+    let (name, description) = validate_skill_metadata(data)?
+    let metadata: std.json.Value = .Null
+    if data.get_view("metadata") is .Some(m) { if m is .Object { .. } { metadata = m.to_owned() } }
+    if is_internal_skill(metadata) && !include_internal && !should_install_internal_skills() { return .None }
+    .Some(Skill { name, description, path: dir_name(path), raw_content, metadata })
+}
+
+pub fn parse_skill_md(path: str, include_internal: bool) -> Option<Skill> needs { World } fails { Fault } {
+    fm_confined(path)?
+    fm_load(path, include_internal)?
+}
+
+pub fn parse_skill_md_metadata_only(path: str, include_internal: bool) -> Option<Skill> needs { World } fails { Fault } {
+    let .Some(skill) = parse_skill_md(path, include_internal)? else { return .None }
+    skill.raw_content = ""
+    .Some(skill)
+}

@@ -1,0 +1,163 @@
+namespace skl
+
+priv fn fmt_seen(raw: str) -> str {
+    let (data, rest) = parse_frontmatter(raw) catch { e => return e.text() }
+    "${json_compact(data, .Js)} ${go_quote(rest)}"
+}
+
+priv fn fmt_yaml(body: str) -> str {
+    let (data, _) = parse_frontmatter("---\n$body\n---\n") catch { e => return e.text() }
+    json_compact(data, .Js)
+}
+
+priv fn fmt_checked(name: std.json.Value, description: std.json.Value) -> str {
+    let o = JsonObj {}
+    o.set("name", name)
+    o.set("description", description)
+    let got = validate_skill_metadata(o.value()) catch { e => return e.text() }
+    "${got.0}|${got.1}"
+}
+
+priv fn fmt_loaded(path: str, internal: bool) -> str needs { World } {
+    let found = parse_skill_md(path, internal) catch { e => return e.format() }
+    let .Some(s) = found else { return "hidden" }
+    "${s.name}|${s.description}"
+}
+
+test "frontmatter delimiters follow the upstream pattern" {
+    let good = "{\"name\":\"a\"}"
+    let cases = [
+        ("---\nname: a\n---\n# Body\n", "$good \"# Body\\n\"")
+        ("---\r\nname: a\r\n---\r\n# Body\r\n", "$good \"# Body\\r\\n\"")
+        ("\u{feff}---\nname: a\n---\n# Body\n", "$good \"# Body\\n\"")
+        ("\u{feff}---\r\nname: a\r\n---\r\n\r\nx", "$good \"\\r\\nx\"")
+        ("---\nname: a\n----\nbody", "$good \"-\\nbody\"")
+        ("---\nname: a\n--- # x\nbody", "$good \" # x\\nbody\"")
+        ("---\nname: a\n---x\nbody", "$good \"x\\nbody\"")
+        ("---\nname: a\n---\r\r\nbody", "$good \"\\r\\nbody\"")
+        ("---\nname: a\n---", "$good \"\"")
+        ("---\n\n---\n# C\n", "{} \"# C\\n\"")
+        ("---\n---\n# C\n", "{} \"---\\n---\\n# C\\n\"")
+        ("---\nname: a\n# C\n", "{} \"---\\nname: a\\n# C\\n\"")
+        ("---js\nx\n---\n", "{} \"---js\\nx\\n---\\n\"")
+        ("# only text", "{} \"# only text\"")
+    ]
+    for c in cases { assert fmt_seen(c.0) == c.1 }
+    let (_, rest) = parse_frontmatter("\u{feff}# Body\n")?
+    assert rest == "\u{feff}# Body\n"
+}
+
+test "scalars keep the types of the YAML 1.2 core schema" {
+    let cases = [
+        ("v: yes", "\"yes\""), ("v: Off", "\"Off\""), ("v: TRUE", "true"), ("v: False", "false"), ("v: tRue", "\"tRue\"")
+        ("v: null", "null"), ("v: ~", "null"), ("v:", "null"), ("v: \"\"", "\"\"")
+        ("v: 12", "12"), ("v: +12", "12"), ("v: 007", "7"), ("v: 0o17", "15"), ("v: 0x1F", "31"), ("v: 1_000", "\"1_000\""), ("v: 0b11", "\"0b11\"")
+        ("v: 1.0", "1.0"), ("v: 1.50", "1.5"), ("v: 1e3", "1000.0"), ("v: 18446744073709551615", "18446744073709551615")
+        ("v: 2024-01-01", "\"2024-01-01\""), ("v: 12:30:45", "\"12:30:45\"")
+        ("v: a # note", "\"a\""), ("v: a#b", "\"a#b\""), ("v: 'it''s'", "\"it's\""), ("v: \"a\\tb\"", "\"a\\tb\""), ("v: a\tb", "\"a\\tb\"")
+        ("v: a\n  b", "\"a b\""), ("v: >\n  a\n  b\n", "\"a b\\n\""), ("v: >\n  a\n  b", "\"a b\""), ("v: |-\n  a\n   b", "\"a\\n b\"")
+        ("v: [1, x, {a: b}]", "[1,\"x\",{\"a\":\"b\"}]"), ("v:\n- a\n- b: 1", "[\"a\",{\"b\":1}]"), ("v:\n  a:\n    b: c", "{\"a\":{\"b\":\"c\"}}")
+        ("v: !!binary aGl=", "\"hi\"")
+        ("w: &x {a: 1}\nv:\n  <<: *x\n  b: 2", "{\"b\":2,\"a\":1}")
+    ]
+    for c in cases {
+        let (data, _) = parse_frontmatter("---\n${c.0}\n---\n")?
+        let .Some(v) = data.get_view("v") else { fail NotFound {} }
+        assert json_compact(v.to_owned(), .Js) == c.1
+    }
+}
+
+test "broken YAML reports the messages of the Go parser" {
+    let cases = [
+        ("a: b: c", "yaml: mapping values are not allowed in this context")
+        ("name: x\ndescription: a: b", "yaml: line 2: mapping values are not allowed in this context")
+        ("name: a\nname: b", "yaml: unmarshal errors:\n  line 2: mapping key \"name\" already defined at line 1")
+        ("a: \"x", "yaml: found unexpected end of stream")
+        ("- a", "yaml: unmarshal errors:\n  line 1: cannot unmarshal !!seq into map[string]interface {}")
+        ("a: !!binary aG=", "yaml: !!binary value contains invalid base64 data")
+        ("a: *b", "yaml: unknown anchor 'b' referenced")
+        ("\ta: b", "yaml: found character that cannot start any token")
+        ("v: {{x}}", "yaml: invalid map key: map[string]interface {}{\"x\":interface {}(nil)}")
+    ]
+    for c in cases { assert fmt_yaml(c.0) == c.1 }
+}
+
+test "nesting stops with an error before the stack runs out" {
+    let open = ""
+    for _ in 0..20000 { open.push("[") }
+    assert fmt_yaml("v: $open") == "yaml: exceeded max depth of 10000"
+    let shut = ""
+    for _ in 0..400 { shut.push("]") }
+    assert fmt_yaml("v: ${open[0..400]}$shut").len() == 806
+}
+
+test "skill metadata is cleaned and checked" {
+    assert fmt_checked(jstr("  \u{1b}[32mmy-skill\u{1b}[0m  "), jstr("Line 1\nLine 2")) == "my-skill|Line 1 Line 2"
+    assert fmt_checked(jstr("a"), .Null) == "missing required frontmatter field(s): description"
+    assert fmt_checked(.Null, .Null) == "missing required frontmatter field(s): name, description"
+    assert fmt_checked(jnum(123), jbool(true)) == "frontmatter \"name\" and \"description\" must be strings (got int and bool)"
+    for blank in ["   \t\n  ", "\u{1b}[31m\u{1b}[0m"] {
+        assert fmt_checked(jstr(blank), jstr("ok")).contains("empty required frontmatter")
+        assert fmt_checked(jstr("ok"), jstr(blank)).contains("empty required frontmatter")
+    }
+}
+
+test "internal flag accepts true and the strings true and 1" {
+    let cases = [(jbool(true), true), (jstr("true"), true), (jstr("1"), true), (jbool(false), false), (jstr("0"), false), (jstr(""), false), (jnum(1), false), (.Null, false)]
+    for c in cases {
+        let o = JsonObj {}
+        o.set("internal", c.0)
+        assert is_internal_skill(o.value()) == c.1
+    }
+    assert !is_internal_skill(.Null)
+}
+
+test "skill files load once visible and stay confined" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("fm")
+        let file = join(root, "work/SKILL.md")
+        let raw = "\u{feff}---\r\nname: bom\r\ndescription: With BOM\r\nmetadata:\r\n  internal: true\r\n---\r\n# Body\r\n"
+        write_text_file(file, raw)?
+        provide { App.Live(test_boot(root, [])), Http.Fake([]) } {
+            assert fmt_loaded(file, false) == "hidden" && fmt_loaded(file, true) == "bom|With BOM"
+            let .Some(s) = parse_skill_md(file, true)? else { fail NotFound {} }
+            assert s.raw_content == raw && s.path == join(root, "work") && json_compact(s.metadata, .Js) == "{\"internal\":true}"
+            let .Some(brief) = parse_skill_md_metadata_only(file, true)? else { fail NotFound {} }
+            assert brief.raw_content == "" && brief.name == "bom"
+            let absent = join(root, "none/SKILL.md")
+            assert fmt_loaded(absent, true) == "failed to read file: open $absent: no such file or directory"
+
+            write_text_file(join(root, "secret.md"), "---\nname: leaked\ndescription: d\n---\n")?
+            mkdir_all(join(root, "skill/docs"))?
+            let link = join(root, "skill/SKILL.md")
+            make_symlink(join(root, "secret.md"), link)?
+            assert fmt_loaded(link, true) == "[SKILLS_SYMLINK_OUTSIDE_SKILL] Skipping symlink that points outside the skill directory: $link"
+            remove_path(link)?
+            write_text_file(join(root, "skill/docs/real.md"), "---\nname: ok\ndescription: fine\n---\n")?
+            make_symlink("docs/real.md", link)?
+            make_symlink(join(root, "skill"), join(root, "linked"))?
+            assert fmt_loaded(link, true) == "ok|fine" && fmt_loaded(join(root, "linked/SKILL.md"), true) == "ok|fine"
+        }
+        provide { App.Live(test_boot(root, [("INSTALL_INTERNAL_SKILLS", "1")])), Http.Fake([]) } { assert fmt_loaded(file, false) == "bom|With BOM" }
+        remove_all(root)?
+    }
+}
+
+test "renaming edits only the name line" {
+    let cases = [
+        ("---\nname: alpha\ndescription: d\n---\n# B\nname: alpha\n", "beta", "---\nname: beta\ndescription: d\n---\n# B\nname: alpha\n")
+        ("\u{feff}---\r\nname: old\r\n  more\r\ndescription: d\r\n----\r\nx\r\n---\r\n", "true", "\u{feff}---\r\nname: \"true\"\r\ndescription: d\r\n----\r\nx\r\n---\r\n")
+        ("---\nname: >\n  Alpha\n  Skill\ndescription: d\n---\n", "beta", "---\nname: beta\ndescription: d\n---\n")
+        ("---\ndescription: d\n---\n", "beta", "---\nname: beta\ndescription: d\n---\n")
+        ("---\nname: a\n---\n", "a: b", "---\nname: 'a: b'\n---\n")
+        ("---\nname: a\n---\n", "a\nb", "---\nname: |-\n    a\n    b\n---\n")
+        ("---\nname: a\n---\n", "\u{1b}x", "---\nname: \"\\ex\"\n---\n")
+        ("# text\n", "beta", "# text\n")
+    ]
+    for c in cases { assert set_frontmatter_name(c.0, c.1) == c.2 }
+    for quoted in ["123", "true", "null", "1.5", "0o10", "0x10", "~", "", "- a"] {
+        let (data, _) = parse_frontmatter(set_frontmatter_name("---\nname: a\n---\n", quoted))?
+        assert json_str(data, "name") == quoted
+    }
+    for bare in ["on", "yes", "n", "1_000", "0b101", "2024-01-01"] { assert set_frontmatter_name("---\nname: a\n---\n", bare) == "---\nname: $bare\n---\n" }
+}

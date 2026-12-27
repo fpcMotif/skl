@@ -1,0 +1,84 @@
+namespace skl
+
+priv fn dc_is_gap(c: u8) -> bool { c == '_' || c == ' ' || c == 9 || c == 10 || c == 13 || c == 12 }
+
+pub fn normalize_skill_name(name: str) -> str {
+    let src = std.text.lower(name)
+    let out = std.text.with_capacity(src.len())
+    let from: u64 = 0
+    for i in 0..src.len() {
+        if !dc_is_gap(src.byte(i)) { continue }
+        out.push(src[from..i])
+        if i == 0 || !dc_is_gap(src.byte(i - 1)) { out.push("-") }
+        from = i + 1
+    }
+    out.push(src[from..src.len()])
+    out
+}
+
+pub fn to_skill_slug(name: str) -> str {
+    let src = std.text.lower(name)
+    let out = std.text.with_capacity(src.len())
+    let dash = false
+    for i in 0..src.len() {
+        let c = src.byte(i)
+        if std.text.is_ascii_alnum(c) {
+            if dash && !out.is_empty() { out.push("-") }
+            dash = false
+            out.push(src[i..i + 1])
+        } else if c == '-' || dc_is_gap(c) { dash = true }
+    }
+    out
+}
+
+pub fn skill_display_name(s: Skill) -> str { if s.name.is_empty() { base_name(s.path) } else { s.name.clone() } }
+
+priv fn dc_mark(mut picked: Vec<bool>, names: Vec<str>, wanted: str) -> bool {
+    let hit = false
+    for i in 0..names.len() {
+        if !std.text.eq_fold(names[i], wanted) { continue }
+        picked[i] = true
+        hit = true
+    }
+    hit
+}
+
+priv fn dc_mark_normalized(mut picked: Vec<bool>, names: Vec<str>, wanted: str) {
+    let key = normalize_skill_name(wanted)
+    for i in 0..names.len() { if normalize_skill_name(names[i]) == key { picked[i] = true } }
+}
+
+pub fn filter_skill_indexes(names: Vec<str>, requested: Vec<str>) -> Vec<u64> {
+    let picked: Vec<bool> = []
+    for _ in names { picked.push(false) }
+    for wanted in requested { if !dc_mark(mut picked, names, wanted) { dc_mark_normalized(mut picked, names, wanted) } }
+    let out: Vec<u64> = []
+    for i in 0..picked.len() { if picked[i] { out.push(i) } }
+    out
+}
+
+priv fn dc_display_names(skills: Vec<Skill>) -> Vec<str> {
+    let names: Vec<str> = []
+    for s in skills { names.push(skill_display_name(s)) }
+    names
+}
+
+pub fn filter_skills(skills: Vec<Skill>, requested: Vec<str>) -> Vec<Skill> {
+    let out: Vec<Skill> = []
+    for i in filter_skill_indexes(dc_display_names(skills), requested) { out.push(skills[i].clone()) }
+    out
+}
+
+pub fn filter_fetched_skills(skills: Vec<FetchedSkill>, requested: Vec<str>) -> Vec<FetchedSkill> {
+    let names: Vec<str> = []
+    for s in skills { names.push(skill_display_name(s.skill)) }
+    let out: Vec<FetchedSkill> = []
+    for i in filter_skill_indexes(names, requested) { out.push(skills[i].clone()) }
+    out
+}
+
+pub fn missing_requested_skill(skills: Vec<Skill>, requested: Vec<str>) -> bool {
+    let names = dc_display_names(skills)
+    for wanted in requested { if wanted != "*" && filter_skill_indexes(names, [wanted.clone()]).is_empty() { return true } }
+    false
+}

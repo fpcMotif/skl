@@ -1,0 +1,266 @@
+namespace skl
+
+priv fn fy_num(text: str) -> std.json.Value { .Number { value: std.json.Number { text: text.clone() } } }
+
+priv fn fy_int(s: str) -> Option<str> {
+    let from = fm_signed(s)
+    if from >= s.len() { return .None }
+    let radix: u64 = 10
+    if s.byte(from) == '0' {
+        let mark = if s.len() - from >= 3 { std.text.ascii_lower(s.byte(from + 1)) } else { 0 }
+        radix = if mark == 'x' { 16 } else if mark == 'b' { 2 } else { 8 }
+        from += if mark == 'x' || mark == 'b' || mark == 'o' { 2 } else { 1 }
+    }
+    let minus = s.starts_with("-")
+    let limit: u64 = if minus { 0x8000_0000_0000_0000 } else if s.starts_with("+") { 0x7fff_ffff_ffff_ffff } else { 0xffff_ffff_ffff_ffff }
+    let n: u64 = 0
+    for i in from..s.len() {
+        let .Some(nibble) = std.enc.hex_nibble(s.byte(i)) else { return .None }
+        let d = nibble.to_u64()
+        if d >= radix || n > (limit - d) / radix { return .None }
+        n = n * radix + d
+    }
+    .Some(if minus && n > 0 { "-$n" } else { "$n" })
+}
+
+priv fn fy_float(s: str) -> Option<str> {
+    if !fm_decimal(s) { return .None }
+    let x = std.num.parse_f64(strip_prefix(s, "+")) catch { std.Malformed { .. } => return .None }
+    if x - x != 0.0 { return .None }
+    let out = ""
+    std.text.push_f64_shortest(mut out, x)
+    .Some(out)
+}
+
+priv fn fy_word_value(s: str) -> Option<(str, std.json.Value)> {
+    match s {
+        "" | "~" | "null" | "Null" | "NULL" => .Some(("!!null", .Null))
+        "true" | "True" | "TRUE" => .Some(("!!bool", jbool(true)))
+        "false" | "False" | "FALSE" => .Some(("!!bool", jbool(false)))
+        ".nan" | ".NaN" | ".NAN" => .Some(("!!float", fy_num(".nan")))
+        ".inf" | ".Inf" | ".INF" | "+.inf" | "+.Inf" | "+.INF" => .Some(("!!float", fy_num(".inf")))
+        "-.inf" | "-.Inf" | "-.INF" => .Some(("!!float", fy_num("-.inf")))
+        _ => .None
+    }
+}
+
+priv fn fy_lookup(s: str) -> (str, std.json.Value) {
+    if fy_word_value(s) is .Some(found) { return found }
+    let b = s.byte(0)
+    if b == '.' {
+        if fy_float(s) is .Some(n) { return ("!!float", fy_num(n)) }
+    } else if b == '-' || b == '+' || std.text.is_ascii_digit(b) {
+        let bare = s.replace("_", "")
+        if fy_int(bare) is .Some(n) { return ("!!int", fy_num(n)) }
+        if fy_float(bare) is .Some(n) { return ("!!float", fy_num(n)) }
+    }
+    ("!!str", jstr(s))
+}
+
+priv fn fy_implicit(s: str) -> str { if s.is_empty() || fm_core_tag(s) { fy_lookup(s).0 } else { "!!str" } }
+
+priv fn fy_binary(s: str) -> std.json.Value fails { Fault } {
+    let bad = fy_err(0, "!!binary value contains invalid base64 data")
+    let packed = s.replace("\n", "").replace("\r", "")
+    let digits = trim_end_byte(packed, '=')
+    if packed.len() % 4 != 0 || packed.len() - digits.len() > 2 || digits.contains("=") { fail bad }
+    let raw = std.enc.base64_decode_vec_with(std.bytes.of_str(digits), .Standard, .Lenient) catch { std.Malformed { .. } => fail bad }
+    jstr(std.text.from_utf8_lossy(raw))
+}
+
+priv fn fy_resolve(tag: str, s: str) -> std.json.Value fails { Fault } {
+    if tag == "!!binary" { return fy_binary(s)? }
+    if tag != "!!int" && tag != "!!float" && tag != "!!bool" && tag != "!!null" { return jstr(s) }
+    let (got, v) = fy_lookup(s)
+    if got == tag { return v }
+    if tag == "!!float" && fm_type_name(v) == "int" { if v is .Number { value } { return fy_num("${value.text}.0") } }
+    fail fy_err(0, "cannot decode $got `$s` as a $tag")
+}
+
+priv struct FyDecoder { errs: Vec<str> = [], seen: u64 = 1, aliased: u64 = 0, active: Vec<u64> = [], level: u64 = 0 }
+
+priv struct FyOut { text: bool, members: FmObj = FmObj {} }
+
+priv fn fy_id(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => "s$value"
+        .Number { value } => "n${value.text}"
+        .Bool { value } => if value { "true" } else { "false" }
+        _ => ""
+    }
+}
+
+priv fn fy_put(mut out: FyOut, key: std.json.Value, move value: std.json.Value) {
+    if out.text { fm_set(mut out.members, key.as_str() ?? "", move value) } else { fm_set(mut out.members, fy_id(key), jlist([key.clone(), value])) }
+}
+
+priv fn fy_finish(move out: FyOut) -> std.json.Value {
+    let FyOut { text, members } = move out
+    if text { return fm_done(move members) }
+    let FmObj { values, .. } = move members
+    std.json.Value.List { items: values.items }
+}
+
+priv fn fy_count(mut d: FyDecoder) fails { Fault } {
+    d.seen += 1
+    if !d.active.is_empty() { d.aliased += 1 }
+    if d.aliased <= 100 || d.seen <= 1000 { return }
+    let over = if d.seen <= 400000 { 0.0 } else { std.num.min(d.seen - 400000, 3600000).to_f64() / 3600000.0 }
+    if d.aliased.to_f64() / d.seen.to_f64() > 0.99 - 0.89 * over { fail fy_err(0, "document contains excessive aliasing") }
+}
+
+priv fn fy_enter(mut d: FyDecoder, nodes: Vec<FyNode>, at: u64) fails { Fault } {
+    for a in d.active { if a == at { fail fy_err(0, "anchor '${nodes[at].value}' value contains itself") } }
+    d.active.push(at)
+}
+
+priv fn fy_leave(mut d: FyDecoder) { let _ = d.active.try_pop() }
+
+priv fn fy_mismatch(mut d: FyDecoder, n: FyNode, into: str) {
+    let value = ""
+    if n.tag != "!!seq" && n.tag != "!!map" {
+        let raw = std.bytes.of_str(n.value)
+        value = if raw.len() > 10 { " `${std.text.from_utf8_lossy(raw.view_range(0, 7))}...`" } else { " `${n.value}`" }
+    }
+    d.errs.push("line ${n.line}: cannot unmarshal ${n.tag}$value into $into")
+}
+
+priv fn fy_repeats(mut d: FyDecoder, nodes: Vec<FyNode>, at: u64) -> bool {
+    let before = d.errs.len()
+    let pairs = nodes[at].kids.len() / 2
+    for i in 0..pairs {
+        for j in i + 1..pairs {
+            let a = nodes[at].kids[i * 2]
+            let b = nodes[at].kids[j * 2]
+            if nodes[a].shape != nodes[b].shape || nodes[a].value != nodes[b].value { continue }
+            d.errs.push("line ${nodes[b].line}: mapping key ${go_quote(nodes[b].value)} already defined at line ${nodes[a].line}")
+        }
+    }
+    d.errs.len() > before
+}
+
+priv fn fy_text_key(nodes: Vec<FyNode>, at: u64) -> bool {
+    let n = if nodes[at].shape == .Alias { nodes[at].target } else { at }
+    nodes[n].tag == "!!str" || nodes[n].tag == "!!merge"
+}
+
+priv fn fy_text_map(nodes: Vec<FyNode>, at: u64) -> bool {
+    for i in 0..nodes[at].kids.len() / 2 { if !fy_text_key(nodes, nodes[at].kids[i * 2]) { return false } }
+    true
+}
+
+priv fn fy_decode(mut d: FyDecoder, nodes: Vec<FyNode>, at: u64, as_text: bool) -> Option<std.json.Value> fails { Fault } {
+    fy_count(mut d)?
+    if d.level >= FY_MAX_DEPTH { fail fy_err(0, "exceeded max depth of 10000") }
+    d.level += 1
+    let got = match nodes[at].shape {
+        .Alias => fy_decode_alias(mut d, nodes, at, as_text)?
+        .Scalar => fy_decode_scalar(nodes[at], as_text)?
+        .Seq => fy_decode_seq(mut d, nodes, at, as_text)?
+        .Map => fy_decode_map(mut d, nodes, at, as_text)?
+    }
+    d.level -= 1
+    got
+}
+
+priv fn fy_decode_alias(mut d: FyDecoder, nodes: Vec<FyNode>, at: u64, as_text: bool) -> Option<std.json.Value> fails { Fault } {
+    fy_enter(mut d, nodes, at)?
+    let got = fy_decode(mut d, nodes, nodes[at].target, as_text)?
+    fy_leave(mut d)
+    got
+}
+
+priv fn fy_decode_scalar(n: FyNode, as_text: bool) -> Option<std.json.Value> fails { Fault } {
+    let v = fy_resolve(n.tag, n.value)?
+    if !as_text || v is .Str { .. } { return .Some(v) }
+    if v is .Null { .None } else { .Some(jstr(n.value)) }
+}
+
+priv fn fy_decode_seq(mut d: FyDecoder, nodes: Vec<FyNode>, at: u64, as_text: bool) -> Option<std.json.Value> fails { Fault } {
+    if as_text { fy_mismatch(mut d, nodes[at], "string"); return .None }
+    let items: Vec<std.json.Value> = []
+    for k in nodes[at].kids { if fy_decode(mut d, nodes, k, false)? is .Some(v) { items.push(v) } }
+    .Some(std.json.Value.List { items: items.items })
+}
+
+priv fn fy_decode_map(mut d: FyDecoder, nodes: Vec<FyNode>, at: u64, as_text: bool) -> Option<std.json.Value> fails { Fault } {
+    if fy_repeats(mut d, nodes, at) { return .None }
+    if as_text { fy_mismatch(mut d, nodes[at], "string"); return .None }
+    let out = FyOut { text: fy_text_map(nodes, at) }
+    let taken: Set<str> = []
+    fy_into(mut d, nodes, at, mut out, mut taken, false)?
+    .Some(fy_finish(out))
+}
+
+priv fn fy_into(mut d: FyDecoder, nodes: Vec<FyNode>, at: u64, mut out: FyOut, mut taken: Set<str>, merging: bool) fails { Fault } {
+    let merge: Option<u64> = .None
+    for i in 0..nodes[at].kids.len() / 2 {
+        let k = nodes[at].kids[i * 2]
+        let v = nodes[at].kids[i * 2 + 1]
+        if nodes[k].shape == .Scalar && nodes[k].value == "<<" && nodes[k].tag == "!!merge" { merge = .Some(v); continue }
+        let .Some(key) = fy_decode(mut d, nodes, k, out.text)? else { continue }
+        if merging && !taken.insert(fy_id(key)) { continue }
+        if key is .List { .. } || key is .Object { .. } { fail fy_err(0, "invalid map key: ${fy_go(nodes, k)?}") }
+        if fy_decode(mut d, nodes, v, false)? is .Some(value) { fy_put(mut out, key, value) }
+    }
+    let .Some(from) = merge else { return }
+    if merging { return fy_merge(mut d, nodes, from, mut out, mut taken)? }
+    for i in 0..nodes[at].kids.len() / 2 {
+        if fy_decode(mut d, nodes, nodes[at].kids[i * 2], false)? is .Some(key) { let _ = taken.insert(fy_id(key)) }
+    }
+    fy_merge(mut d, nodes, from, mut out, mut taken)?
+}
+
+priv fn fy_merge(mut d: FyDecoder, nodes: Vec<FyNode>, from: u64, mut out: FyOut, mut taken: Set<str>) fails { Fault } {
+    let parts: Vec<u64> = if nodes[from].shape == .Seq { nodes[from].kids.clone() } else { [from] }
+    for part in parts {
+        let n = if nodes[part].shape == .Alias { nodes[part].target } else { part }
+        if nodes[n].shape != .Map { fail fy_err(0, "map merge requires map or sequence of maps as the value") }
+        fy_count(mut d)?
+        if n != part {
+            fy_enter(mut d, nodes, part)?
+            fy_count(mut d)?
+        }
+        if !fy_repeats(mut d, nodes, n) { fy_into(mut d, nodes, n, mut out, mut taken, true)? }
+        if n != part { fy_leave(mut d) }
+    }
+}
+
+priv fn fy_go_scalar(n: FyNode) -> str fails { Fault } {
+    match fy_resolve(n.tag, n.value)? {
+        .Null => "interface {}(nil)"
+        .Bool { value } => if value { "true" } else { "false" }
+        .Number { value } => strip_suffix(value.text, ".0")
+        .Str { value } => go_quote(value)
+        _ => ""
+    }
+}
+
+priv fn fy_go(nodes: Vec<FyNode>, at: u64) -> str fails { Fault } {
+    if nodes[at].shape == .Alias { return fy_go(nodes, nodes[at].target)? }
+    if nodes[at].shape == .Scalar { return fy_go_scalar(nodes[at])? }
+    let kids = nodes[at].kids.clone()
+    let parts: Vec<str> = []
+    if nodes[at].shape == .Seq {
+        for k in kids { parts.push(fy_go(nodes, k)?) }
+        return "[]interface {}{${std.text.join(parts, ", ")}}"
+    }
+    for i in 0..kids.len() / 2 { parts.push("${fy_go(nodes, kids[i * 2])?}:${fy_go(nodes, kids[i * 2 + 1])?}") }
+    let text = fy_text_map(nodes, at)
+    if text { parts.sort() }
+    "map[${if text { "string" } else { "interface {}" }}]interface {}{${std.text.join(parts, ", ")}}"
+}
+
+priv fn fy_values(nodes: Vec<FyNode>, root: u64) -> std.json.Value fails { Fault } {
+    let d = FyDecoder {}
+    let out = FyOut { text: true }
+    fy_count(mut d)?
+    if nodes[root].shape == .Map {
+        let taken: Set<str> = []
+        if !fy_repeats(mut d, nodes, root) { fy_into(mut d, nodes, root, mut out, mut taken, false)? }
+    } else if nodes[root].shape == .Seq || !(fy_resolve(nodes[root].tag, nodes[root].value)? is .Null) {
+        fy_mismatch(mut d, nodes[root], "map[string]interface {}")
+    }
+    if !d.errs.is_empty() { fail plain("yaml: unmarshal errors:\n  ${std.text.join(d.errs, "\n  ")}") }
+    fy_finish(out)
+}
