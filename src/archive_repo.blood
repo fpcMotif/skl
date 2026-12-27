@@ -1,0 +1,229 @@
+namespace skl
+
+priv const AR_REPO_UNPACKED_MAX: u64 = 1073741824
+priv const AR_BIG_FILE: u64 = 1048576
+priv const AR_STEP: u64 = 262144
+
+priv struct ArTree { commit: str = "", dirs: std.Map<str, bool> = std.Map.new(), links: Vec<ArEntry> = [], has_attributes: bool = false, files: u64 = 0, bytes: u64 = 0 }
+
+priv struct ArUnpack {
+    z: std.compress.gzip.Decoder
+    s: ArStream
+    t: ArTree
+    root: str
+    git_ref: str
+    budget: u64
+    top: str = ""
+    target: str = ""
+    pos: u64 = 0
+    rest: u64 = 0
+    taken: u64 = 0
+    over: bool = false
+    big: bool = false
+    bad: str = ""
+}
+
+priv fn ar_plain_chars(s: str, extra: str) -> bool {
+    for i in 0..s.len() { if !std.text.is_ascii_alnum(s.byte(i)) && index_of(extra, s[i..i + 1]) is .None { return false } }
+    !s.is_empty()
+}
+
+priv fn ar_repo_ok(owner_repo: str) -> bool {
+    let parts = owner_repo.split("/")
+    if parts.len() != 2 { return false }
+    for p in parts { if !ar_plain_chars(p, "-_.") || p.starts_with(".") { return false } }
+    true
+}
+
+priv fn ar_ref_ok(git_ref: str) -> bool {
+    if git_ref.is_empty() { return true }
+    if git_ref == "HEAD" || git_ref.contains("..") || git_ref.contains("/.") || !ar_plain_chars(git_ref, "-_./+@") { return false }
+    for prefix in ["-", ".", "/", "refs/", "heads/", "tags/", "remotes/", "pull/"] { if git_ref.starts_with(prefix) { return false } }
+    true
+}
+
+priv fn ar_ref_agrees(git_ref: str, commit: str) -> bool {
+    let want = std.text.ascii_lower_str(git_ref)
+    if want.is_empty() || !gt_is_hex(want) { return true }
+    if want.len() == 40 { want == commit } else { !commit.starts_with(want) }
+}
+
+priv fn ar_odd(what: str) -> Fault { plain("unsupported repository tarball: $what") }
+
+priv fn ar_changes_content(attributes: str) -> bool {
+    for word in ["export-ignore", "export-subst", "filter=", "ident", "crlf", "working-tree-encoding"] { if attributes.contains(word) { return true } }
+    false
+}
+
+priv fn ar_check_name(rel: str) fails { Fault } {
+    for part in rel.split("/") {
+        if part.is_empty() || part == "." || part == ".." || std.text.eq_ignore_ascii_case(part, ".git") || part.contains("\\") || part.contains("\u{fffd}") { fail ar_odd("name $rel") }
+    }
+}
+
+priv fn ar_check_special(s: ArStream, e: ArEntry, base: str) fails { Fault } {
+    if base == ".gitmodules" { fail ar_odd("submodules") }
+    if base != ".gitattributes" { return }
+    if e.kind != '0' || ar_changes_content(std.text.from_utf8_lossy(s.data.slice(e.at, e.at + ar_span(e)?).view_of())) { fail ar_odd("attributes") }
+}
+
+priv fn ar_add_node(mut t: ArTree, s: ArStream, e: ArEntry, rel: str) fails { Fault } {
+    ar_check_name(rel)?
+    let parts = cut_last(rel, "/") ?? ("", rel.clone())
+    if !t.dirs.contains(parts.0) { fail ar_odd("parent of $rel") }
+    t.dirs.put(parts.0.clone(), true)
+    ar_check_special(s, e, parts.1)?
+    if rel == ".gitattributes" { t.has_attributes = true }
+    match e.kind {
+        '0' => {
+            t.files += 1
+            t.bytes += ar_span(e)?
+        }
+        '2' => {
+            if e.link.is_empty() || e.link.contains("\u{fffd}") { fail ar_odd("link $rel") }
+            t.links.push(ArEntry { name: rel.clone(), ..e.clone() })
+        }
+        '5' => {
+            if t.dirs.contains(rel) { fail ar_odd("directory $rel") }
+            let _ = t.dirs.put(rel.clone(), false)
+        }
+        _ => fail ar_odd("entry type of $rel")
+    }
+}
+
+priv fn ar_make_dir(p: str) needs { World } fails { Fault } { std.sys.Fs.create_dir_mode(p, 0o777) catch { e => fail fault_of("mkdir", e) } }
+
+priv fn ar_put_bytes(p: str, bytes: [u8], how: std.sys.OpenHow, mode: u32) needs { World } fails { Fault } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(p), how, mode) catch { e => fail fault_of("open", e) }
+    let wrote = try std.sys.Fs.write_all(fd, bytes)
+    let closed = try std.sys.Fs.close(move fd)
+    if wrote.is_err() || closed.is_err() { fail plain("write $p") }
+}
+
+priv fn ar_unpack_into(root: str, git_ref: str, budget: u64) -> ArUnpack needs { World } fails { Fault } {
+    ar_make_dir(root)?
+    let t = ArTree {}
+    t.dirs.put("", false)
+    ArUnpack {
+        z: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: AR_REPO_UNPACKED_MAX })
+        s: ArStream { open: true, limit: AR_REPO_UNPACKED_MAX }, t, root: root.clone(), git_ref: git_ref.clone(), budget
+    }
+}
+
+priv fn ar_take_head(mut u: ArUnpack, e: ArEntry) fails { Fault } {
+    if u.t.commit.is_empty() {
+        let commit = std.text.ascii_lower_str(e.comment)
+        if e.kind != 'g' || commit.len() != 40 || !gt_is_hex(commit) || !ar_ref_agrees(u.git_ref, commit) { fail ar_odd("commit $commit") }
+        u.t.commit = commit
+        return
+    }
+    if e.kind != '5' || index_of(e.name, "/") != .Some(e.name.len() - 1) { fail ar_odd("top directory") }
+    u.top = e.name.clone()
+}
+
+priv fn ar_take_file(mut u: ArUnpack, e: ArEntry, rel: str, whole: bool) needs { World } fails { Fault } {
+    let mode: u32 = if (e.mode & 0o111) != 0 { 0o777 } else { 0o666 }
+    let target = join(u.root, rel)
+    let len = ar_span(e)?
+    ar_put_bytes(target, u.s.data.view_of()[e.at..if whole { e.at + len } else { e.at }], .CreateNew, mode)?
+    if whole { return }
+    u.target = target
+    u.pos = e.at
+    u.rest = len
+}
+
+priv fn ar_take_entry(mut u: ArUnpack) needs { World } fails { Fault } {
+    let pos = u.pos
+    let .Some(e) = ar_next(u.s, mut pos)? else {
+        u.over = true
+        return
+    }
+    if u.top.is_empty() {
+        ar_take_head(mut u, e)?
+        u.pos = pos
+        return
+    }
+    let len = ar_span(e)?
+    let whole = len <= AR_BIG_FILE || base_name(e.name) == ".gitattributes"
+    if e.kind == '0' && whole { ar_need(u.s, e.at, len)? }
+    if !e.name.starts_with(u.top) { fail ar_odd("second top directory") }
+    let rel = strip_prefix(if e.kind == '5' { strip_suffix(e.name, "/") } else { e.name }, u.top)
+    ar_add_node(mut u.t, u.s, e, rel)?
+    u.pos = pos
+    if e.kind == '5' { ar_make_dir(join(u.root, rel))? }
+    if e.kind == '0' { ar_take_file(mut u, e, rel, whole)? }
+}
+
+priv fn ar_take_more(mut u: ArUnpack) needs { World } fails { Fault } {
+    let end = std.num.min(u.pos + u.rest, u.s.data.len())
+    ar_put_bytes(u.target, u.s.data.view_of()[u.pos..end], .Append, 0o666)?
+    u.rest -= end - u.pos
+    u.pos = end
+}
+
+priv fn ar_drain(mut u: ArUnpack) needs { World } fails { Fault } {
+    while !u.over {
+        if u.rest > 0 {
+            if u.pos >= u.s.data.len() { break }
+            ar_take_more(mut u)?
+            continue
+        }
+        if (try ar_take_entry(mut u)) is .Err(e) {
+            if e.is_code("ARCHIVE_PENDING") { break }
+            fail e
+        }
+    }
+    let done = if u.over { u.s.data.len() } else { std.num.min(u.pos, u.s.data.len()) / 512 * 512 }
+    if done == 0 { return }
+    u.s.data = u.s.data.slice(done, u.s.data.len())
+    u.pos -= std.num.min(done, u.pos)
+}
+
+priv fn ar_gunzip(mut u: ArUnpack, chunk: [u8]) needs { World } fails { Fault } {
+    let fed = u.z.push_bounded(chunk, AR_STEP, mut u.s.data) catch { e => fail ar_tar_fault(ar_gzip_text(e)) }
+    ar_drain(mut u)?
+    let more = fed.1
+    while more > 0 {
+        let step = u.z.push_bounded([], AR_STEP, mut u.s.data) catch { e => fail ar_tar_fault(ar_gzip_text(e)) }
+        more = step.1
+        ar_drain(mut u)?
+    }
+}
+
+priv fn ar_feed(mut u: ArUnpack, chunk: [u8]) -> bool needs { World } {
+    u.taken += chunk.len()
+    if u.budget > 0 && u.taken > u.budget {
+        u.big = true
+        return false
+    }
+    if (try ar_gunzip(mut u, chunk)) is .Err(e) { u.bad = e.text() }
+    u.bad.is_empty()
+}
+
+priv fn ar_hides_attributes(probe: HttpResp, t: ArTree) -> bool { if probe.status == 200 { !t.has_attributes } else { probe.status != 404 } }
+
+priv fn ar_finish(mut u: ArUnpack, probe: Option<HttpResp>) needs { World } fails { Fault } {
+    if !u.bad.is_empty() { fail plain(u.bad) }
+    u.z.finish(mut u.s.data) catch { e => fail ar_tar_fault(ar_gzip_text(e)) }
+    u.s.open = false
+    ar_drain(mut u)?
+    if !u.over || u.rest > 0 || u.top.is_empty() { fail ar_odd("truncated") }
+    for used in u.t.dirs.values_view() { if !used { fail ar_odd("empty directory") } }
+    if probe is .Some(p) { if ar_hides_attributes(p, u.t) { fail ar_odd("hidden attributes") } }
+    for l in u.t.links { make_symlink(l.link, join(u.root, l.name))? }
+    write_text_file(join(dir_name(u.root), ".skl-commit"), "${u.t.commit}\n")?
+}
+
+priv fn ar_feed_file(mut u: ArUnpack, path: str) needs { World } fails { Fault } {
+    let .Some(st) = follow_stat(path) else { fail plain("open $path") }
+    let fd = std.sys.Fs.open(path, .Read) catch { e => fail fault_of("open", e) }
+    let at: u64 = 0
+    let ok = true
+    while ok && at < st.len {
+        let part = std.sys.Fs.read_exact_at(fd, at, std.num.min(65536, st.len - at)) catch { std.sys.IoError { .. } => [] }
+        at += part.len()
+        ok = !part.is_empty() && ar_feed(mut u, part.view_of())
+    }
+    let _ = try std.sys.Fs.close(move fd)
+    if !ok { fail plain(non_empty(u.bad, "read $path")) }
+}

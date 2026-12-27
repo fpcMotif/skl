@@ -1,0 +1,150 @@
+namespace skl
+
+priv const RC_KEEP: u64 = 32
+priv const RC_BYTES: u64 = 536870912
+priv const RC_DAY_NS: i64 = 86400000000000
+priv const RC_SECOND_NS: i64 = 1000000000
+
+priv struct RepoKeep { slot: str = "", etag: str = "", commit: str = "", files: u64 = 0, bytes: u64 = 0, checked: i64 = 0, name: Option<str> = .None, known: bool = false }
+
+priv fn rc_base() -> str needs { World } {
+    let given = App.env("XDG_CACHE_HOME").trim()
+    let home = App.env("HOME")
+    if !App.env("SKL_NO_CACHE").is_empty() || (given.is_empty() && home.is_empty()) { return "" }
+    join(if given.is_empty() { join(home, ".cache") } else { given }, "skl")
+}
+
+priv fn rc_slot(owner_repo: str, git_ref: str) -> str needs { World } {
+    let base = rc_base()
+    if base.is_empty() { return "" }
+    let digest = std.crypto.sha256(std.bytes.of_str("$owner_repo ${non_empty(git_ref, "HEAD")}").view_of())
+    join(base, std.enc.hex_str(digest[0..32]))
+}
+
+priv fn rc_load(slot: str) -> RepoKeep needs { World } {
+    let none = RepoKeep { slot: slot.clone() }
+    if slot.is_empty() { return none }
+    let f = (read_opt(join(slot, "meta")) ?? "").split("\n")
+    if f.len() < 7 || f[0] != "skl 1" || (!f[2].is_empty() && (f[2].len() != 40 || !gt_is_hex(f[2]))) { return none }
+    RepoKeep {
+        slot: slot.clone(), etag: f[1].clone(), commit: f[2].clone(), files: num(f[3]), bytes: num(f[4]), checked: num(f[5]).to_i64()
+        name: if f[6].starts_with("=") { .Some(strip_prefix(f[6], "=")) } else { .None }, known: true
+    }
+}
+
+priv fn rc_save(k: RepoKeep) needs { World } fails { Fault } {
+    let name = if k.name is .Some(n) { "=$n" } else { "?" }
+    write_atomic_file(join(k.slot, "meta"), std.bytes.of_str("skl 1\n${k.etag}\n${k.commit}\n${k.files}\n${k.bytes}\n${k.checked}\n$name\n").view_of())?
+}
+
+priv fn rc_now() -> i64 needs { World } { std.sys.Clock.wall().ns }
+
+priv fn rc_open(slot: str) needs { World } fails { Fault } {
+    mkdir_all(dir_name(dir_name(slot)))?
+    let _ = try std.sys.Fs.create_dir_mode(dir_name(slot), 0o700)
+    let _ = try std.sys.Fs.create_dir_mode(slot, 0o700)
+}
+
+priv fn rc_mark_absent(slot: str) needs { World } {
+    if slot.is_empty() || (try rc_open(slot)).is_err() { return }
+    let _ = try rc_save(RepoKeep { slot: slot.clone(), checked: rc_now() })
+}
+
+priv fn rc_absent(k: RepoKeep) -> bool needs { World } { k.known && k.commit.is_empty() && rc_now() - k.checked < RC_DAY_NS }
+
+priv fn rc_window_ns() -> i64 needs { App } {
+    let given = App.env("SKL_CACHE_SECONDS").trim()
+    if given.is_empty() { 300 * RC_SECOND_NS } else { std.num.min(num(given), 86400).to_i64() * RC_SECOND_NS }
+}
+
+priv fn rc_recent(k: RepoKeep) -> bool needs { World } {
+    let now = rc_now()
+    let since = App.fresh_since()
+    let from = if since > 0 { since } else { now - rc_window_ns() }
+    !k.commit.is_empty() && k.checked >= from && k.checked <= now
+}
+
+priv fn rc_census(dir: str) -> (u64, u64) needs { std.sys.Fs } {
+    let total: (u64, u64) = (0, 0)
+    for e in list_dir(dir) {
+        let p = join(dir, e.name)
+        if e.kind == .Dir {
+            let sub = rc_census(p)
+            total = (total.0 + sub.0, total.1 + sub.1)
+            continue
+        }
+        total.0 += 1
+        if e.kind == .File { if link_stat(p) is .Some(st) { total.1 += st.len } }
+    }
+    total
+}
+
+priv fn rc_source(home: str) -> DownloadedSource { DownloadedSource { root_dir: join(home, "repo"), kind: "archive" } }
+
+priv fn rc_snapshot(k: RepoKeep) -> Option<DownloadedSource> needs { World } {
+    if k.commit.is_empty() { return .None }
+    let home = join(k.slot, k.commit)
+    if (read_opt(join(home, ".skl-commit")) ?? "").trim() != k.commit || rc_census(join(home, "repo")) != (k.files, k.bytes) { return .None }
+    .Some(rc_source(home))
+}
+
+priv fn rc_age(p: str, now: i64) -> i64 needs { std.sys.Fs } { if link_stat(p) is .Some(st) { now - st.modified.ns } else { 0 } }
+
+priv fn rc_sweep_slot(slot: str, commit: str, now: i64) needs { World } {
+    for e in list_dir(slot) {
+        if e.kind != .Dir || e.name == commit { continue }
+        let p = join(slot, e.name)
+        let mark = join(p, ".skl-commit")
+        if rc_age(if path_exists(mark) { mark } else { p }, now) > RC_DAY_NS { let _ = try remove_all(p) }
+    }
+}
+
+priv fn rc_sweep(slot: str, commit: str) needs { World } {
+    let now = rc_now()
+    rc_sweep_slot(slot, commit, now)
+    let aged: Vec<(i64, str, u64)> = []
+    for e in list_dir(dir_name(slot)) {
+        let p = join(dir_name(slot), e.name)
+        if e.kind == .Dir { aged.push((rc_age(join(p, "meta"), now), p, rc_load(p).bytes)) }
+    }
+    aged.sort_by { a, b => a.0.cmp(b.0) }
+    let held: u64 = 0
+    for i in 0..aged.len() {
+        held += aged[i].2
+        if (i >= RC_KEEP || held > RC_BYTES) && aged[i].0 > RC_DAY_NS { let _ = try remove_all(aged[i].1) }
+    }
+}
+
+priv fn rc_swap(stage: str, k: RepoKeep) needs { World } fails { Fault } {
+    let home = join(k.slot, k.commit)
+    if (try rename_path(stage, home)).is_ok() { return }
+    if rc_snapshot(k).is_some() {
+        remove_all(stage)?
+        return
+    }
+    rename_path(home, "$stage-old")?
+    rename_path(stage, home)?
+    let _ = try remove_all("$stage-old")
+}
+
+priv fn rc_adopt(stage: str, prev: RepoKeep, k: RepoKeep) -> DownloadedSource needs { World } fails { Fault } {
+    rc_swap(stage, k)?
+    if !prev.commit.is_empty() && prev.commit != k.commit { let _ = try write_text_file(join3(k.slot, prev.commit, ".skl-commit"), "${prev.commit}\n") }
+    rc_save(k)?
+    rc_sweep(k.slot, k.commit)
+    rc_source(join(k.slot, k.commit))
+}
+
+pub fn repo_is_kept(owner_repo: str, git_ref: str) -> bool needs { World } {
+    App.env("SKL_NO_TARBALL").is_empty() && !rc_load(rc_slot(owner_repo, git_ref)).commit.is_empty()
+}
+
+pub fn repo_kept_name(owner_repo: str, git_ref: str) -> Option<str> needs { World } {
+    let k = rc_load(rc_slot(owner_repo, git_ref))
+    if App.env("SKL_NO_TARBALL").is_empty() && rc_recent(k) { k.name } else { .None }
+}
+
+pub fn repo_keep_name(owner_repo: str, git_ref: str, name: str) needs { World } {
+    let k = rc_load(rc_slot(owner_repo, git_ref))
+    if !k.commit.is_empty() && !name.contains("\n") { let _ = try rc_save(RepoKeep { name: .Some(name.clone()), ..k }) }
+}

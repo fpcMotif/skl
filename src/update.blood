@@ -1,0 +1,557 @@
+namespace skl
+
+@derive(Copy, Eq)
+priv enum UpScope { Project, Global, Both }
+
+priv struct UpOpts {
+    check: bool = false
+    global: bool = false
+    project: bool = false
+    yes: bool = false
+    skills: Vec<str> = []
+    cwd: str = ""
+    errors: Vec<Fault> = []
+}
+
+priv struct UpRun {
+    opts: UpOpts = UpOpts {}
+    outdated: u64 = 0
+    success: u64 = 0
+    fail: u64 = 0
+    found: u64 = 0
+    modified: u64 = 0
+}
+
+priv struct UpStale {
+    group: u64 = 0
+    item: UpSkill = UpSkill {}
+    path: str = ""
+    hash: str = ""
+}
+
+priv fn parse_update_options(args: Vec<str>) -> UpOpts {
+    let spec: Vec<CliOpt> = [
+        CliOpt { name: "global", short: "g" }
+        CliOpt { name: "project", short: "p" }
+        CliOpt { name: "yes", short: "y" }
+        CliOpt { name: "verbose", short: "v" }
+    ]
+    let cli = parse_cli_args(args, spec)
+    UpOpts {
+        global: cli.flag("global"), project: cli.flag("project"), yes: cli.flag("yes")
+        skills: cli.positionals.filter { p => !p.is_empty() }, errors: cli.errors.clone()
+    }
+}
+
+priv fn has_project_skills(cwd: str) -> bool needs { std.sys.Fs } {
+    if path_exists(join(cwd, "skills-lock.json")) { return true }
+    let dir = join(cwd, ".agents/skills")
+    for e in list_dir(dir) { if e.kind == .Dir && path_exists(join3(dir, e.name, "SKILL.md")) { return true } }
+    false
+}
+
+priv fn up_flag_scope(o: UpOpts) -> Option<UpScope> {
+    if !o.skills.is_empty() { return .Some(if o.global { .Global } else if o.project { .Project } else { .Both }) }
+    if o.global && o.project { return .Some(.Both) }
+    if o.global { return .Some(.Global) }
+    if o.project { .Some(.Project) } else { .None }
+}
+
+priv fn up_scope(o: UpOpts) -> Option<UpScope> needs { Session } {
+    if up_flag_scope(o) is .Some(s) { return .Some(s) }
+    if o.yes || !App.stdin_tty() { return .Some(if has_project_skills(o.cwd) { .Project } else { .Global }) }
+    let options: Vec<PromptOption> = [
+        PromptOption { value: "project", label: "Project", hint: "Update skills in current directory" }
+        PromptOption { value: "global", label: "Global", hint: "Update skills in home directory" }
+        PromptOption { value: "both", label: "Both", hint: "Update all skills" }
+    ]
+    let picked = new_term(true).select(SelectOptions { message: "Update scope", options }) catch { Fault { .. } => {
+        outln("Cancelled")
+        return .None
+    } }
+    .Some(if picked == "global" { .Global } else if picked == "both" { .Both } else { .Project })
+}
+
+priv fn up_fetching(n: u64) -> str needs { App } {
+    let c = ansi()
+    if n == 0 { "" } else { "${c.dim}Fetching $n source${plural(n)}...${c.reset}\n" }
+}
+
+priv fn up_checking(source: str) -> str needs { App } {
+    let c = ansi()
+    "${clear_line()}${c.dim}Checking skills from source: $source${c.reset}\n"
+}
+
+priv fn up_dim_line(indent: str, text: str) -> str needs { App } {
+    let c = ansi()
+    "$indent${c.dim}$text${c.reset}\n"
+}
+
+priv fn up_install_source(s: UpSkipped) -> str {
+    let url = s.source_url.clone()
+    if s.source_type == "well-known" { if index_of(url, "/.well-known/") is .Some(at) { url = url[0..at].clone() } }
+    format_source_input(url, s.git_ref)
+}
+
+priv fn up_skipped_text(skipped: Vec<UpSkipped>) -> str needs { App } {
+    if skipped.is_empty() { return "" }
+    let c = ansi()
+    let names: Map<str, Vec<str>> = Map.new()
+    let reasons: Map<str, str> = Map.new()
+    for s in skipped {
+        let source = up_install_source(s)
+        names.push_entry(source.clone(), sanitize_metadata(s.name))
+        if !reasons.contains(source) { reasons.insert(source, s.reason.clone()) }
+    }
+    let text = "\n${c.dim}${skipped.len()} skill(s) cannot be checked automatically:${c.reset}\n"
+    for i in 0..names.len() {
+        text.push("  ${c.text}•${c.reset} ${std.text.join(names.values_view()[i], ", ")} ${c.dim}(${reasons.values_view()[i]})${c.reset}\n")
+        text.push("    ${c.dim}To update: ${c.text}skl add ${names.keys_view()[i]} -g -y${c.reset}\n")
+    }
+    text
+}
+
+priv fn up_new_skills_text(base: str, fresh: Vec<str>, global: bool) -> str needs { App } {
+    if fresh.is_empty() { return "" }
+    let c = ansi()
+    let names: Vec<str> = []
+    for n in fresh { names.push(sanitize_metadata(n)) }
+    let flag = if global { " -g" } else { "" }
+    let text = "  ${c.dim}${fresh.len()} new skill(s) available from this source:${c.reset} ${std.text.join(names, ", ")}\n"
+    text.push("    ${c.dim}To install: ${c.text}skl add $base --skill ${std.text.join(names, " ")}$flag${c.reset}\n")
+    text
+}
+
+priv fn up_outdated(mut run: UpRun, mut b: UpBatch, name: str, compare_url: str) needs { App } {
+    let c = ansi()
+    run.outdated += 1
+    up_say(mut b, "${c.text}↑ ${sanitize_metadata(name)} has an update${c.reset}\n")
+    if !compare_url.is_empty() { up_say(mut b, "  Repository changes: $compare_url\n") }
+}
+
+priv fn up_deleted_text(source: str, deleted: Vec<str>) -> str needs { App } {
+    let c = ansi()
+    let text = "\n${c.dim}Warning:${c.reset} The following skills from ${c.dim}${sanitize_metadata(source)}${c.reset} appear to have been deleted upstream:\n"
+    for s in deleted { text.push("  ${c.dim}•${c.reset} ${sanitize_metadata(s)}\n") }
+    text
+}
+
+priv fn up_ambiguous_text(source: str, names: Vec<str>) -> str needs { App } {
+    if names.is_empty() { return "" }
+    let c = ansi()
+    let text = "\n${c.dim}Warning:${c.reset} Multiple current paths match these skills from ${c.dim}$source${c.reset}; skipping them rather than deleting or migrating the wrong skill:\n"
+    for n in names { text.push("  ${c.dim}•${c.reset} ${sanitize_metadata(n)}\n") }
+    text
+}
+
+priv fn up_offer_removal(run: UpRun, mut b: UpBatch, source: str, deleted: Vec<str>, lock: UpLock, ctx: UpCtx) needs { Session } {
+    if deleted.is_empty() { return }
+    up_say(mut b, up_deleted_text(source, deleted))
+    if run.opts.yes || !App.stdin_tty() {
+        up_say(mut b, up_dim_line("", "Skipping deletion in non-interactive mode."))
+        return
+    }
+    up_flush(mut b, lock, ctx)
+    let agreed = new_term(true).confirm(ConfirmOptions { message: "Would you like to remove the local copies of these deleted skills?" }) catch { Fault { .. } => false }
+    if !agreed { return }
+    let c = ansi()
+    for s in deleted {
+        out("${c.dim}Removing${c.reset} ${sanitize_metadata(s)}...\n")
+        remove_skills([s.clone()], RemoveOptions { yes: true, global: ctx.global }, ctx.cwd) catch { e => out(up_dim_line("  ", "✗ ${e.format()}")) }
+    }
+}
+
+priv fn up_well_known_phase(mut run: UpRun, mut b: UpBatch, plan: UpPlan, checks: UpChecks, lock: UpLock, ctx: UpCtx) -> bool needs { Session } {
+    let changed = false
+    let reqs: Vec<SourceRequest> = []
+    let pending: Vec<(u64, UpSkill)> = []
+    for i in 0..checks.well_known.len() {
+        let base = plan.well_known.keys_view()[i].clone()
+        up_say(mut b, up_checking(base))
+        if checks.well_known[i].status == .Error {
+            up_say(mut b, up_dim_line("  ", "✗ Failed to check skills from $base"))
+            continue
+        }
+        if checks.well_known[i].status == .Changed {
+            changed = true
+            up_offer_removal(run, mut b, base, checks.well_known[i].removed, lock, ctx)
+        }
+        up_say(mut b, up_new_skills_text(base, checks.well_known[i].fresh, ctx.global))
+        let names: Vec<str> = []
+        for name in checks.well_known[i].changed {
+            if ctx.check {
+                up_outdated(mut run, mut b, name, "")
+                continue
+            }
+            for it in plan.well_known.values_view()[i] {
+                if it.name != name { continue }
+                names.push(up_source_name(it))
+                pending.push((reqs.len(), it.clone()))
+            }
+        }
+        if !names.is_empty() { reqs.push(SourceRequest { source: base, skills: names, yes: true, cwd: ctx.cwd.clone() }) }
+    }
+    if reqs.is_empty() { return changed }
+    up_flush(mut b, lock, ctx)
+    let got = up_fetch_all(reqs)
+    for r in got { if r is .Ok(f) { up_keep_temp(mut b, f) } }
+    for p in pending {
+        let job = up_selected(got[p.0], p.1)
+        job.mode = ""
+        job.well_known = reqs[p.0].source.clone()
+        if !ctx.global { if got[p.0] is .Ok(f) { job.well_known = non_empty(f.parsed.url, job.well_known) } }
+        up_queue(mut b, job)
+    }
+    changed
+}
+
+priv fn up_change_of(it: UpSkill, path: str, hash: str, commit: Option<str>) -> UpChange {
+    UpChange { name: it.name.clone(), skill_path: path.clone(), hash: hash.clone(), commit: commit.clone() }
+}
+
+priv fn up_download_item(mut run: UpRun, mut b: UpBatch, it: UpSkill, f: UpFound, on_disk: bool, ctx: UpCtx) -> bool needs { App } {
+    if !f.present {
+        up_say(mut b, up_dim_line("  ", "✗ ${sanitize_metadata(it.name)} is no longer in this download"))
+        b.fail += 1
+        return false
+    }
+    if !f.error.is_empty() {
+        up_say(mut b, up_dim_line("  ", "✗ Failed to hash ${sanitize_metadata(it.name)}: ${f.error}"))
+        b.fail += 1
+        return false
+    }
+    if f.hash == it.hash && on_disk { return true }
+    if ctx.check { up_outdated(mut run, mut b, it.name, "") }
+    else {
+        up_queue(mut b, UpJob {
+            name: it.name.clone(), skills: [f.skill.clone()], mode: it.install_mode.clone(), subagents: it.subagents.clone()
+            change: .Some(up_change_of(it, f.path, f.hash, .None))
+        })
+    }
+    false
+}
+
+priv fn up_download_phase(mut run: UpRun, mut b: UpBatch, plan: UpPlan, checks: UpChecks, ctx: UpCtx) -> u64 needs { World } {
+    let current: u64 = 0
+    for i in 0..checks.downloads.len() {
+        let url = plan.downloads.keys_view()[i].clone()
+        let items = plan.downloads.values_view()[i]
+        up_say(mut b, up_checking(url))
+        if checks.downloads[i].failed {
+            b.fail += items.len()
+            up_say(mut b, up_dim_line("  ", "✗ Failed to check skills from $url: ${checks.downloads[i].error}"))
+            continue
+        }
+        for k in 0..items.len() {
+            if up_download_item(mut run, mut b, items[k], checks.downloads[i].found[k], checks.disk.contains(items[k].name), ctx) { current += 1 }
+        }
+        up_keep_temp(mut b, checks.downloads[i].fetched)
+    }
+    current
+}
+
+priv fn up_global_stale(it: UpSkill, f: UpFound, on_disk: bool) -> bool {
+    f.present && (f.path != it.skill_path || (!f.hash.is_empty() && (f.hash != it.hash || !on_disk)))
+}
+
+priv fn up_global_groups(run: UpRun, mut b: UpBatch, plan: UpPlan, checks: UpChecks, lock: UpLock, ctx: UpCtx) -> Vec<UpStale> needs { Session } {
+    let stale: Vec<UpStale> = []
+    for i in 0..plan.groups.len() {
+        let source = plan.groups[i].source.clone()
+        up_say(mut b, up_checking(source))
+        if checks.groups[i].failed {
+            up_say(mut b, up_dim_line("  ", "✗ Failed to check skills from $source"))
+            continue
+        }
+        if !checks.groups[i].note.is_empty() { up_say(mut b, up_dim_line("  ", checks.groups[i].note)) }
+        up_say(mut b, up_ambiguous_text(source, checks.groups[i].locations.ambiguous_skills))
+        up_offer_removal(run, mut b, source, checks.groups[i].locations.deleted_skills, lock, ctx)
+        for k in 0..plan.groups[i].items.len() {
+            let it = plan.groups[i].items[k].clone()
+            if !up_global_stale(it, checks.groups[i].found[k], checks.disk.contains(it.name)) { continue }
+            stale.push(UpStale { group: i, item: it, path: checks.groups[i].found[k].path.clone(), hash: checks.groups[i].found[k].hash.clone() })
+        }
+        up_keep_temp(mut b, checks.groups[i].fetched)
+    }
+    if !plan.groups.is_empty() { up_say(mut b, clear_line()) }
+    stale
+}
+
+priv fn up_install_request(s: UpStale, lock: UpLock, ctx: UpCtx) -> Option<SourceRequest> needs { World } {
+    let entry = update_source_from_global(lock.global.get_cloned(s.item.name) ?? SkillLockEntry {})
+    entry.skill_path = s.path.clone()
+    let source = build_update_install_source(entry)
+    if source.is_empty() { return .None }
+    .Some(SourceRequest {
+        source, skills: [up_source_name(s.item)], full_depth: should_use_full_depth_for_update(entry), yes: true, cwd: ctx.cwd.clone()
+        github_host: if entry.source_type == "github" { "github.com" } else { "" }
+    })
+}
+
+priv fn up_global_installs(mut b: UpBatch, checks: UpChecks, stale: Vec<UpStale>, lock: UpLock, ctx: UpCtx) needs { World } {
+    let c = ansi()
+    up_say(mut b, "${c.text}Found ${stale.len()} global update(s)${c.reset}\n\n")
+    let reqs: Vec<SourceRequest> = []
+    let from: Vec<u64> = []
+    let wanted: Vec<UpStale> = []
+    for s in stale {
+        if up_install_request(s, lock, ctx) is .Some(req) {
+            reqs.push(req.clone())
+            from.push(s.group)
+            wanted.push(s.clone())
+            continue
+        }
+        b.fail += 1
+        up_say(mut b, up_dim_line("  ", "✗ Cannot update ${sanitize_metadata(s.item.name)}: lock file is missing sourceUrl for this generic Git source"))
+    }
+    up_flush(mut b, lock, ctx)
+    let got = up_fetch_updates(reqs, from, checks.groups)
+    for i in 0..got.len() {
+        let job = up_selected(got[i], wanted[i].item)
+        if got[i] is .Ok(f) {
+            up_keep_temp(mut b, f)
+            job.change = .Some(up_change_of(wanted[i].item, wanted[i].path, wanted[i].hash, .Some(f.commit.clone())))
+        }
+        up_queue(mut b, job)
+    }
+}
+
+priv fn up_begin(plan: UpPlan, ctx: UpCtx) -> UpChecks needs { World } {
+    let first = if plan.well_known.is_empty() && plan.downloads.is_empty() { up_git_sources(plan, ctx) } else { plan.well_known.len() }
+    out(up_fetching(first))
+    up_check_all(plan, ctx)
+}
+
+priv fn up_git_sources(plan: UpPlan, ctx: UpCtx) -> u64 {
+    if ctx.global { return plan.groups.len() }
+    let n: u64 = 0
+    for g in plan.groups { if !build_local_clone_source(g.from).is_empty() { n += 1 } }
+    n
+}
+
+priv fn up_say_git_fetching(mut b: UpBatch, plan: UpPlan, ctx: UpCtx) needs { App } {
+    if plan.well_known.is_empty() && plan.downloads.is_empty() { return }
+    up_say(mut b, up_fetching(up_git_sources(plan, ctx)))
+}
+
+priv fn up_empty_global(o: UpOpts) needs { World } {
+    if !o.skills.is_empty() { return }
+    let c = ansi()
+    out("${c.dim}No global skills tracked in lock file.${c.reset}\n${c.dim}Install skills with${c.reset} ${c.text}skl add <package> -g${c.reset}\n")
+}
+
+priv fn up_global(mut run: UpRun, ctx: UpCtx) needs { Session } fails { Fault } {
+    let file = read_skill_lock()?
+    if file.skills.is_empty() { return up_empty_global(run.opts) }
+    let plan = up_plan_global(file, ordered_skill_names(file), run.opts.skills)
+    if plan.found == 0 {
+        if run.opts.skills.is_empty() { out(up_dim_line("", "No global skills to check.")) }
+        return
+    }
+    let lock = UpLock { global: file.skills.clone() }
+    let b = UpBatch {}
+    let checks = up_begin(plan, ctx)
+    let changed = up_well_known_phase(mut run, mut b, plan, checks, lock, ctx)
+    let current = up_download_phase(mut run, mut b, plan, checks, ctx)
+    up_say_git_fetching(mut b, plan, ctx)
+    let stale = up_global_groups(run, mut b, plan, checks, lock, ctx)
+    if stale.is_empty() {
+        let quiet = !changed && current == up_count(plan.downloads) && plan.skipped.is_empty()
+        let c = ansi()
+        if quiet { up_say(mut b, "${c.text}✓ All global skills are up to date${c.reset}\n") }
+    } else if ctx.check { for s in stale { up_outdated(mut run, mut b, s.item.name, "") } }
+    else { up_global_installs(mut b, checks, stale, lock, ctx) }
+    up_say(mut b, up_skipped_text(plan.skipped))
+    up_close(mut b, lock, ctx)
+    run.success += b.success
+    run.fail += b.fail
+    run.found += plan.found
+}
+
+priv fn up_target_line(cwd: str) -> str needs { World } {
+    let names: Vec<str> = []
+    let roots: Map<str, bool> = Map.new()
+    for key in all_agent_keys() {
+        if is_universal_agent(key) { continue }
+        let root = agent_dir(key).split("/")[0].clone()
+        if !roots.contains(root) { roots.insert(root.clone(), path_exists(join(cwd, root))) }
+        if roots.get_cloned(root) ?? false { names.push(agent_display(key)) }
+    }
+    let shown: Vec<str> = if path_exists(join(cwd, ".agents")) { ["Universal"] } else { [] }
+    shown.append_cloned(names)
+    let c = ansi()
+    if shown.is_empty() { "" } else { "${c.text}Updating for: ${std.text.join(shown, ", ")}${c.reset}\n" }
+}
+
+priv fn up_legacy_text(legacy: Vec<UpLegacy>) -> str needs { World } {
+    if legacy.is_empty() { return "" }
+    let c = ansi()
+    let text = "\n${c.dim}${legacy.len()} project skill(s) cannot be updated automatically (installed before skillPath tracking):${c.reset}\n"
+    for l in legacy {
+        text.push("  ${c.text}•${c.reset} ${sanitize_metadata(l.name)}\n")
+        let source = build_local_update_source(l.from)
+        if source.is_empty() { text.push("    ${c.dim}To refresh: reinstall using the original full Git URL; this lock entry only has an ambiguous shorthand.${c.reset}\n") }
+        else { text.push("    ${c.dim}To refresh: ${c.text}skl add $source -y${c.reset}\n") }
+    }
+    text
+}
+
+priv fn up_project_item(mut run: UpRun, mut b: UpBatch, it: UpSkill, f: UpFound, check: UpCheck, on_disk: bool, ctx: UpCtx) -> bool needs { World } {
+    if !f.present { return false }
+    let commit = check.fetched.commit.clone()
+    let changed = f.path != it.skill_path || f.hash != it.hash
+    if !changed && on_disk {
+        if !commit.is_empty() && it.commit.is_empty() && !ctx.check { b.pins.push(up_change_of(it, it.skill_path, it.hash, .Some(commit))) }
+        return true
+    }
+    if ctx.check {
+        up_outdated(mut run, mut b, it.name, if changed { build_github_compare_url(check.clone_source, it.commit, commit) } else { "" })
+        return false
+    }
+    up_queue(mut b, UpJob {
+        name: it.name.clone(), skills: [f.skill.clone()], mode: it.install_mode.clone(), subagents: it.subagents.clone()
+        change: if f.hash.is_empty() { .None } else { .Some(up_change_of(it, f.path, f.hash, .Some(commit))) }
+    })
+    false
+}
+
+priv fn up_project_groups(mut run: UpRun, mut b: UpBatch, plan: UpPlan, checks: UpChecks, lock: UpLock, ctx: UpCtx) -> u64 needs { Session } {
+    let current: u64 = 0
+    for i in 0..plan.groups.len() {
+        let source = plan.groups[i].source.clone()
+        if checks.groups[i].failed {
+            b.fail += plan.groups[i].items.len()
+            up_say(mut b, up_dim_line("", if checks.groups[i].clone_source.is_empty() { "✗ Cannot update $source: skills-lock.json is missing sourceUrl for this generic Git source" } else { "✗ Failed to check for deleted skills from $source" }))
+            continue
+        }
+        up_say(mut b, up_ambiguous_text(source, checks.groups[i].locations.ambiguous_skills))
+        up_offer_removal(run, mut b, source, checks.groups[i].locations.deleted_skills, lock, ctx)
+        for k in 0..plan.groups[i].items.len() {
+            let on_disk = checks.disk.contains(plan.groups[i].items[k].name)
+            if up_project_item(mut run, mut b, plan.groups[i].items[k], checks.groups[i].found[k], checks.groups[i], on_disk, ctx) { current += 1 }
+        }
+        up_keep_temp(mut b, checks.groups[i].fetched)
+    }
+    current
+}
+
+priv fn up_empty_project(o: UpOpts) needs { World } {
+    if !o.skills.is_empty() { return }
+    let c = ansi()
+    out("${c.dim}No project skills to update.${c.reset}\n${c.dim}Install project skills with${c.reset} ${c.text}skl add <package>${c.reset}\n")
+}
+
+priv fn up_project_plan(mut run: UpRun, file: LocalLockFile, plan: UpPlan, ctx: UpCtx) -> Map<str, str> needs { Session } {
+    let c = ansi()
+    let known = up_count(plan.well_known)
+    let direct = up_count(plan.downloads)
+    let tracked = up_git_count(plan)
+    if known + direct + tracked == 0 {
+        out(up_dim_line("", "No project skills can be updated in place."))
+        out(up_legacy_text(plan.legacy))
+        return Map.new()
+    }
+    out("${up_target_line(ctx.cwd)}${c.text}Checking ${known + direct + tracked} skill(s)...${c.reset}\n\n")
+    let lock = UpLock { local: file.skills.clone() }
+    let b = UpBatch {}
+    let checks = up_begin(plan, ctx)
+    let _ = up_well_known_phase(mut run, mut b, plan, checks, lock, ctx)
+    let untouched = b.jobs.is_empty()
+    let current = up_download_phase(mut run, mut b, plan, checks, ctx)
+    up_say_git_fetching(mut b, plan, ctx)
+    current += up_project_groups(mut run, mut b, plan, checks, lock, ctx)
+    if current > 0 {
+        if current == tracked + direct && untouched { up_say(mut b, "${c.text}✓ All project skills are up to date${c.reset}\n") }
+        else { up_say(mut b, up_dim_line("", "$current project skill(s) already up to date")) }
+    }
+    up_say(mut b, up_legacy_text(plan.legacy))
+    up_close(mut b, lock, ctx)
+    run.success += b.success
+    run.fail += b.fail
+    checks.disk.clone()
+}
+
+priv fn up_modified(file: LocalLockFile, disk: Map<str, str>, o: UpOpts) -> u64 needs { World } {
+    let c = ansi()
+    let installed: Map<str, str> = Map.new()
+    for i in 0..disk.len() { installed.insert(sanitize_name(disk.keys_view()[i]), disk.values_view()[i].clone()) }
+    let names = up_sorted_names(file).filter { n => up_matches(n, o.skills) }
+    let states = std.tasks.par_map_dynamic(names, 1) { n => locked_skill_state(n, file.skills.get_cloned(n) ?? LocalLockEntry {}, o.cwd, installed.get_cloned(sanitize_name(n)) ?? "") }
+    let modified: u64 = 0
+    let text = ""
+    for i in 0..names.len() {
+        if states[i] != "modified" { continue }
+        modified += 1
+        text.push("${c.text}✎ ${sanitize_metadata(names[i])} has local changes${c.reset}\n")
+    }
+    if modified > 0 { out(text) }
+    modified
+}
+
+priv fn up_project(mut run: UpRun, ctx: UpCtx) needs { Session } fails { Fault } {
+    let file = read_local_lock(ctx.cwd)?
+    let plan = up_plan_project(file, run.opts.skills)
+    let disk: Map<str, str> = Map.new()
+    if plan.found == 0 { up_empty_project(run.opts) } else {
+        run.found += plan.found
+        disk = up_project_plan(mut run, file, plan, ctx)
+    }
+    if !ctx.check || file.skills.is_empty() { return }
+    if disk.is_empty() { disk = up_disk(false, ctx.cwd) }
+    run.modified = up_modified(file, disk, run.opts)
+}
+
+priv fn up_heading(run: UpRun) -> str needs { App } {
+    let c = ansi()
+    if run.opts.skills.is_empty() || run.opts.check { return "${c.text}Checking for skill updates...${c.reset}\n\n" }
+    "${c.text}Updating ${std.text.join(run.opts.skills, ", ")}...${c.reset}\n\n"
+}
+
+priv fn up_summary(run: UpRun) -> str needs { App } {
+    let c = ansi()
+    let s = ""
+    if !run.opts.skills.is_empty() && run.found == 0 { s.push("${c.dim}No installed skills found matching: ${std.text.join(run.opts.skills, ", ")}${c.reset}\n") }
+    s.push("\n")
+    if run.success > 0 { s.push("${c.text}✓ Updated ${run.success} skill(s)${c.reset}\n") }
+    if run.fail > 0 { s.push("${c.dim}Failed to update ${run.fail} skill(s)${c.reset}\n") }
+    if run.outdated > 0 { s.push("${c.text}${run.outdated} skill(s) can be updated; run ${c.bold}skl update${c.reset}${c.text} to install${c.reset}\n") }
+    if run.modified > 0 { s.push("${c.text}${run.modified} skill(s) differ from skills-lock.json; run ${c.bold}skl install --force${c.reset}${c.text} to restore them${c.reset}\n") }
+    s.push("\n")
+    s
+}
+
+priv fn up_scopes(mut run: UpRun, scope: UpScope) needs { Session } fails { Fault } {
+    let c = ansi()
+    let both = scope == .Both && run.opts.skills.is_empty()
+    App.set_fresh_since(std.sys.Clock.wall().ns)
+    let ctx = UpCtx { global: true, check: run.opts.check, cwd: run.opts.cwd.clone() }
+    if scope != .Project {
+        if both { out("${c.bold}Global Skills${c.reset}\n") }
+        up_global(mut run, ctx)?
+        if both { out("\n") }
+    }
+    if scope == .Global { return }
+    if both { out("${c.bold}Project Skills${c.reset}\n") }
+    ctx.global = false
+    up_project(mut run, ctx)?
+}
+
+pub fn run_update(args: Vec<str>, mode: UpdateMode, cwd: str) -> u8 needs { Session } {
+    let _ = refresh_colors(args)
+    let run = UpRun { opts: parse_update_options(args) }
+    if !run.opts.errors.is_empty() {
+        for e in run.opts.errors { errln(e.format()) }
+        return 1
+    }
+    run.opts.cwd = non_empty(cwd, App.cwd())
+    run.opts.check = mode == .Check
+    if run.opts.check { run.opts.yes = true }
+    let .Some(scope) = up_scope(run.opts) else { return 0 }
+    out(up_heading(run))
+    up_scopes(mut run, scope) catch { e => {
+        errln("Error: ${e.format()}")
+        return 1
+    } }
+    out(up_summary(run))
+    if run.fail + run.outdated + run.modified > 0 { 1 } else { 0 }
+}

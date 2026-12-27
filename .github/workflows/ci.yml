@@ -5,8 +5,13 @@ on:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+
+permissions:
+  contents: read
+
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  BLOOD_VERSION: "0.0.21"
 
 jobs:
   build-and-test:
@@ -14,31 +19,29 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest]
       fail-fast: false
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: 'go.mod'
-          cache: true
+      - name: Install Blood
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh" -o "$RUNNER_TEMP/install-blood.sh"
+          sh "$RUNNER_TEMP/install-blood.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - name: Install dependencies
-        run: go mod download
+      - name: Check
+        run: blood check
 
       - name: Run unit tests
-        run: go test -v ./...
+        run: blood test
 
       - name: Build native binary
         run: |
-          if [ "${{ matrix.os }}" = "windows-latest" ]; then
-            CGO_ENABLED=0 go build -v -o skl.exe
-          else
-            CGO_ENABLED=0 go build -v -o skl
-          fi
-        shell: bash
-
+          mkdir -p build
+          blood build skl.main -o build/skl
+          ./build/skl --version

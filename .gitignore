@@ -1,19 +1,8 @@
-# Go binaries and archives
-*.exe
-*.exe~
-*.dll
-*.so
-*.dylib
-*.test
-*.out
-skills-go
-/skl
+.blood/
+build/
 
-# Local log files and coverage
 *.log
-coverage.out
 
-# OS specific files
 .DS_Store
 .DS_Store?
 ._*

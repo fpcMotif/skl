@@ -1,0 +1,67 @@
+namespace skl
+
+priv fn fake_send(routes: Vec<(str, HttpResp)>, reqs: Vec<HttpReq>) -> Vec<HttpResp> {
+    let got: Vec<HttpResp> = []
+    for r in reqs {
+        let hit = HttpResp { status: 404, final_url: r.url.clone(), body: std.bytes.of_str("not found") }
+        for route in routes { if route.0 == r.url { hit = route.1.clone() } }
+        if hit.final_url.is_empty() { hit.final_url = r.url.clone() }
+        got.push(hit)
+    }
+    got
+}
+
+pub layer Http.Fake(move routes: Vec<(str, HttpResp)>): Http needs { std.sys.Fs } {
+    fn send(reqs: Vec<HttpReq>) -> Vec<HttpResp> { fake_send(routes, reqs) }
+    fn stream(reqs: Vec<HttpReq>, sink: [u8] -> bool) -> Vec<HttpResp> { fake_stream(reqs, fake_send(routes, reqs), sink) }
+}
+
+pub fn fake_stream(reqs: Vec<HttpReq>, move got: Vec<HttpResp>, sink: [u8] -> bool) -> Vec<HttpResp> needs { std.sys.Fs } {
+    if got[0].ok() {
+        let at: u64 = 0
+        while at < got[0].body.len() {
+            let end = std.num.min(at + 100, got[0].body.len())
+            if !sink(got[0].body.view_of()[at..end]) { return all_failed(reqs, "stopped") }
+            at = end
+        }
+    }
+    for i in 0..reqs.len() { if !reqs[i].save_to.is_empty() { let _ = try write_file(reqs[i].save_to, got[i].body.view_of(), 420) } }
+    got
+}
+
+pub fn page(status: u64, body: str) -> HttpResp { HttpResp { status, body: std.bytes.of_str(body) } }
+
+pub fn test_boot(root: str, extra: Vec<(str, str)>) -> Boot {
+    let vars: Vec<(str, str)> = [("HOME", "$root/home"), ("TMPDIR", "$root/tmp"), ("PATH", "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin")]
+    for v in extra { vars.push(v.clone()) }
+    Boot { vars, args: [], cwd: "$root/work" }
+}
+
+pub fn test_root(name: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let raw = std.sys.Random.bytes(6) catch { std.os.Errno { .. } => [] }
+    let root = join(eval_symlinks(base) ?? "/tmp", "skl-test-$name-${std.text.to_hex(raw)}")
+    for dir in ["home", "tmp", "work"] { let _ = try mkdir_all("$root/$dir") }
+    root
+}
+
+test "testkit wires a hermetic world" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("kit")
+        provide { App.Live(test_boot(root, [("CI", "1")])), Http.Fake([("https://x.test/a", page(200, "hi"))]) } {
+            assert http_get("https://x.test/a", [], 1000, 0).text() == "hi"
+            assert http_get("https://x.test/b", [], 1000, 0).status == 404
+            write_text_file(join(App.cwd(), "f.txt"), "one")?
+            assert read_text(join(root, "work/f.txt"))? == "one"
+            let d = mkdtemp("skills-")?
+            assert is_dir(d) && d.starts_with("$root/tmp/skills-")
+            let r = run_proc(ProcReq { program: "sh", args: ["-c", "printf %s \"$$CI-$$X\"; pwd >&2; exit 3"], cwd: d.clone(), env: [("X", "y")] })
+            assert r.code == 3 && r.text() == "1-y"
+            make_symlink("work", join(root, "ln"))?
+            assert is_symlink(join(root, "ln")) && is_dir(join(root, "ln"))
+            remove_all(d)?
+            assert !path_exists(d)
+        }
+        remove_all(root)?
+    }
+}

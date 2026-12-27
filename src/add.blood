@@ -1,0 +1,496 @@
+namespace skl
+
+priv struct AdRun { json: bool = false, to: Sink = .Stdout, results: Vec<std.json.Value> = [], tip_shown: bool = false }
+
+@derive(Copy)
+priv struct AdStop { code: u8 = 0 }
+
+priv struct AdJob {
+    opts: AddOptions = AddOptions {}
+    source: str = ""
+    parsed: ParsedSource = ParsedSource {}
+    explicit: Vec<str> = []
+    agents_named: bool = false
+    scope_named: bool = false
+    term: Term = Term {}
+    cwd: str = ""
+}
+
+pub fn rename_skill(skill: Skill, name: str) -> Skill {
+    let s = skill.clone()
+    if name == skill.name { return s }
+    let source_name = non_empty(skill.renamed_from, skill.name)
+    s.name = name.clone()
+    s.renamed_from = if name == source_name { "" } else { source_name }
+    s
+}
+
+pub fn rename_fetched_skill(skill: FetchedSkill, name: str) -> FetchedSkill {
+    let s = skill.clone()
+    s.skill = rename_skill(skill.skill, name)
+    if !s.install_name.is_empty() { s.install_name = name.clone() }
+    s
+}
+
+pub fn source_skill_hash(skill: Skill) -> str needs { World } fails { Fault } {
+    if skill.renamed_from.is_empty() { return skill_folder_hash(skill.path)? }
+    let files = collect_skill_folder_files(skill.path)?
+    for f in mut files {
+        if f.path == "SKILL.md" { f.content = std.bytes.of_str(set_frontmatter_name(std.text.from_utf8_lossy(f.content), skill.name)) }
+    }
+    hash_skill_files(files)
+}
+
+pub fn filter_fetched_by_names(skills: Vec<FetchedSkill>, names: Vec<str>) -> Vec<FetchedSkill> { filter_fetched_skills(skills, names) }
+
+priv fn ad_with_universal(base: Vec<str>) -> Vec<str> {
+    let agents = base.clone()
+    for u in universal_agents() { if reads_canonical_globally(u) && !agents.contains(u) { agents.push(u.clone()) } }
+    agents
+}
+
+pub fn non_interactive_target_agents(cwd: str) -> Vec<str> needs { World } {
+    if agent_type_for(detect_agent()) is .Some(host) { return ad_with_universal([host.clone()]) }
+    let installed = detect_installed_agents(cwd)
+    if installed.contains("eve") { return ["eve"] }
+    if installed.is_empty() { all_agent_keys() } else { ad_with_universal(installed) }
+}
+
+pub fn download_skill_path(root_dir: str, skill_dir: str) -> str {
+    let rel = rel_path(root_dir, skill_dir) ?? "."
+    if rel == "." { "SKILL.md" } else { "$rel/SKILL.md" }
+}
+
+priv fn ad_staged_hash(skill: Skill, staged: str) -> str needs { World } fails { Fault } {
+    copy_skill_directory(skill.path, staged, "", false)?
+    if !skill.renamed_from.is_empty() { set_installed_skill_name(staged, skill.name)? }
+    skill_folder_hash(staged)?
+}
+
+pub fn staged_copy_hash_for_skill(skill: Skill) -> str needs { World } fails { Fault } {
+    let tmp = mkdtemp("skills-hash-")?
+    let hashed = try ad_staged_hash(skill, join(tmp, "skill"))
+    let _ = try remove_all(tmp)
+    match hashed {
+        .Ok(h) => h.clone()
+        .Err(e) => fail e.clone()
+    }
+}
+
+pub fn warn_rate_limit_fallback(reason: str) needs { World } {
+    if reason != "rate-limited" { return }
+    let c = ansi()
+    let to: Sink = if parse_add_cli_options(App.args()).options.json { .Stderr } else { .Stdout }
+    emit(to, "${c.yellow}GitHub API rate limit reached, falling back to git clone (slower)${c.reset}\n")
+    if github_token().is_empty() { emit(to, "${c.dim}Tip: run `gh auth login` or set GITHUB_TOKEN to use the fast path.${c.reset}\n") }
+}
+
+priv fn ad_finish(run: AdRun, code: u8, msg: str) -> u8 needs { std.sys.Stdio } {
+    if !run.json { return code }
+    if !msg.is_empty() { errln(msg) }
+    let entries = run.results.clone()
+    if code != 0 && entries.is_empty() { entries.push(ad_json_other("", "failed", "", non_empty(msg, "Installation failed"))) }
+    out(ad_json_text(entries))
+    code
+}
+
+priv fn ad_refuse(run: AdRun, f: Fault) -> AdStop needs { std.sys.Stdio } {
+    errln(f.format())
+    AdStop { code: ad_finish(run, 1, f.text()) }
+}
+
+priv fn ad_cancelled(run: AdRun, f: Fault) -> AdStop needs { std.sys.Stdio } {
+    emit(run.to, "Installation cancelled\n")
+    if f.is_code("PROMPT_REQUIRES_TTY") { return ad_refuse(run, f) }
+    AdStop { code: ad_finish(run, 0, "") }
+}
+
+priv fn ad_show_tip(mut run: AdRun) needs { std.sys.Stdio } {
+    if run.tip_shown { return }
+    run.tip_shown = true
+    emit(run.to, "Tip: use the --yes (-y) and --global (-g) flags to install without prompts.\n")
+}
+
+priv fn ad_failed(run: AdRun, f: Fault, msg: str) -> AdStop needs { std.sys.Stdio } {
+    emit(run.to, "Installation failed\n")
+    AdStop { code: ad_finish(run, 1, msg) }
+}
+
+priv fn ad_effective(opts: AddOptions, host: str) -> AddOptions {
+    let o = opts.clone()
+    if o.all {
+        o.skill = ["*"]
+        o.agent = ["*"]
+        o.yes = true
+    }
+    if host.is_empty() { return o }
+    o.yes = true
+    if o.agent.is_empty() { if agent_type_for(host) is .Some(key) { o.agent = ad_with_universal([key.clone()]) } }
+    o
+}
+
+priv fn ad_check_usage(run: AdRun, parsed: ParsedAdd) needs { std.sys.Stdio } fails { AdStop } {
+    if !parsed.errors.is_empty() {
+        for e in parsed.errors { errln(e.format()) }
+        fail AdStop { code: ad_finish(run, 1, parsed.errors[0].text()) }
+    }
+    if parsed.sources.is_empty() {
+        err("ERROR Missing required argument: source\n\n  Usage:\n    skl add <source> [options]\n\n  Example:\n    skl add vercel-labs/agent-skills\n")
+        fail AdStop { code: ad_finish(run, 1, "Missing required argument: source") }
+    }
+    if parsed.sources.len() > 1 { fail ad_refuse(run, err_multiple_sources(parsed.sources)) }
+}
+
+priv fn ad_start(mut run: AdRun, parsed: ParsedAdd, scope_named: bool) -> AdJob needs { Session } fails { AdStop } {
+    ad_check_usage(run, parsed)?
+    let host = detect_agent()
+    let opts = ad_effective(parsed.options, host)
+    if run.json && !opts.yes { fail AdStop { code: ad_finish(run, 1, "The --json flag requires --yes (or --all) to run non-interactively.") } }
+    if run.json && opts.list { fail AdStop { code: ad_finish(run, 1, "The --json flag cannot be combined with --list.") } }
+    let interactive = is_interactive()
+    if !host.is_empty() { emit(run.to, "$host Agent detected, installing non-interactively\n") } else if !interactive { ad_show_tip(mut run) }
+    if !opts.agent.contains("*") {
+        let invalid = opts.agent.filter { a => !is_agent(a) }
+        if !invalid.is_empty() { fail ad_refuse(run, err_invalid_agents(invalid, sorted_agent_keys())) }
+    }
+    let named: Vec<str> = if parsed.options.agent.contains("*") { [] } else { parsed.options.agent.clone() }
+    AdJob { opts, source: parsed.sources[0].clone(), agents_named: !named.is_empty(), explicit: named, scope_named, term: new_term(interactive), cwd: install_cwd("") }
+}
+
+priv fn ad_locate(run: AdRun, mut job: AdJob) needs { World } fails { AdStop } {
+    let parsed = parse_source(job.source, "", job.cwd) catch { e => {
+        errln(e.format())
+        fail ad_failed(run, e, e.text())
+    } }
+    emit(run.to, "${ad_source_line(parsed)}\n")
+    if parsed.kind == "well-known" && run.json { fail AdStop { code: ad_finish(run, 1, "--json is not yet supported for well-known skill sources.") } }
+    if !parsed.skill_filter.is_empty() && !job.opts.skill.contains(parsed.skill_filter) { job.opts.skill.push(parsed.skill_filter.clone()) }
+    if parsed.kind == "local" && !path_exists(parsed.local_path) { fail ad_refuse(run, err_local_path_not_found(parsed.local_path)) }
+    job.parsed = parsed
+}
+
+priv struct AdFetched { source: Result<FetchedSource, Fault>, full_name: str = "" }
+
+priv fn ad_lookup_repo(parsed: ParsedSource) -> str {
+    if parsed.kind != "github" { return "" }
+    let slug = owner_repo_of(parsed)
+    let .Some((owner, repo)) = cut(slug, "/") else { return "" }
+    if owner.is_empty() || repo.is_empty() || repo.contains("/") { "" } else { slug }
+}
+
+priv fn ad_fetch_both(req: SourceRequest, slug: str) -> AdFetched needs { World } {
+    if slug.is_empty() { return AdFetched { source: try fetch_source(req) } }
+    let git_ref = if req.parsed is .Some(p) { p.git_ref.clone() } else { "" }
+    if repo_kept_name(slug, git_ref) is .Some(full_name) { return AdFetched { source: try fetch_source(req), full_name } }
+    scope {
+        let looked = fork { github_repo_metadata(slug) }
+        let source = try fetch_source(req)
+        let repo = std.tasks.Task.join_ok(move looked)
+        let full_name = if repo is .Some(r) { r.full_name.clone() } else { "" }
+        repo_keep_name(slug, git_ref, full_name)
+        AdFetched { source, full_name }
+    }
+}
+
+priv fn ad_fetch(mut run: AdRun, job: AdJob) -> AdFetched needs { World } fails { AdStop } {
+    let named = !job.opts.skill.is_empty() && !job.opts.skill.contains("*")
+    let got = ad_fetch_both(SourceRequest {
+        source: job.source.clone(), parsed: .Some(job.parsed.clone()), skills: job.opts.skill.clone(), full_depth: job.opts.full_depth
+        include_internal: named, yes: job.opts.yes, cwd: job.cwd.clone(), defer_well_known_load: true, warn_blob_fallback: true
+    }, ad_lookup_repo(job.parsed))
+    let .Err(e) = got.source else { return got }
+    let msg = e.text()
+    for code in ["UNSUPPORTED_GIT_TRANSPORT", "GIT_CLONE_TIMEOUT", "GIT_AUTH_FAILED", "GIT_SAML_SSO_BLOCKED", "GIT_CLONE_FAILED"] {
+        if !e.is_code(code) { continue }
+        errln("Failed to clone repository")
+        msg = "Failed to clone repository\n$msg"
+    }
+    errln(e.format())
+    ad_show_tip(mut run)
+    fail ad_failed(run, e, msg)
+}
+
+priv fn ad_follow_move(run: AdRun, mut src: FetchedSource, mut parsed: ParsedSource, full_name: str) needs { std.sys.Stdio } {
+    if full_name.is_empty() { return }
+    let moved = with_canonical_github_repo(parsed, full_name)
+    if moved.url == parsed.url { return }
+    let from = owner_repo_of(parsed)
+    let to = owner_repo_of(moved)
+    if !from.is_empty() && !to.is_empty() && !std.text.eq_ignore_ascii_case(from, to) { emit(run.to, "$from has moved to $to\n") }
+    src.source = lock_source(moved.url, to)
+    src.source_url = moved.url.clone()
+    src.parsed = moved.clone()
+    parsed = moved
+}
+
+priv fn ad_named_skills(mut run: AdRun, skills: Vec<FetchedSkill>, wanted: Vec<str>) -> Vec<FetchedSkill> needs { std.sys.Stdio } fails { AdStop } {
+    let selected = filter_fetched_by_names(skills, wanted)
+    if run.json {
+        for w in wanted {
+            if filter_fetched_by_names(skills, [w.clone()]).is_empty() { run.results.push(ad_json_other(w, "skipped", "No matching skill found in source", "")) }
+        }
+    }
+    if selected.is_empty() { fail ad_refuse(run, err_no_matching_skills(wanted, ad_names(skills))) }
+    emit(run.to, "Selected ${selected.len()} skill${plural(selected.len())}: ${std.text.join(ad_names(selected), ", ")}\n")
+    selected
+}
+
+priv fn ad_choose_skills(mut run: AdRun, job: AdJob, src: FetchedSource) -> Vec<FetchedSkill> needs { Session } fails { AdStop } {
+    if job.opts.skill.contains("*") { return src.skills.clone() }
+    if !job.opts.skill.is_empty() { return ad_named_skills(mut run, src.skills, job.opts.skill)? }
+    if src.skills.len() == 1 || job.opts.yes { return src.skills.clone() }
+    ad_ask_skills(job.term, src.skills, src.source_type == "well-known", is_skills_sh_pack_url(job.parsed.url)) catch { e => fail ad_cancelled(run, e) }
+}
+
+priv fn ad_choose_eve(run: AdRun, mut job: AdJob, names: Vec<str>) -> Vec<str> needs { Session } fails { AdStop } {
+    if job.opts.yes { return ["eve"] }
+    let question = "Detected an eve project. Install ${ad_short_list(names, 3)} for your eve agent to use?"
+    let accepted = job.term.confirm(ConfirmOptions { message: question }) catch { e => fail ad_cancelled(run, e) }
+    let agents: Vec<str> = if accepted { ["eve"] } else { ad_ask_agents(job.term, job.opts.global) catch { e => fail ad_cancelled(run, e) } }
+    job.explicit.append_cloned(agents)
+    agents
+}
+
+priv fn ad_choose_undetected(run: AdRun, mut job: AdJob) -> Vec<str> needs { Session } fails { AdStop } {
+    if !run.json { ad_suggest_agy(run.to, job.term, job.opts.yes) }
+    if job.opts.yes {
+        emit(run.to, "Installing to all agents\n")
+        return all_agent_keys()
+    }
+    emit(run.to, "Select agents to install skills to\n")
+    let agents = ad_ask_any_agents(job.term) catch { e => fail ad_cancelled(run, e) }
+    job.explicit.append_cloned(agents)
+    agents
+}
+
+priv fn ad_choose_agents(run: AdRun, mut job: AdJob, names: Vec<str>) -> Vec<str> needs { Session } fails { AdStop } {
+    if job.opts.agent.contains("*") {
+        let agents = all_agent_keys()
+        emit(run.to, "Installing to all ${agents.len()} agents\n")
+        return agents
+    }
+    if !job.opts.agent.is_empty() { return job.opts.agent.clone() }
+    let installed = detect_installed_agents(job.cwd)
+    if installed.contains("eve") { return ad_choose_eve(run, mut job, names)? }
+    if installed.is_empty() { return ad_choose_undetected(run, mut job)? }
+    if installed.len() == 1 || job.opts.yes {
+        emit(run.to, "Installing to: ${std.text.join(ad_labels(installed), ", ")}\n")
+        return ad_with_universal(installed)
+    }
+    let agents = ad_ask_agents(job.term, job.opts.global) catch { e => fail ad_cancelled(run, e) }
+    job.explicit.append_cloned(agents)
+    agents
+}
+
+priv fn ad_choose_subagents(run: AdRun, job: AdJob) -> Vec<str> needs { Session } fails { AdStop } {
+    if !job.opts.subagent.is_empty() {
+        let named: Vec<str> = []
+        for s in job.opts.subagent { named.push(if s == "root" || s == "." { "" } else { s.clone() }) }
+        return named
+    }
+    if job.opts.yes { return [""] }
+    let available = eve_subagents(job.cwd)
+    if available.is_empty() { return [""] }
+    ad_ask_subagents(job.term, available) catch { e => fail ad_cancelled(run, e) }
+}
+
+priv fn ad_choose_global(run: AdRun, job: AdJob, agents: Vec<str>) -> bool needs { Session } fails { AdStop } {
+    if job.scope_named || job.opts.yes || ad_scoped_agents(agents, true).is_empty() { return job.opts.global }
+    ad_ask_global(job.term) catch { e => fail ad_cancelled(run, e) }
+}
+
+priv fn ad_choose_mode(run: AdRun, job: AdJob, usual: InstallMode) -> InstallMode needs { Session } fails { AdStop } {
+    if job.opts.copy { return .Copy }
+    if job.opts.yes || usual != .Symlink { return usual }
+    let copy = ad_ask_copy(job.term) catch { e => fail ad_cancelled(run, e) }
+    if copy { .Copy } else { usual }
+}
+
+priv struct AdPointers { repo: str = "", units: Vec<u64> = [], skills: Vec<str> = [] }
+
+priv fn ad_pointer_groups(units: Vec<AdUnit>) -> Vec<AdPointers> {
+    let groups: Vec<AdPointers> = []
+    let known: Map<str, u64> = Map.new()
+    for i in 0..units.len() {
+        let .Some(pin) = units[i].skill.pack_pointer else { continue }
+        let at = known.ensure(std.text.lower(pin.repo), 0)
+        if at == groups.len() { groups.push(AdPointers { repo: pin.repo.clone() }) }
+        groups[at].units.push(i)
+        groups[at].skills.push(pin.skill.clone())
+    }
+    groups
+}
+
+priv fn ad_pointer_match(skills: Vec<FetchedSkill>, want: str) -> Option<u64> {
+    for c in 0..skills.len() {
+        if ad_pointer_name(skills[c].skill.name) == want || ad_pointer_name(base_name(skills[c].skill.path)) == want { return .Some(c) }
+    }
+    .None
+}
+
+priv fn ad_fetch_pointer(g: AdPointers, cwd: str) -> Option<FetchedSource> needs { World } {
+    (try fetch_source(SourceRequest { source: g.repo.clone(), skills: g.skills.clone(), yes: true, cwd: cwd.clone() })).ok()
+}
+
+priv fn ad_apply_pointers(to: Sink, mut units: Vec<AdUnit>, g: AdPointers, src: u64, skills: Vec<FetchedSkill>) needs { World } {
+    let picks: Vec<(u64, u64)> = []
+    for i in g.units {
+        let .Some(pin) = units[i].skill.pack_pointer else { continue }
+        if ad_pointer_match(skills, ad_pointer_name(pin.skill)) is .Some(c) { picks.push((i, c)) }
+    }
+    let hashes = std.tasks.par_map_dynamic(picks, 1, { (p: (u64, u64)) -> str => skill_tree_hash(skills[p.1].skill.path) ?? "" })
+    for k in 0..picks.len() {
+        let (i, c) = picks[k]
+        let pinned = if units[i].skill.pack_pointer is .Some(pin) { pin.tree_hash.clone() } else { "" }
+        let name = ad_name(skills[c].skill)
+        if hashes[k].is_empty() || hashes[k] != pinned {
+            emit(to, "  $name changed in ${g.repo} since this pack pinned it; using the pack's copy\n")
+            continue
+        }
+        units[i].src = src
+        units[i].skill = skills[c].clone()
+        emit(to, "✓ $name from ${g.repo}\n")
+    }
+}
+
+priv fn ad_resolve_pointers(to: Sink, mut units: Vec<AdUnit>, mut sources: Vec<FetchedSource>, cwd: str) needs { World } {
+    let groups = ad_pointer_groups(units)
+    let fetched = std.tasks.par_map_dynamic(groups, 1, { (g: AdPointers) -> Option<FetchedSource> => ad_fetch_pointer(g, cwd) })
+    for k in 0..groups.len() {
+        let .Some(f) = fetched[k] else { continue }
+        ad_apply_pointers(to, mut units, groups[k], sources.len(), f.skills)
+        sources.push(f.clone())
+    }
+}
+
+priv struct AdLoaded { skill: FetchedSkill = FetchedSkill {}, fault: Option<Fault> = .None }
+
+priv fn ad_load_skill(skill: FetchedSkill) -> AdLoaded needs { World } {
+    let s = skill.clone()
+    let got = try load_well_known(mut s)
+    AdLoaded { skill: s, fault: if got is .Err(e) { .Some(e.clone()) } else { .None } }
+}
+
+priv fn ad_load_units(mut run: AdRun, mut units: Vec<AdUnit>, sources: Vec<FetchedSource>) needs { World } fails { AdStop } {
+    let waiting: Vec<u64> = []
+    for i in 0..units.len() { if sources[units[i].src].source_type == "well-known" && units[i].skill.pending.is_some() { waiting.push(i) } }
+    let loaded = std.tasks.par_map_dynamic(waiting, 1, { (i: u64) -> AdLoaded => ad_load_skill(units[i].skill) })
+    for k in 0..waiting.len() {
+        if loaded[k].fault is .Some(e) {
+            errln(e.format())
+            ad_show_tip(mut run)
+            fail ad_failed(run, e, e.text())
+        }
+        units[waiting[k]].skill = loaded[k].skill.clone()
+    }
+}
+
+priv fn ad_make_plan(mut run: AdRun, mut job: AdJob, mut units: Vec<AdUnit>, mut sources: Vec<FetchedSource>) -> AdPlan needs { Session } fails { AdStop } {
+    let names: Vec<str> = []
+    for u in units { names.push(ad_name(u.skill.skill)) }
+    let agents = ad_choose_agents(run, mut job, names)?
+    if !job.opts.subagent.is_empty() {
+        job.explicit.push("eve")
+        if !agents.contains("eve") { agents.push("eve") }
+    }
+    let subagents: Vec<str> = if agents.contains("eve") { ad_choose_subagents(run, job)? } else { [""] }
+    let global = ad_choose_global(run, job, agents)?
+    agents = skip_agents_without_global_dir(agents, global, job.agents_named, run.to)
+    let targets = build_install_targets(agents, [if s.is_empty() { "root" } else { s.clone() } for s in subagents])
+    if !global { if (try read_local_lock(job.cwd)) is .Err(e) { fail ad_refuse(run, e) } }
+    let usual = default_install_mode(targets)
+    let mode = ad_choose_mode(run, job, usual)?
+    if sources[0].source_type == "well-known" {
+        if job.opts.rename.is_empty() { ad_resolve_pointers(run.to, mut units, mut sources, job.cwd) }
+        ad_load_units(mut run, mut units, sources)?
+    }
+    ad_number_units(mut units)
+    let named_subagents = agents.contains("eve") && (subagents.len() > 1 || (subagents.len() == 1 && !subagents[0].is_empty()))
+    let canonical_base = canonical_skills_dir(global, job.cwd)
+    let plan = AdPlan {
+        units: units.clone()
+        bases: ad_target_bases(targets, global, job.cwd, canonical_base)
+        targets, agents, canonical_base, global, mode
+        locked_copy: mode == .Copy && (job.opts.copy || usual == .Symlink)
+        explicit: job.explicit.clone()
+        cwd: job.cwd.clone()
+        subagents: if named_subagents { subagents } else { [] }
+        verbose: job.opts.verbose
+    }
+    ad_find_conflicts(mut plan)
+    plan
+}
+
+priv fn ad_report(mut run: AdRun, plan: AdPlan, sources: Vec<FetchedSource>) -> u8 needs { World } {
+    let results = ad_execute(plan)
+    let recorded = ad_record_locks(plan, sources, results, run.json)
+    for line in recorded.failures { errln(line) }
+    let failures = ad_failure_lines(plan, results)
+    let code: u8 = if recorded.failures.is_empty() && failures.is_empty() { 0 } else { 1 }
+    if run.json {
+        run.results.append_cloned(ad_json_entries(plan, sources, results, recorded.hashes))
+        for r in run.results { if json_str(r, "status") == "skipped" { code = 1 } }
+        out(ad_json_text(run.results))
+        return code
+    }
+    emit(run.to, ad_results_text(plan, results))
+    if !failures.is_empty() {
+        let s = "\nFailed to install ${failures.len()}\n"
+        for line in failures { s.push("  ✗ $line\n") }
+        err(s)
+    }
+    err(ad_conflict_warnings(plan))
+    emit(run.to, "\nDone!  Review skills before use; they run with full agent permissions.\n")
+    code
+}
+
+priv fn ad_install(mut run: AdRun, mut job: AdJob, mut sources: Vec<FetchedSource>, full_name: str) -> u8 needs { Session } fails { AdStop } {
+    if is_notion_source(job.source) || !parse_notion_skill_url(job.source).is_empty() { job.opts.skill = ["*"] }
+    let found = sources[0].skills.len()
+    if found == 0 { fail ad_refuse(run, err_no_valid_skills()) }
+    emit(run.to, "Found $found skill${plural(found)}\n")
+    ad_follow_move(run, mut sources[0], mut job.parsed, full_name)
+    if job.opts.list {
+        emit(run.to, "${ad_available_text(sources[0].skills)}Use --skill <name> to install specific skills\n")
+        return ad_finish(run, 0, "")
+    }
+    let selected = ad_choose_skills(mut run, job, sources[0])?
+    if !job.opts.rename.is_empty() {
+        if selected.len() != 1 { fail ad_refuse(run, err_rename_multiple_skills(selected.len())) }
+        selected = [rename_fetched_skill(selected[0], job.opts.rename)]
+    }
+    let units = ad_units(0, selected)
+    let plan = ad_make_plan(mut run, mut job, mut units, mut sources)?
+    emit(run.to, ad_summary_text(plan))
+    if !job.opts.yes {
+        let proceed = job.term.confirm(ConfirmOptions { message: "Proceed with installation?" }) catch { e => fail ad_cancelled(run, e) }
+        if !proceed { fail ad_cancelled(run, plain("prompt cancelled")) }
+    }
+    ad_report(mut run, plan, sources)
+}
+
+priv fn ad_add(mut run: AdRun, parsed: ParsedAdd, scope_named: bool) -> u8 needs { Session } fails { AdStop } {
+    let job = ad_start(mut run, parsed, scope_named)?
+    ad_locate(run, mut job)?
+    let got = ad_fetch(mut run, job)?
+    let .Some(first) = got.source.ok() else { return 1 }
+    let sources: Vec<FetchedSource> = [first]
+    let ended = try ad_install(mut run, mut job, mut sources, got.full_name)
+    for s in mut sources { cleanup_source(mut s) }
+    match ended {
+        .Ok(code) => code
+        .Err(stop) => stop.code
+    }
+}
+
+priv fn ad_run(parsed: ParsedAdd, scope_named: bool) -> u8 needs { Session } {
+    let run = AdRun { json: parsed.options.json, to: if parsed.options.json { .Stderr } else { .Stdout } }
+    ad_add(mut run, parsed, scope_named) catch { stop => stop.code }
+}
+
+pub fn run_add_parsed(parsed: ParsedAdd) -> u8 needs { Session } { ad_run(parsed, parsed.options.global || ad_scope_named(App.args())) }
+
+pub fn run_add(args: Vec<str>) -> u8 needs { Session } {
+    let _ = refresh_colors(args)
+    ad_run(parse_add_cli_options(args), ad_scope_named(args))
+}

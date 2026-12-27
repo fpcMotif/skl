@@ -1,0 +1,147 @@
+namespace skl
+
+priv const RF_MAX: u64 = 268435456
+
+priv struct RepoAsk { slug: str, git_ref: str, token: str, budget: u64 }
+
+priv struct RefsSeen { data: Vec<u8> = [], same: bool = false }
+
+priv fn rf_pkt(line: str) -> str {
+    let hex = std.text.to_hex([((line.len() + 4) >> 8).to_u8(), ((line.len() + 4) & 0xff).to_u8()])
+    "$hex$line"
+}
+
+priv fn rf_ref_names(git_ref: str) -> Vec<str> { if git_ref.is_empty() { ["HEAD"] } else { ["refs/heads/$git_ref", "refs/tags/$git_ref"] } }
+
+priv fn rf_basic(token: str) -> str {
+    let raw = std.bytes.of_str("x-access-token:$token")
+    let out: Vec<u8> = []
+    for _ in 0..std.enc.base64_encoded_len(raw.len(), .Standard) { out.push(0) }
+    let n = std.enc.base64_encode_into(raw.view_of(), .Standard, mut out.items.slice_mut(0, out.len()))
+    std.text.from_utf8_lossy(out.view_of()[0..n])
+}
+
+priv fn rf_refs_request(q: RepoAsk) -> HttpReq needs { World } {
+    let post = "${rf_pkt("command=ls-refs\n")}${rf_pkt("agent=skl/$VERSION")}0001${rf_pkt("peel\n")}"
+    for name in rf_ref_names(q.git_ref) { post.push(rf_pkt("ref-prefix $name\n")) }
+    post.push("0000")
+    let headers: Vec<(str, str)> = [
+        ("Git-Protocol", "version=2"), ("Content-Type", "application/x-git-upload-pack-request"), ("Accept", "application/x-git-upload-pack-result")
+    ]
+    if !q.token.is_empty() { headers.push(("Authorization", "Basic ${rf_basic(q.token)}")) }
+    HttpReq { url: "https://github.com/${q.slug}/git-upload-pack", headers, timeout_ms: clone_timeout_ms(), follow: false, post }
+}
+
+priv fn rf_requests(q: RepoAsk, etag: str, save_to: str) -> Vec<HttpReq> needs { World } {
+    let auth: Vec<(str, str)> = if q.token.is_empty() { [] } else { [("Authorization", "Bearer ${q.token}")] }
+    let headers = auth.clone()
+    if !etag.is_empty() { headers.push(("If-None-Match", etag.clone())) }
+    let timeout_ms = clone_timeout_ms()
+    let name = non_empty(q.git_ref, "HEAD")
+    [
+        HttpReq { url: "https://codeload.github.com/${q.slug}/tar.gz/$name", headers, timeout_ms, max_bytes: RF_MAX, follow: false, save_to: save_to.clone() }
+        HttpReq { url: "https://raw.githubusercontent.com/${q.slug}/$name/.gitattributes", headers: auth, timeout_ms, max_bytes: 1048576, follow: false }
+    ]
+}
+
+priv fn rf_line_commit(line: str, names: Vec<str>) -> Option<str> {
+    let words = line.trim().split(" ")
+    if words.len() < 2 || !names.contains(words[1]) { return .None }
+    for w in words { if w.starts_with("peeled:") { return .Some(strip_prefix(w, "peeled:")) } }
+    .Some(words[0].clone())
+}
+
+priv fn rf_same(data: Vec<u8>, names: Vec<str>, commit: str) -> bool {
+    let text = std.text.from_utf8_lossy(data.view_of())
+    let at: u64 = 0
+    let hits: u64 = 0
+    while at + 4 <= text.len() {
+        let len = std.num.parse_u64_radix(text[at..at + 4], 16) ?? 0
+        if len == 0 { return hits > 0 && text[at..at + 4] == "0000" }
+        if len < 4 || at + len > text.len() { return false }
+        if rf_line_commit(text[at + 4..at + len], names) is .Some(sha) {
+            if sha != commit { return false }
+            hits += 1
+        }
+        at += len
+    }
+    false
+}
+
+priv fn rf_feed(mut seen: RefsSeen, chunk: [u8], q: RepoAsk, commit: str) -> bool {
+    seen.data.push_bytes(chunk)
+    seen.same = rf_same(seen.data, rf_ref_names(q.git_ref), commit)
+    !seen.same && seen.data.len() < 1048576
+}
+
+priv fn rf_stage(slot: str) -> str needs { World } fails { Fault } {
+    if slot.is_empty() { return mkdtemp("skills-")? }
+    rc_open(slot)?
+    mkdtemp_in(slot, ".new-")?
+}
+
+priv fn rf_settle(mut u: ArUnpack, stage: str, prev: RepoKeep, tar: HttpResp, probe: HttpResp) -> DownloadedSource needs { World } fails { Fault } {
+    if tar.status != 200 || !tar.ok() { fail ar_odd("status ${tar.status}") }
+    ar_finish(mut u, .Some(probe.clone()))?
+    if prev.slot.is_empty() { return DownloadedSource { root_dir: u.root.clone(), temp_dir: stage.clone(), kind: "archive" } }
+    let k = RepoKeep { slot: prev.slot.clone(), etag: tar.header("etag"), commit: u.t.commit.clone(), files: u.t.files + u.t.links.len(), bytes: u.t.bytes, checked: rc_now(), name: prev.name.clone() }
+    rc_adopt(stage, prev, k)?
+}
+
+priv fn rf_first(q: RepoAsk, prev: RepoKeep) -> DownloadedSource needs { World } fails { Fault } {
+    let stage = rf_stage(prev.slot) catch { e => {
+        if prev.slot.is_empty() { fail e }
+        return rf_first(q, RepoKeep {})?
+    } }
+    let u = ar_unpack_into(join(stage, "repo"), q.git_ref, q.budget)?
+    let got = Http.stream(rf_requests(q, "", "")) { b => ar_feed(mut u, b) }
+    if got[0].status == 404 || u.big { rc_mark_absent(prev.slot) }
+    rf_settle(mut u, stage, prev, got[0], got[1]) catch { e => {
+        let _ = try remove_all(stage)
+        fail e
+    } }
+}
+
+priv fn rf_changed(q: RepoAsk, k: RepoKeep, tar: HttpResp, probe: HttpResp, path: str) -> DownloadedSource needs { World } fails { Fault } {
+    let stage = rf_stage(k.slot)?
+    let u = ar_unpack_into(join(stage, "repo"), q.git_ref, 0)?
+    let fed = try ar_feed_file(mut u, path)
+    if fed is .Err(e) { u.bad = e.text() }
+    rf_settle(mut u, stage, k, tar, probe) catch { e => {
+        let _ = try remove_all(stage)
+        fail e
+    } }
+}
+
+priv fn rf_again(q: RepoAsk, k: RepoKeep, kept: DownloadedSource, work: str) -> DownloadedSource needs { World } fails { Fault } {
+    let path = join(work, "repo.tgz")
+    let started = rc_now()
+    let seen = RefsSeen {}
+    let reqs: Vec<HttpReq> = [rf_refs_request(q)]
+    for r in rf_requests(q, k.etag, path) { reqs.push(r.clone()) }
+    let got = Http.stream(reqs) { b => rf_feed(mut seen, b, q, k.commit) }
+    if seen.same || got[1].status == 304 {
+        let _ = try rc_save(RepoKeep { checked: started, ..k.clone() })
+        return kept.clone()
+    }
+    if got[1].status == 404 { rc_mark_absent(k.slot) }
+    if got[1].status != 200 { fail ar_odd("status ${got[1].status}") }
+    rf_changed(q, k, got[1], got[2], path)?
+}
+
+pub fn download_repo_tarball(owner_repo: str, git_ref: str, token: str, budget: u64) -> Option<DownloadedSource> needs { World } {
+    if !App.env("SKL_NO_TARBALL").is_empty() || !ar_repo_ok(owner_repo) || !ar_ref_ok(git_ref) { return .None }
+    let k = rc_load(rc_slot(owner_repo, git_ref))
+    if rc_absent(k) { return .None }
+    let q = RepoAsk { slug: owner_repo.clone(), git_ref: git_ref.clone(), token: token.clone(), budget }
+    let .Some(kept) = rc_snapshot(k) else { return (try rf_first(q, k)).ok() }
+    if rc_recent(k) { return .Some(kept) }
+    if std.text.ascii_lower_str(git_ref) == k.commit {
+        let _ = try rc_save(k)
+        return .Some(kept)
+    }
+    let work = mkdtemp("skills-") catch { Fault { .. } => return .None }
+    let got = try rf_again(q, k, kept, work)
+    let _ = try remove_all(work)
+    got.ok()
+}

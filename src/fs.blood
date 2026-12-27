@@ -1,0 +1,128 @@
+namespace skl
+
+pub const FS_LANES: u64 = 4
+
+pub fn follow_stat(p: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p)) {
+        .Ok(st) => .Some(st)
+        .Err(_) => .None
+    }
+}
+
+pub fn link_stat(p: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(p) {
+        .Ok(st) => .Some(st)
+        .Err(_) => .None
+    }
+}
+
+pub fn path_exists(p: str) -> bool needs { std.sys.Fs } { follow_stat(p).is_some() }
+
+pub fn link_exists(p: str) -> bool needs { std.sys.Fs } { link_stat(p).is_some() }
+
+pub fn is_dir(p: str) -> bool needs { std.sys.Fs } { if follow_stat(p) is .Some(st) { st.kind == .Dir } else { false } }
+
+pub fn is_file(p: str) -> bool needs { std.sys.Fs } { if follow_stat(p) is .Some(st) { st.kind == .File } else { false } }
+
+pub fn is_symlink(p: str) -> bool needs { std.sys.Fs } { if link_stat(p) is .Some(st) { st.kind == .Symlink } else { false } }
+
+pub fn read_bytes(p: str) -> Vec<u8> needs { std.sys.Fs } fails { Fault } {
+    std.sys.Fs.read(p) catch { e => fail fault_of("open", e) }
+}
+
+pub fn read_text(p: str) -> str needs { std.sys.Fs } fails { Fault } { std.text.from_utf8_lossy(read_bytes(p)?) }
+
+pub fn read_opt(p: str) -> Option<str> needs { std.sys.Fs } {
+    match try std.sys.Fs.read(p) {
+        .Ok(bytes) => .Some(std.text.from_utf8_lossy(bytes))
+        .Err(_) => .None
+    }
+}
+
+pub fn write_file(p: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { Fault } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(p), .Truncate, mode) catch { e => fail fault_of("open", e) }
+    let wrote = try std.sys.Fs.write_all(fd, bytes)
+    let closed = try std.sys.Fs.close(move fd)
+    if wrote is .Err(e) { fail fault_of("write", std.sys.IoError { kind: e.kind, path: p.clone() }) }
+    if closed is .Err(e) { fail fault_of("close", std.sys.IoError { kind: e.kind, path: p.clone() }) }
+}
+
+pub fn write_text_file(p: str, text: str) needs { std.sys.Fs } fails { Fault } { write_file(p, text, 420)? }
+
+pub fn write_atomic_file(p: str, bytes: [u8]) needs { std.sys.Fs } fails { Fault } {
+    std.sys.Fs.write_atomic(p, bytes) catch { e => fail fault_of("rename", e) }
+}
+
+pub fn mkdir_all(p: str) needs { std.sys.Fs } fails { Fault } {
+    let first = try std.sys.Fs.create_dir_mode(p, 493)
+    let .Err(e) = first else { return }
+    if e.kind is .NotFound | .NotDir {
+        let up = dir_name(p)
+        if up == p { fail fault_of("mkdir", e) }
+        mkdir_all(up)?
+        std.sys.Fs.create_dir_mode(p, 493) catch { again => if !is_dir(p) { fail fault_of("mkdir", again) } }
+        return
+    }
+    let .Some(st) = follow_stat(p) else { fail fault_of("mkdir", e) }
+    if st.kind != .Dir { fail Fault { why: "mkdir $p: not a directory", tag: .NotDir } }
+}
+
+pub fn remove_all(p: str) needs { std.sys.Fs } fails { Fault } {
+    std.sys.Fs.remove_tree(p) catch { e => fail fault_of("unlinkat", e) }
+}
+
+pub fn remove_path(p: str) needs { std.sys.Fs } fails { Fault } {
+    std.sys.Fs.remove(p) catch { e => fail fault_of("remove", e) }
+}
+
+pub fn rename_path(from: str, to: str) needs { std.sys.Fs } fails { Fault } {
+    std.sys.Fs.rename(from, to) catch { e => fail fault_of("rename", e) }
+}
+
+pub fn read_dir(p: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { Fault } {
+    std.sys.Fs.list(p) catch { e => fail fault_of("open", e) }
+}
+
+pub fn list_dir(p: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    match try std.sys.Fs.list(p) {
+        .Ok(entries) => entries
+        .Err(_) => []
+    }
+}
+
+pub fn make_symlink(target: str, link: str) needs { std.sys.Fs } fails { Fault } {
+    std.sys.Fs.symlink(target, link) catch { e => fail fault_of("symlink", e) }
+}
+
+pub fn read_symlink(p: str) -> Option<str> needs { std.sys.Fs } {
+    match try std.sys.Fs.read_link(p) {
+        .Ok(target) => .Some(target)
+        .Err(_) => .None
+    }
+}
+
+pub fn eval_symlinks(p: str) -> Option<str> needs { std.sys.Fs } {
+    match try std.sys.Fs.resolve(p) {
+        .Ok(real) => if link_exists(real) { .Some(real) } else { .None }
+        .Err(_) => .None
+    }
+}
+
+pub fn temp_dir() -> str needs { App } {
+    let given = App.env("TMPDIR")
+    if given.is_empty() { "/tmp" } else { given }
+}
+
+pub fn mkdtemp(prefix: str) -> str needs { App, std.sys.Fs, std.sys.Random } fails { Fault } { mkdtemp_in(temp_dir(), prefix)? }
+
+pub fn mkdtemp_in(base: str, prefix: str) -> str needs { std.sys.Fs, std.sys.Random } fails { Fault } {
+    for _ in 0..64 {
+        let raw = std.sys.Random.bytes(8) catch { std.os.Errno { .. } => fail plain("random source unavailable") }
+        let p = join(base, "$prefix${std.text.to_hex(raw)}")
+        match try std.sys.Fs.create_dir_mode(p, 448) {
+            .Ok(()) => return p
+            .Err(e) => { if e.kind != .Exists { fail fault_of("mkdir", e) } }
+        }
+    }
+    fail plain("could not create a temporary directory in $base")
+}

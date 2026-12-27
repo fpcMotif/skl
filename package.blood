@@ -1,0 +1,9 @@
+Package {
+    name: "skl"
+    version: "0.9.1"
+    entry: "skl.main"
+    toolchain: "0.0.21"
+    src: "src"
+    deps: []
+    ffi: Ffi {}
+}

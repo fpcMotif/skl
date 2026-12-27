@@ -1,7 +1,0 @@
-Package {
-    name: "skl"
-    version: "0.9.1"
-    entry: "skl.main"
-    deps: []
-    ffi: Ffi {}
-}
