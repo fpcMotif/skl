@@ -1,0 +1,153 @@
+namespace skl
+
+priv fn working_dir(pwd: str) -> str needs { std.sys.Fs, std.sys.FsSys } {
+    if is_abs(pwd) {
+        if follow_stat(pwd) is .Some(a) {
+            if follow_stat(".") is .Some(b) { if a.inode == b.inode && a.dev == b.dev && a.inode_hi == b.inode_hi { return pwd.clone() } }
+        }
+    }
+    std.sys.cwd() catch { std.sys.IoError { .. } => "/" }
+}
+
+priv fn boot() -> Boot needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio } {
+    let pwd = std.sys.Env.var("PWD") ?? ""
+    Boot {
+        vars: std.sys.Env.vars()
+        args: std.os.args()
+        cwd: working_dir(pwd)
+        stdin_tty: std.sys.Stdio.is_tty(0)
+        stdout_tty: std.sys.Stdio.is_tty(1)
+    }
+}
+
+priv fn command_config(args: Vec<str>) -> u8 needs { World } {
+    if args.len() < 2 {
+        err("Error: usage:\n  skl config set <key> <value>\n  skl config get <key>\n")
+        return 1
+    }
+    let sub = std.text.lower(args[0])
+    if sub == "set" {
+        if args.len() < 3 {
+            err("Error: value is required for set\n")
+            return 1
+        }
+        set_config_key(args[1], args[2]) catch { e => {
+            err("Error: ${e.text()}\n")
+            return 1
+        } }
+        out("Successfully set ${args[1]} = ${args[2]}\n")
+        return 0
+    }
+    if sub == "get" {
+        let val = get_config_key(args[1]) catch { e => {
+            err("Error: ${e.text()}\n")
+            return 1
+        } }
+        out("$val\n")
+        return 0
+    }
+    err("Unknown config subcommand ${go_quote(args[0])}\n")
+    1
+}
+
+priv fn command_init(args: Vec<str>) -> u8 needs { World } {
+    let c = ansi()
+    let name = if !args.is_empty() && !args[0].starts_with("-") { args[0].clone() } else { "" }
+    let shown = if name.is_empty() { "SKILL.md" } else { "$name/SKILL.md" }
+    let path = init_skill(name, "") catch { e => {
+        if e.tag == .SkillExists {
+            out("${c.text}Skill already exists at ${c.dim}$shown${c.reset}\n")
+            return 0
+        }
+        err("Error: ${e.text()}\n")
+        return 1
+    } }
+    let skill = if name.is_empty() { base_name(dir_name(path)) } else { name.clone() }
+    let target = if name.is_empty() { "." } else { "./$name" }
+    let s = "${c.text}Initialized skill: ${c.dim}$skill${c.reset}\n\n"
+    s.push("${c.dim}Created:${c.reset}\n  $shown\n\n")
+    s.push("${c.dim}Next steps:${c.reset}\n")
+    s.push("  1. Edit ${c.text}$shown${c.reset} to define your skill instructions\n")
+    s.push("  2. Update the ${c.text}name${c.reset} and ${c.text}description${c.reset} in the frontmatter\n")
+    s.push("  3. Try it locally with ${c.text}skl add $target${c.reset}\n\n")
+    s.push("${c.dim}Publishing:${c.reset}\n")
+    s.push("  ${c.dim}GitHub:${c.reset}  Push to a repo, then ${c.text}skl add <owner>/<repo>${c.reset}\n")
+    s.push("  ${c.dim}URL:${c.reset}     Host the file, then ${c.text}skl add https://example.com/$shown${c.reset}\n\n")
+    s.push("Browse existing skills for inspiration at ${c.text}https://skills.sh/${c.reset}\n\n")
+    out(s)
+    0
+}
+
+priv fn one_of(cmd: str, names: Vec<str>) -> bool { names.contains(cmd) }
+
+pub fn dispatch(args: Vec<str>) -> u8 needs { Session } {
+    let _ = refresh_colors(args)
+    if args.is_empty() {
+        if !is_running_in_agent() { out(banner()) }
+        return 0
+    }
+    let cmd = args[0].clone()
+    let lower = std.text.lower(cmd)
+    let rest = args.slice(1, args.len())
+    if one_of(lower, ["--help", "-h", "help"]) {
+        out(help_message())
+        return 0
+    }
+    if one_of(lower, ["--version", "-v", "version"]) {
+        out("${VERSION}\n")
+        return 0
+    }
+    if rest.contains("--help") || rest.contains("-h") {
+        out(command_help(cmd))
+        return 0
+    }
+    if one_of(cmd, ["add", "a", "install", "i"]) {
+        let parsed = parse_add_cli_options(rest)
+        let restore = (cmd == "install" || cmd == "i") && parsed.sources.is_empty()
+        if (restore || !parsed.options.json) && !is_running_in_agent() { out(logo()) }
+        return if restore { run_install_from_lock(rest, "") } else { run_add_parsed(parsed) }
+    }
+    if cmd == "experimental_install" {
+        if !is_running_in_agent() { out(logo()) }
+        return run_install_from_lock(rest, "")
+    }
+    if cmd == "use" { return run_use(rest) }
+    if one_of(cmd, ["remove", "rm", "r"]) {
+        let (names, opts) = parse_remove_options(rest)
+        return run_remove(names, opts, "")
+    }
+    if one_of(cmd, ["list", "ls"]) { return run_list(rest, "") }
+    if one_of(cmd, ["find", "search", "f", "s"]) {
+        if !find_json_requested(rest) {
+            if !is_running_in_agent() { out(logo()) }
+            out("\n")
+        }
+        return run_find(rest, "")
+    }
+    if cmd == "check" { return run_update(rest, .Check, "") }
+    if one_of(cmd, ["update", "upgrade"]) { return run_update(rest, .Update, "") }
+    if one_of(cmd, ["sync", "experimental_sync"]) {
+        let opts = parse_sync_options(rest)
+        if !opts.json && !is_running_in_agent() { out(logo()) }
+        return run_sync(rest, opts, "")
+    }
+    if cmd == "init" {
+        if !is_running_in_agent() { out(logo()) }
+        out("\n")
+        return command_init(rest)
+    }
+    if lower == "config" { return command_config(rest) }
+    let f = diag_fix("UNKNOWN_COMMAND", "Unknown command: $cmd", "Run skl --help for usage.")
+    out("${f.format()}\n")
+    1
+}
+
+pub fn main() -> u8 {
+    let start = Boot {}
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.FsSys } { start = boot() }
+    let args = start.args.clone()
+    provide {
+        App.Live(move start), std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Clock.Live
+        std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Tty.Live, std.sys.Poll.Live, Http.Curl
+    } { dispatch(args) }
+}

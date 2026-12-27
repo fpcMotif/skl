@@ -1,0 +1,30 @@
+namespace skl
+
+@derive(Copy)
+pub struct DiscoverOptions {
+    pub include_internal: bool = false
+    pub full_depth: bool = false
+    pub include_duplicate_names: bool = false
+}
+
+pub fn plugin_skill_paths(base_path: str) -> Vec<str> needs { World } { [] }
+
+pub fn plugin_groupings(base_path: str) -> Map<str, str> needs { World } { Map.new() }
+
+pub fn is_subpath_safe(base_path: str, subpath: str) -> bool { false }
+
+pub fn discover_skills(base_path: str, subpath: str, opts: DiscoverOptions) -> Vec<Skill> needs { World } fails { Fault } { fail plain("unported") }
+
+pub fn skill_display_name(s: Skill) -> str { "" }
+
+pub fn to_skill_slug(name: str) -> str { "" }
+
+pub fn normalize_skill_name(name: str) -> str { "" }
+
+pub fn filter_skill_indexes(names: Vec<str>, requested: Vec<str>) -> Vec<u64> { [] }
+
+pub fn filter_skills(skills: Vec<Skill>, requested: Vec<str>) -> Vec<Skill> { [] }
+
+pub fn filter_fetched_skills(skills: Vec<FetchedSkill>, requested: Vec<str>) -> Vec<FetchedSkill> { [] }
+
+pub fn missing_requested_skill(skills: Vec<Skill>, requested: Vec<str>) -> bool { false }

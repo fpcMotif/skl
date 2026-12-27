@@ -1,0 +1,60 @@
+namespace skl
+
+pub fn clean(p: str) -> str { std.path.normalize(p).clone() }
+
+pub fn join(a: str, b: str) -> str {
+    if a.is_empty() { return if b.is_empty() { "" } else { clean(b) } }
+    if b.is_empty() { return clean(a) }
+    clean("$a/$b")
+}
+
+pub fn join3(a: str, b: str, c: str) -> str { join(join(a, b), c) }
+
+pub fn is_abs(p: str) -> bool { p.starts_with("/") }
+
+pub fn base_name(p: str) -> str {
+    if p.is_empty() { return "." }
+    let end = p.len()
+    while end > 0 && p.byte(end - 1) == '/' { end -= 1 }
+    if end == 0 { return "/" }
+    let start = end
+    while start > 0 && p.byte(start - 1) != '/' { start -= 1 }
+    p[start..end].clone()
+}
+
+pub fn dir_name(p: str) -> str {
+    let end = p.len()
+    while end > 0 && p.byte(end - 1) != '/' { end -= 1 }
+    clean(p[0..end].clone())
+}
+
+pub fn rel_path(base: str, target: str) -> Option<str> {
+    if is_abs(base) != is_abs(target) { return .None }
+    let r = std.path.relative(base, target)
+    if r.is_empty() { .None } else { .Some(r) }
+}
+
+pub fn abs_path(p: str) -> str needs { App } { if is_abs(p) { clean(p) } else { join(App.cwd(), p) } }
+
+pub fn is_within(base: str, target: str) -> bool {
+    let b = clean(base)
+    let t = clean(target)
+    if b == t { return true }
+    if b == "/" { return t.starts_with("/") }
+    t.len() > b.len() && t.starts_with(b) && t.byte(b.len()) == '/'
+}
+
+pub fn is_strictly_within(base: str, target: str) -> bool { is_within(base, target) && clean(base) != clean(target) }
+
+pub fn resolve_path(p: str, cwd: str) -> str needs { App } {
+    if p.starts_with("~") {
+        let home = home_dir()
+        if !home.is_empty() {
+            if p == "~" { return home }
+            if p.starts_with("~/") || p.starts_with("~\\") { return join(home, p[2..p.len()].clone()) }
+            return join(home, p[1..p.len()].clone())
+        }
+    }
+    if !is_abs(p) && !cwd.is_empty() { return join(cwd, p) }
+    p.clone()
+}

@@ -1,0 +1,17 @@
+namespace skl
+
+pub fn is_excluded_path(rel_path: str) -> bool { false }
+
+pub fn hash_skill_files(files: Vec<SkillFile>) -> str { "" }
+
+pub fn skill_folder_hash(dir: str) -> str needs { World } fails { Fault } { fail plain("unported") }
+
+pub fn collect_skill_folder_files(dir: str) -> Vec<SkillFile> needs { World } fails { Fault } { fail plain("unported") }
+
+pub fn skill_tree_hash(dir: str) -> str needs { World } fails { Fault } { fail plain("unported") }
+
+pub fn git_blob_sha1(data: [u8]) -> str { "" }
+
+pub fn local_git_tree_hash(dir: str) -> str needs { World } fails { Fault } { fail plain("unported") }
+
+pub fn collate_cmp(a: str, b: str) -> Ordering { .Equal }

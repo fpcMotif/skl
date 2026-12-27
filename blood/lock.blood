@@ -1,0 +1,41 @@
+namespace skl
+
+pub fn skill_lock_path() -> str needs { App } { "" }
+
+pub fn local_lock_path(cwd: str) -> str needs { App } { "" }
+
+pub fn github_token() -> str needs { World } { "" }
+
+pub fn now_iso() -> str needs { std.sys.Clock } { "" }
+
+pub fn read_skill_lock() -> SkillLockFile needs { World } fails { Fault } { fail plain("unported") }
+
+pub fn ordered_skill_names(lock: SkillLockFile) -> Vec<str> { [] }
+
+pub fn add_skills_to_lock(items: Vec<(str, SkillLockEntry)>) needs { World } fails { Fault } { fail plain("unported") }
+
+pub fn add_skill_to_lock(name: str, entry: SkillLockEntry) needs { World } fails { Fault } { fail plain("unported") }
+
+pub fn remove_skills_from_lock(names: Vec<str>) -> u64 needs { World } fails { Fault } { fail plain("unported") }
+
+pub fn last_selected_agents() -> Vec<str> needs { World } fails { Fault } { fail plain("unported") }
+
+pub fn save_selected_agents(agents: Vec<str>) needs { World } fails { Fault } { fail plain("unported") }
+
+pub fn read_local_lock(cwd: str) -> LocalLockFile needs { World } fails { Fault } { fail plain("unported") }
+
+pub fn read_local_lock_with(cwd: str, persist_migration: bool) -> LocalLockFile needs { World } fails { Fault } { fail plain("unported") }
+
+pub fn locked_skill_state(name: str, entry: LocalLockEntry, cwd: str, dir: str) -> str needs { World } { "" }
+
+pub fn add_skills_to_local_lock(items: Vec<(str, LocalLockEntry)>, cwd: str) needs { World } fails { Fault } { fail plain("unported") }
+
+pub fn add_skill_to_local_lock(name: str, entry: LocalLockEntry, cwd: str) needs { World } fails { Fault } { fail plain("unported") }
+
+pub fn remove_skills_from_local_lock(names: Vec<str>, cwd: str) -> u64 needs { World } fails { Fault } { fail plain("unported") }
+
+pub fn remove_skill_from_local_lock(name: str, cwd: str) -> bool needs { World } fails { Fault } { fail plain("unported") }
+
+pub fn lock_change_reason(lock: LocalLockFile, name: str, entry: LocalLockEntry) -> str { "" }
+
+pub fn frozen_lockfile_fault(changes: Vec<str>) -> Fault { Fault {} }

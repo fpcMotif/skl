@@ -1,0 +1,3 @@
+namespace skl
+
+pub fn run_update(args: Vec<str>, mode: UpdateMode, cwd: str) -> u8 needs { Session } { 0 }

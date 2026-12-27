@@ -1,0 +1,9 @@
+namespace skl
+
+pub fn detect_agent() -> str needs { World } { "" }
+
+pub fn is_running_in_agent() -> bool needs { World } { false }
+
+pub fn agent_type_for(agent_name: str) -> Option<str> { .None }
+
+pub fn is_ci() -> bool needs { App } { false }

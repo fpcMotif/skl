@@ -1,0 +1,25 @@
+namespace skl
+
+pub fn rename_skill(skill: Skill, name: str) -> Skill { Skill {} }
+
+pub fn rename_fetched_skill(skill: FetchedSkill, name: str) -> FetchedSkill { FetchedSkill {} }
+
+pub fn source_skill_hash(skill: Skill) -> str needs { World } fails { Fault } { fail plain("unported") }
+
+pub fn filter_fetched_by_names(skills: Vec<FetchedSkill>, names: Vec<str>) -> Vec<FetchedSkill> { [] }
+
+pub fn non_interactive_target_agents(cwd: str) -> Vec<str> needs { World } { [] }
+
+pub fn download_skill_path(root_dir: str, skill_dir: str) -> str { "" }
+
+pub fn staged_copy_hash_for_skill(skill: Skill) -> str needs { World } fails { Fault } { fail plain("unported") }
+
+pub fn warn_rate_limit_fallback(reason: str) needs { World } {}
+
+pub fn install_from_source(f: FetchedSource, o: InstallFromSourceOptions) -> SourceInstallResult needs { World } { SourceInstallResult {} }
+
+pub fn parse_add_cli_options(args: Vec<str>) -> ParsedAdd { ParsedAdd {} }
+
+pub fn run_add_parsed(parsed: ParsedAdd) -> u8 needs { Session } { 0 }
+
+pub fn run_add(args: Vec<str>) -> u8 needs { Session } { 0 }

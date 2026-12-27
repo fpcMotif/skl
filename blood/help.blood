@@ -1,0 +1,84 @@
+namespace skl
+
+priv const HELP_MESSAGE: str = "skl - Agent Skills CLI Manager\n\nUsage:\n  skl <command> [options]\n\nManage Skills:\n  add <package>                    Add a skill package (alias: a). A local folder, owner/repo,\n                                   Git URL, well-known URL, direct SKILL.md or archive URL, or notion.\n  use <package>@<skill>            Print a prompt for one skill without installing it.\n  remove [skills...]               Remove installed skills (aliases: rm, r).\n  list                             List installed skills (alias: ls).\n  find [query]                     Search skills.sh, or installed skills with --local (aliases: search, f, s).\n\nUpdates:\n  update [skills...]               Update skills to their latest versions (alias: upgrade).\n  check [skills...]                Report available updates without installing (exit 1 if any).\n\nProject:\n  install                          Without a package, restore skills from skills-lock.json (alias: i).\n  experimental_install             Restore skills from skills-lock.json.\n  init [name]                      Create <name>/SKILL.md or ./SKILL.md from a template.\n  experimental_sync                Sync skills from node_modules into agent directories (alias: sync).\n  config <set|get> <key> [value]   Configure settings (canonicalDir.global, canonicalDir.project).\n\nAdd Options:\n  -g, --global                     Install globally (user level) instead of in the project.\n  -a, --agent <agents...>          Agents to install to (use '*' for all agents).\n  -s, --skill <skills...>          Skills to install (use '*' for all skills).\n  -l, --list                       List the skills in the source without installing.\n  -y, --yes                        Skip confirmation prompts.\n  --copy                           Copy files instead of symlinking agent directories.\n  --rename <name>                  Install the one selected skill under a new name.\n  --subagent <names...>            Install to Eve subagents ('root' for the root agent).\n  --all                            Shorthand for --skill '*' --agent '*' -y.\n  --full-depth                     Search all subdirectories even when a root SKILL.md exists.\n  --json                           Print results as JSON (no ANSI codes).\n\nRemove Options:\n  -g, --global                     Remove from the global scope.\n  -a, --agent <agents...>          Remove from these agents only (omit to clean all agent links).\n  -s, --skill <skills...>          Skills to remove (use '*' for all skills).\n  -y, --yes                        Skip the confirmation prompt.\n  --all                            Remove every installed skill (implies -y; do not combine with names).\n\nList Options:\n  -g, --global                     List global skills (default: project).\n  -a, --agent <agents...>          Filter by agents.\n  --json                           Print as JSON (no ANSI codes).\n\nFind Options:\n  --owner <owner>                  Search only repositories from one GitHub owner.\n  -l, --local                      Search installed project and global skills.\n  -j, --json                       Print results as JSON.\n\nUpdate and Check Options:\n  -g, --global                     Update global skills only.\n  -p, --project                    Update project skills only.\n  -y, --yes                        Skip the scope prompt (project if in a project, else global).\n\nInstall (Restore) Options:\n  -a, --agent <agents...>          Link to these agents (default: last selected, else detected).\n  --dry-run                        Show what would be restored without installing anything.\n  --frozen-lockfile                Fail instead of changing skills-lock.json (default in CI).\n  --no-frozen-lockfile             Allow skills-lock.json to change in CI.\n  --force                          Reinstall skills that are already installed.\n  --copy                           Copy restored skills instead of symlinking them.\n\nSync Options:\n  -a, --agent <agents...>          Agents to install to (use '*' for all agents).\n  -y, --yes                        Skip confirmation prompts.\n  --copy                           Copy skills instead of linking them to node_modules.\n  --dry-run                        Show what would change without changing anything.\n  --no-cleanup                     Keep skills that no dependency provides anymore.\n  --no-remote                      Skip git sources listed in package.json \"skills\" fields.\n  --frozen-lockfile                Fail instead of changing skills-lock.json (default in CI).\n  --no-frozen-lockfile             Allow skills-lock.json to change in CI.\n  -r, --recursive                  Also sync the dependencies of each workspace package.\n  --include <patterns...>          Only sync matching packages (<pkg>) or skills (<pkg>#<skill>).\n  --exclude <patterns...>          Skip matching packages (<pkg>) or skills (<pkg>#<skill>).\n  --json                           Print a JSON summary (no ANSI codes).\n\nOptions:\n  -h, --help                       Show this help message (also after any command).\n  -v, --version                    Show the version number.\n\nExamples:\n  skl add vercel-labs/agent-skills\n  skl add vercel-labs/agent-skills --skill pr-review commit -a claude-code cursor\n  skl use vercel-labs/agent-skills@vercel-optimize | claude\n  skl remove web-design\n  skl ls -g --json\n  skl find react --owner vercel\n  skl check\n  skl update -g\n  skl install --frozen-lockfile\n  skl experimental_sync -y\n\nDiscover more skills at https://skills.sh/\n"
+
+priv const INIT_HELP: str = "skl init - Initialize a new agent skill template\n\nUsage:\n  skl init [name]\n\nArguments:\n  [name]               Optional name of the subdirectory to initialize the skill in.\n                       If not provided, initializes in the current directory.\n\nDescription:\n  Creates a SKILL.md template with name and description frontmatter.\n"
+
+priv const ADD_HELP: str = "skl add - Install agent skills\n\nUsage:\n  skl add <source> [flags]\n\nArguments:\n  <source>                 Local folder, owner/repo[@skill], Git URL (#ref supported),\n                           well-known URL, direct SKILL.md or archive URL, or notion.\n\nFlags:\n  -g, --global             Install globally (in home directory).\n  -p, --project            Install in the current project (default).\n  -a, --agent <agents...>  Target agents (use '*' for all agents).\n  -s, --skill <skills...>  Skills to install (use '*' for all skills).\n  -l, --list               List the skills in the source without installing.\n  -y, --yes                Skip interactive prompts and accept defaults.\n  --copy                   Copy skill files instead of creating symbolic links.\n  --rename <name>          Install the one selected skill under a new name.\n  --subagent <names...>    Install to Eve subagents ('root' for the root agent).\n  --all                    Shorthand for --skill '*' --agent '*' -y.\n  --full-depth             Search all subdirectories even when a root SKILL.md exists.\n  --json                   Print results as JSON.\n  -v, --verbose            Log all file copy and symlink changes.\n"
+
+priv const LIST_HELP: str = "skl list - List installed agent skills\n\nUsage:\n  skl list [flags]\n\nFlags:\n  -g, --global             List global skills.\n  -p, --project            List project skills (default).\n  -a, --agent <agents...>  Filter results by agents.\n  --json                   Output as structured JSON (tracked, untracked and missing status).\n"
+
+priv const REMOVE_HELP: str = "skl remove - Uninstall agent skills\n\nUsage:\n  skl remove [skills...] [flags]\n\nArguments:\n  [skills...]              One or more skill names (or a lock source such as owner/repo).\n                           If not provided, starts interactive selection.\n\nFlags:\n  -g, --global             Remove from global scope.\n  -p, --project            Remove from project scope (default).\n  -a, --agent <agents...>  Remove from these agents only (omit to clean all agent links).\n  -s, --skill <skills...>  Skills to remove (use '*' for all skills).\n  -y, --yes                Skip confirmation prompt.\n  --all                    Uninstall all skills in the selected scope (implies -y).\n"
+
+priv const FIND_HELP: str = "skl find - Search for skills\n\nUsage:\n  skl find [query] [flags]\n\nArguments:\n  [query]                  Keywords to search skills.sh for. Without a query, starts an\n                           interactive search (prints usage tips in agents and pipes).\n\nFlags:\n  --owner <owner>          Search only repositories from one GitHub owner.\n  -l, --local              Search only locally installed skills.\n  -j, --json               Output search results in JSON format.\n"
+
+priv const UPDATE_HELP: str = "skl update - Update installed skills\n\nUsage:\n  skl update [skills...] [flags]\n  skl check [skills...] [flags]\n\nArguments:\n  [skills...]              Names of skills to update. If omitted, updates all skills.\n\nDescription:\n  update reinstalls skills whose source changed (or whose folder is missing).\n  check only reports available updates and exits 1 when any exist.\n\nFlags:\n  -g, --global             Update global skills only.\n  -p, --project            Update project skills only.\n  -y, --yes                Skip the scope prompt.\n  -v, --verbose            Enable verbose output.\n"
+
+priv const CONFIG_HELP: str = "skl config - Manage configuration overrides\n\nUsage:\n  skl config set <key> <value>\n  skl config get <key>\n\nKeys:\n  canonicalDir.global   Override the global base directory.\n  canonicalDir.project  Override the project base directory.\n"
+
+priv const SYNC_HELP: str = "skl experimental_sync - Sync skills from node_modules\n\nUsage:\n  skl experimental_sync [flags]\n\nFlags:\n  -a, --agent <agents...>  Agents to install to (use '*' for all agents).\n  -y, --yes                Skip confirmation prompts.\n  --copy                   Copy skills instead of linking them to node_modules.\n  --dry-run                Show what would change without changing anything.\n  --no-cleanup             Keep skills that no dependency provides anymore.\n  --no-remote              Skip git sources listed in package.json \"skills\" fields.\n  --frozen-lockfile        Fail instead of changing skills-lock.json (default in CI).\n  --no-frozen-lockfile     Allow skills-lock.json to change in CI.\n  -r, --recursive          Also sync the dependencies of each workspace package.\n  --include <patterns...>  Only sync matching packages (<pkg>) or skills (<pkg>#<skill>).\n  --exclude <patterns...>  Skip matching packages (<pkg>) or skills (<pkg>#<skill>).\n  -f, --force              Replace destinations sync did not create.\n  --json                   Print a JSON summary.\n"
+
+priv const INSTALL_HELP: str = "skl install - Restore skills from skills-lock.json\n\nUsage:\n  skl install [flags]\n  skl experimental_install [flags]\n  skl install <source> [flags]    (same as skl add)\n\nFlags:\n  -a, --agent <agents...>  Link to these agents (default: last selected, else detected).\n  --dry-run                Show what would be restored without installing anything.\n  --frozen-lockfile        Fail instead of changing skills-lock.json (default in CI).\n  --no-frozen-lockfile     Allow skills-lock.json to change in CI.\n  --force                  Reinstall skills that are already installed.\n  --copy                   Copy restored skills instead of symlinking them.\n"
+
+pub fn help_message() -> str { HELP_MESSAGE.clone() }
+
+pub fn command_help(cmd: str) -> str {
+    if cmd == "add" || cmd == "a" { return ADD_HELP.clone() }
+    if cmd == "use" { return use_help() }
+    if cmd == "remove" || cmd == "rm" || cmd == "r" { return REMOVE_HELP.clone() }
+    if cmd == "list" || cmd == "ls" { return LIST_HELP.clone() }
+    if cmd == "find" || cmd == "search" || cmd == "f" || cmd == "s" { return FIND_HELP.clone() }
+    if cmd == "update" || cmd == "upgrade" || cmd == "check" { return UPDATE_HELP.clone() }
+    if cmd == "init" { return INIT_HELP.clone() }
+    if cmd == "install" || cmd == "i" || cmd == "experimental_install" { return INSTALL_HELP.clone() }
+    if cmd == "sync" || cmd == "experimental_sync" { return SYNC_HELP.clone() }
+    if cmd == "config" { return CONFIG_HELP.clone() }
+    HELP_MESSAGE.clone()
+}
+
+priv const LOGO: [str; 6] = [
+    "███████╗██╗  ██╗██╗     ", "██╔════╝██║ ██╔╝██║     ", "███████╗█████╔╝ ██║     "
+    "╚════██║██╔═██╗ ██║     ", "███████║██║  ██╗███████╗", "╚══════╝╚═╝  ╚═╝╚══════╝"
+]
+
+priv const LOGO_GRAYS: [str; 6] = ["\u{1b}[38;5;250m", "\u{1b}[38;5;248m", "\u{1b}[38;5;245m", "\u{1b}[38;5;243m", "\u{1b}[38;5;240m", "\u{1b}[38;5;238m"]
+
+pub fn logo() -> str needs { App } {
+    let on = App.color()
+    let s = "\n"
+    for i in 0..LOGO.len() {
+        if on { s.push(LOGO_GRAYS[i]) }
+        s.push(LOGO[i])
+        if on { s.push("\u{1b}[0m") }
+        s.push("\n")
+    }
+    s
+}
+
+priv fn banner_row(c: Ansi, cmd: str, arg: str, desc: str) -> str {
+    let used = cmd.len() + arg.len() + if arg.is_empty() { 0 } else { 1 }
+    let pad = if used < 34 { 34 - used } else { 1 }
+    let left = if arg.is_empty() { cmd.clone() } else { "$cmd ${c.dim}$arg${c.reset}" }
+    "  ${c.dim}$$${c.reset} ${c.text}$left${c.reset}${std.text.repeat(" ", pad)}${c.dim}$desc${c.reset}\n"
+}
+
+pub fn banner() -> str needs { App } {
+    let c = ansi()
+    let s = logo()
+    s.push("\n${c.dim}The open agent skills ecosystem, in one Blood binary${c.reset}\n\n")
+    s.push(banner_row(c, "skl add", "<package>", "Add a new skill"))
+    s.push(banner_row(c, "skl use", "<package>@<skill>", "Use a skill without installing"))
+    s.push(banner_row(c, "skl remove", "", "Remove installed skills"))
+    s.push(banner_row(c, "skl list", "", "List installed skills"))
+    s.push(banner_row(c, "skl find", "[query]", "Search for skills"))
+    s.push("\n")
+    s.push(banner_row(c, "skl update", "", "Update installed skills"))
+    s.push(banner_row(c, "skl check", "", "Check for skill updates"))
+    s.push("\n")
+    s.push(banner_row(c, "skl experimental_install", "", "Restore from skills-lock.json"))
+    s.push(banner_row(c, "skl init", "[name]", "Create a new skill"))
+    s.push(banner_row(c, "skl experimental_sync", "", "Sync skills from node_modules"))
+    s.push("\n${c.dim}try:${c.reset} skl add vercel-labs/agent-skills\n\n")
+    s.push("Discover more skills at ${c.text}https://skills.sh/${c.reset}\n\n")
+    s
+}

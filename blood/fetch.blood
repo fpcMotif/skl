@@ -1,0 +1,13 @@
+namespace skl
+
+pub fn fetch_concurrency() -> u64 needs { App } { 0 }
+
+pub fn load_well_known(mut s: FetchedSkill) needs { World } fails { Fault } { fail plain("unported") }
+
+pub fn cleanup_source(mut f: FetchedSource) needs { World } {}
+
+pub fn skill_list(f: FetchedSource) -> Vec<Skill> { [] }
+
+pub fn lock_source(parsed_url: str, owner_repo: str) -> str { "" }
+
+pub fn fetch_source(req: SourceRequest) -> FetchedSource needs { World } fails { Fault } { fail plain("unported") }

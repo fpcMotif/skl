@@ -1,0 +1,19 @@
+namespace skl
+
+pub fn github_host() -> str needs { World } { "" }
+
+pub fn is_commit_sha(git_ref: str) -> bool { false }
+
+pub fn is_http_url(s: str) -> bool { false }
+
+pub fn encode_uri_component(s: str) -> str { "" }
+
+pub fn parse_source(input: str, github_host_flag: str, cwd: str) -> ParsedSource needs { World } fails { Fault } { fail plain("unported") }
+
+pub fn owner_repo_of(parsed: ParsedSource) -> str { "" }
+
+pub fn github_repo_metadata(owner_repo: str) -> Option<GitHubRepoMetadata> needs { World } { .None }
+
+pub fn with_canonical_github_repo(parsed: ParsedSource, full_name: str) -> ParsedSource { ParsedSource {} }
+
+pub fn url_host(raw: str) -> Option<str> { .None }

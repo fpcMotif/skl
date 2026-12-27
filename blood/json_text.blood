@@ -1,0 +1,196 @@
+namespace skl
+
+@derive(Copy, Eq)
+pub enum JsonStyle { Js, Go }
+
+pub fn push_json_text(mut out: str, text: str, style: JsonStyle) {
+    out.push("\"")
+    for c in text.chars() {
+        if c == 34 { out.push("\\\"") }
+        else if c == 92 { out.push("\\\\") }
+        else if c == 8 { out.push("\\b") }
+        else if c == 12 { out.push("\\f") }
+        else if c == 10 { out.push("\\n") }
+        else if c == 13 { out.push("\\r") }
+        else if c == 9 { out.push("\\t") }
+        else if c < 32 || (style == .Go && (c == '<' || c == '>' || c == '&' || c == 0x2028 || c == 0x2029)) {
+            out.push("\\u")
+            push_hex4(mut out, c)
+        }
+        else { std.text.push_scalar(mut out, c) }
+    }
+    out.push("\"")
+}
+
+pub fn json_text(text: str, style: JsonStyle) -> str {
+    let s = std.text.with_capacity(text.len() + 2)
+    push_json_text(mut s, text, style)
+    s
+}
+
+priv fn push_break(mut out: str, depth: u64, indent: str) {
+    if indent.is_empty() { return }
+    out.push("\n")
+    for _ in 0..depth { out.push(indent) }
+}
+
+pub fn push_json_value(mut out: str, v: std.json.Value, style: JsonStyle, indent: str, depth: u64) {
+    match v {
+        .Null => out.push("null")
+        .Bool { value } => out.push(if value { "true" } else { "false" })
+        .Number { value } => out.push(value.text)
+        .Str { value } => push_json_text(mut out, value, style)
+        .List { items } => {
+            if items.len() == 0 { out.push("[]"); return }
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                push_break(mut out, depth + 1, indent)
+                push_json_value(mut out, items[i], style, indent, depth + 1)
+            }
+            push_break(mut out, depth, indent)
+            out.push("]")
+        }
+        .Object { keys, values } => {
+            if keys.len() == 0 { out.push("{}"); return }
+            out.push("{")
+            for i in 0..keys.len() {
+                if i > 0 { out.push(",") }
+                push_break(mut out, depth + 1, indent)
+                push_json_text(mut out, keys[i], style)
+                out.push(if indent.is_empty() { ":" } else { ": " })
+                push_json_value(mut out, values[i], style, indent, depth + 1)
+            }
+            push_break(mut out, depth, indent)
+            out.push("}")
+        }
+    }
+}
+
+pub fn json_pretty(v: std.json.Value, style: JsonStyle) -> str {
+    let s = ""
+    push_json_value(mut s, v, style, "  ", 0)
+    s
+}
+
+pub fn json_compact(v: std.json.Value, style: JsonStyle) -> str {
+    let s = ""
+    push_json_value(mut s, v, style, "", 0)
+    s
+}
+
+pub fn json_parse(text: str) -> Option<std.json.Value> {
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+    .Some(v)
+}
+
+pub fn json_str(v: std.json.Value, key: str) -> str {
+    let .Some(found) = v.get_view(key) else { return "" }
+    if found.as_str() is .Some(s) { s } else { "" }
+}
+
+pub fn json_has(v: std.json.Value, key: str) -> bool { v.get_view(key).is_some() }
+
+pub fn json_bool(v: std.json.Value, key: str) -> Option<bool> {
+    let .Some(found) = v.get_view(key) else { return .None }
+    found.as_bool()
+}
+
+pub fn json_u64(v: std.json.Value, key: str) -> Option<u64> {
+    let .Some(found) = v.get_view(key) else { return .None }
+    found.as_u64()
+}
+
+pub fn json_items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..v.len() { if v.at_view(i) is .Some(item) { out.push(item.to_owned()) } }
+    out
+}
+
+pub fn json_strs(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..v.len() {
+        if v.at_view(i) is .Some(item) { if item.as_str() is .Some(s) { out.push(s) } }
+    }
+    out
+}
+
+pub fn json_keys(v: std.json.Value) -> Vec<str> {
+    match v {
+        .Object { keys, .. } => {
+            let out: Vec<str> = []
+            for i in 0..keys.len() { out.push(keys[i].clone()) }
+            out
+        }
+        _ => []
+    }
+}
+
+pub fn jstr(s: str) -> std.json.Value { .Str { value: s.clone() } }
+
+pub fn jbool(b: bool) -> std.json.Value { .Bool { value: b } }
+
+pub fn jnum(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+
+pub fn jlist(items: Vec<std.json.Value>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for v in items { out.push(v.clone()) }
+    std.json.Value.List { items: out.items }
+}
+
+pub fn jstrs(items: Vec<str>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for s in items { out.push(jstr(s)) }
+    jlist(out)
+}
+
+pub struct JsonObj { priv keys: Vec<str> = [], priv values: Vec<std.json.Value> = [] }
+
+pub fn JsonObj.from_value(v: std.json.Value) -> JsonObj {
+    let o = JsonObj {}
+    if v is .Object { keys, values } { for i in 0..keys.len() { o.set(keys[i], values[i]) } }
+    o
+}
+
+pub fn JsonObj.index(o: JsonObj, key: str) -> Option<u64> {
+    for i in 0..o.keys.len() { if o.keys[i] == key { return .Some(i) } }
+    .None
+}
+
+pub fn JsonObj.has(o: JsonObj, key: str) -> bool { o.index(key).is_some() }
+
+pub fn JsonObj.set(mut o: JsonObj, key: str, v: std.json.Value) {
+    if o.index(key) is .Some(i) {
+        o.values[i] = v.clone()
+        return
+    }
+    o.keys.push(key.clone())
+    o.values.push(v.clone())
+}
+
+pub fn JsonObj.set_str(mut o: JsonObj, key: str, s: str) { o.set(key, jstr(s)) }
+
+pub fn JsonObj.set_opt(mut o: JsonObj, key: str, s: str) { if !s.is_empty() { o.set(key, jstr(s)) } }
+
+pub fn JsonObj.del(mut o: JsonObj, key: str) {
+    let .Some(at) = o.index(key) else { return }
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    for i in 0..o.keys.len() {
+        if i == at { continue }
+        keys.push(o.keys[i].clone())
+        values.push(o.values[i].clone())
+    }
+    o.keys = keys
+    o.values = values
+}
+
+pub fn JsonObj.key_list(o: JsonObj) -> Vec<str> { o.keys.clone() }
+
+pub fn JsonObj.value(o: JsonObj) -> std.json.Value {
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    let b = std.json.ObjectBuilder { keys: keys.items, values: values.items }
+    for i in 0..o.keys.len() { b.push(o.keys[i], o.values[i]) }
+    b.finish()
+}

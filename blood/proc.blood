@@ -1,0 +1,73 @@
+namespace skl
+
+pub struct ProcOut {
+    pub started: bool = false
+    pub code: i64 = -1
+    pub stdout: Vec<u8> = []
+    pub stderr: Vec<u8> = []
+    pub timed_out: bool = false
+    pub truncated: bool = false
+}
+
+pub fn ProcOut.ok(p: ProcOut) -> bool { p.started && p.code == 0 }
+
+pub fn ProcOut.text(p: ProcOut) -> str { std.text.from_utf8_lossy(p.stdout) }
+
+pub fn ProcOut.err_text(p: ProcOut) -> str { std.text.from_utf8_lossy(p.stderr) }
+
+pub struct ProcReq {
+    pub program: str
+    pub args: Vec<str> = []
+    pub cwd: str = ""
+    pub env: Vec<(str, str)> = []
+    pub timeout_ms: u64 = 0
+    pub limit: u64 = 0
+}
+
+pub fn env_with(overrides: Vec<(str, str)>) -> Vec<str> needs { App } {
+    let merged: Vec<str> = []
+    for pair in App.environ() {
+        let hit = false
+        for o in overrides { if o.0 == pair.0 { hit = true } }
+        if !hit { merged.push("${pair.0}=${pair.1}") }
+    }
+    for o in overrides { merged.push("${o.0}=${o.1}") }
+    merged
+}
+
+pub fn ProcReq.command(r: ProcReq) -> std.sys.Command needs { App } {
+    let cmd = std.sys.command(r.program)
+    for a in r.args { std.sys.arg(mut cmd, a) }
+    cmd.cwd = r.cwd.clone()
+    if !r.env.is_empty() { cmd.env = .Some(env_with(r.env)) }
+    cmd.timeout_ns = r.timeout_ms * 1000000
+    cmd
+}
+
+pub fn exit_code(status: std.sys.Exit) -> i64 {
+    match status {
+        .Code { code } => code.to_i64()
+        .Signal { number } => 128 + number.to_i64()
+        .Unknown => -1
+    }
+}
+
+pub fn run_proc(r: ProcReq) -> ProcOut needs { App, std.sys.Process } {
+    match try std.sys.run_bytes(r.command(), r.limit) {
+        .Ok(got) => ProcOut { started: true, code: exit_code(got.status), stdout: got.stdout.clone(), stderr: got.stderr.clone(), timed_out: got.timed_out, truncated: got.truncated }
+        .Err(e) => ProcOut { started: e.kind == .TimedOut, timed_out: e.kind == .TimedOut }
+    }
+}
+
+pub fn look_path(name: str) -> Option<str> needs { App, std.sys.Fs } {
+    if name.contains("/") { return if executable(name) { .Some(name.clone()) } else { .None } }
+    for dir in App.env("PATH").split(":") {
+        let p = join(if dir.is_empty() { "." } else { dir }, name)
+        if executable(p) { return .Some(p) }
+    }
+    .None
+}
+
+priv fn executable(p: str) -> bool needs { std.sys.Fs } {
+    if follow_stat(p) is .Some(st) { st.kind == .File && (st.mode & 73) != 0 } else { false }
+}

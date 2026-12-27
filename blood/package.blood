@@ -1,0 +1,11 @@
+Package {
+    name: "skl"
+    version: "0.9.1"
+    entry: "skl.main"
+    deps: [
+        Dep { name: "yaml", source: .Blood }
+        Dep { name: "tar", source: .Blood }
+        Dep { name: "zip", source: .Blood }
+    ]
+    ffi: Ffi {}
+}

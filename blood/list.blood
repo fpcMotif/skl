@@ -1,0 +1,17 @@
+namespace skl
+
+pub fn split_agent_list(token: str) -> Vec<str> { [] }
+
+pub fn invalid_agent_names(requested: Vec<str>) -> Vec<str> { [] }
+
+pub fn is_dir_or_symlink_to_dir(e: std.sys.DirEntry, full_path: str) -> bool needs { std.sys.Fs } { false }
+
+pub fn has_skill_md(dir: str) -> bool needs { std.sys.Fs } { false }
+
+pub fn list_installed_skills(opts: ListOptions) -> Vec<InstalledSkill> needs { World } fails { Fault } { fail plain("unported") }
+
+pub fn shorten_path(full_path: str, cwd: str) -> str needs { World } { "" }
+
+pub fn agent_display_names(agents: Vec<str>) -> Vec<str> { [] }
+
+pub fn run_list(args: Vec<str>, cwd: str) -> u8 needs { World } { 0 }

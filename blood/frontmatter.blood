@@ -1,0 +1,15 @@
+namespace skl
+
+pub fn set_frontmatter_name(raw: str, name: str) -> str { "" }
+
+pub fn parse_frontmatter(raw: str) -> (std.json.Value, str) fails { Fault } { fail plain("unported") }
+
+pub fn validate_skill_metadata(data: std.json.Value) -> (str, str) fails { Fault } { fail plain("unported") }
+
+pub fn should_install_internal_skills() -> bool needs { App } { false }
+
+pub fn parse_skill_md(path: str, include_internal: bool) -> Option<Skill> needs { World } fails { Fault } { fail plain("unported") }
+
+pub fn parse_skill_md_metadata_only(path: str, include_internal: bool) -> Option<Skill> needs { World } fails { Fault } { fail plain("unported") }
+
+pub fn is_internal_skill(metadata: std.json.Value) -> bool { false }

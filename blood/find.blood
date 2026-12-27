@@ -1,0 +1,5 @@
+namespace skl
+
+pub fn find_json_requested(args: Vec<str>) -> bool { false }
+
+pub fn run_find(args: Vec<str>, cwd: str) -> u8 needs { Session } { 0 }

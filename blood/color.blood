@@ -1,0 +1,35 @@
+namespace skl
+
+pub struct Ansi {
+    pub reset: str = ""
+    pub bold: str = ""
+    pub dim: str = ""
+    pub text: str = ""
+    pub cyan: str = ""
+    pub yellow: str = ""
+    pub green: str = ""
+    pub red: str = ""
+}
+
+pub fn ansi_on() -> Ansi {
+    Ansi {
+        reset: "\u{1b}[0m", bold: "\u{1b}[1m", dim: "\u{1b}[38;5;102m", text: "\u{1b}[38;5;145m"
+        cyan: "\u{1b}[36m", yellow: "\u{1b}[33m", green: "\u{1b}[32m", red: "\u{1b}[31m"
+    }
+}
+
+pub fn ansi() -> Ansi needs { App } { if App.color() { ansi_on() } else { Ansi {} } }
+
+pub fn color_enabled(extra: Vec<str>) -> bool needs { App } {
+    let argv = App.args()
+    if !App.env("NO_COLOR").is_empty() || argv.contains("--no-color") || extra.contains("--no-color") { return false }
+    !App.env("FORCE_COLOR").is_empty() || argv.contains("--color") || extra.contains("--color") || !App.env("CI").is_empty() || (App.stdout_tty() && App.env("TERM") != "dumb")
+}
+
+pub fn refresh_colors(extra: Vec<str>) -> bool needs { App } {
+    let on = color_enabled(extra)
+    App.set_color(on)
+    on
+}
+
+pub fn clear_line() -> str needs { App } { if App.stdout_tty() { "\r\u{1b}[K" } else { "" } }

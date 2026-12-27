@@ -1,0 +1,3 @@
+namespace skl
+
+pub fn parse_skills_field(entries: Vec<std.json.Value>, declarer: str) -> ParsedSkillsField needs { World } { ParsedSkillsField {} }

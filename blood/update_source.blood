@@ -1,0 +1,23 @@
+namespace skl
+
+pub fn update_source_from_local(e: LocalLockEntry) -> UpdateSourceEntry { UpdateSourceEntry {} }
+
+pub fn update_source_from_global(e: SkillLockEntry) -> UpdateSourceEntry { UpdateSourceEntry {} }
+
+pub fn format_source_input(source_url: str, git_ref: str) -> str { "" }
+
+pub fn is_bare_shorthand(source: str) -> bool { false }
+
+pub fn build_local_clone_source(e: UpdateSourceEntry) -> str { "" }
+
+pub fn build_github_compare_url(clone_source: str, installed: str, upstream: str) -> str needs { World } { "" }
+
+pub fn should_use_full_depth_for_update(e: UpdateSourceEntry) -> bool { false }
+
+pub fn build_update_install_source(e: UpdateSourceEntry) -> str needs { World } { "" }
+
+pub fn build_local_update_source(e: UpdateSourceEntry) -> str needs { World } { "" }
+
+pub fn normalize_reloc_path(p: str) -> str { "" }
+
+pub fn resolve_skill_locations(locked_names: Vec<str>, locked_paths: Map<str, str>, locked_source_names: Map<str, str>, discovered: Vec<DiscoveredSkillLocation>, exact_path_disambiguates: bool) -> SkillLocationResolution { SkillLocationResolution {} }

@@ -1,0 +1,5 @@
+namespace skl
+
+pub fn run_install_from_lock(args: Vec<str>, cwd: str) -> u8 needs { Session } { 0 }
+
+pub fn restore_install(f: FetchedSource, skills: Vec<str>, agents: Vec<str>, frozen: Option<LocalLockFile>, mode: InstallMode, via: str, cwd: str) -> SourceInstallResult needs { World } { SourceInstallResult {} }

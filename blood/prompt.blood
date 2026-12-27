@@ -1,0 +1,27 @@
+namespace skl
+
+@derive(Copy, Eq)
+pub enum Style { Bold, Dim, Italic, Underline, Inverse, Strike, Black, Red, Green, Yellow, Blue, Magenta, Cyan, White, Gray, BgCyan }
+
+@derive(Copy)
+pub struct Term {
+    pub interactive: bool = false
+    pub unicode: bool = true
+    pub color: bool = false
+}
+
+pub fn new_term(interactive: bool) -> Term needs { Session } { Term {} }
+
+pub fn Term.confirm(t: Term, o: ConfirmOptions) -> bool needs { Session } fails { Fault } { fail plain("unported") }
+
+pub fn Term.select(t: Term, o: SelectOptions) -> str needs { Session } fails { Fault } { fail plain("unported") }
+
+pub fn Term.multi_select(t: Term, o: MultiSelectOptions) -> Vec<str> needs { Session } fails { Fault } { fail plain("unported") }
+
+pub fn Term.search_multi_select(t: Term, o: SearchMultiSelectOptions) -> Vec<u64> needs { Session } fails { Fault } { fail plain("unported") }
+
+pub fn Term.paint(t: Term, text: str, styles: Vec<Style>) -> str { "" }
+
+pub fn Term.hint(t: Term, h: str) -> str { "" }
+
+pub fn confirm_or_line(t: Term, message: str) -> bool needs { Session } { false }

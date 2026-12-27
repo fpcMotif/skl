@@ -1,0 +1,15 @@
+namespace skl
+
+pub fn read_zip_archive(data: Vec<u8>, max_extracted_bytes: u64, max_entries: u64) -> Vec<SkillFile> fails { Fault } { fail plain("unported") }
+
+pub fn extract_tar(data: Vec<u8>, dest_dir: str, is_gzip: bool, max_extracted_bytes: u64, max_entries: u64) needs { World } fails { Fault } { fail plain("unported") }
+
+pub fn write_archive_files(dir: str, files: Vec<SkillFile>) needs { World } fails { Fault } { fail plain("unported") }
+
+pub fn single_top_level_dir(dir: str) -> str needs { World } { "" }
+
+pub fn download_source(raw_url: str, limits: DownloadLimits) -> DownloadedSource needs { World } fails { Fault } { fail plain("unported") }
+
+pub fn download_repo_tarball(owner_repo: str, git_ref: str, token: str) -> Option<DownloadedSource> needs { World } { .None }
+
+pub fn tarball_commit(d: DownloadedSource) -> str needs { World } { "" }

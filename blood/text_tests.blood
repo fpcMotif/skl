@@ -1,0 +1,72 @@
+namespace skl
+
+test "sanitize_name keeps clean names and folds the rest" {
+    assert sanitize_name("web-design") == "web-design"
+    assert sanitize_name("") == "unnamed-skill"
+    assert sanitize_name("../..") == "unnamed-skill"
+    assert sanitize_name("My Skill!!  v2") == "my-skill-v2"
+    assert sanitize_name("a--b") == "a-b"
+    assert sanitize_name("caf\u{e9}") == "caf"
+    assert sanitize_name("git-review@acme") == "git-review-acme"
+    assert sanitize_name(std.text.repeat("x", 300)).len() == 255
+}
+
+test "strip_terminal_escapes drops escape sequences and control bytes" {
+    assert strip_terminal_escapes("\u{1b}[31mred\u{1b}[0m") == "red"
+    assert strip_terminal_escapes("a\u{1b}]0;title\u{7}b") == "ab"
+    assert strip_terminal_escapes("a\u{1b}]8;;http://x\u{1b}\\b") == "ab"
+    assert strip_terminal_escapes("a\u{1b}Pq\u{1b}\\b") == "ab"
+    assert strip_terminal_escapes("a\u{9b}b\r\tc\u{7f}") == "ab\tc"
+    assert strip_terminal_escapes("tail\u{1b}") == "tail"
+}
+
+test "sanitize_metadata folds line breaks and trims" {
+    assert sanitize_metadata("  a b  ") == "a b"
+    assert sanitize_metadata("a\r\n\nb\n") == "a b"
+    assert sanitize_metadata("\u{3000}x\u{a0}") == "x"
+}
+
+test "go_quote matches strconv.Quote" {
+    assert go_quote("a\"b\\c\n\t\u{1}") == "\"a\\\"b\\\\c\\n\\t\\x01\""
+    assert go_quote("\u{e9}\u{200b}") == "\"\u{e9}\\u200b\""
+}
+
+test "paths follow filepath semantics" {
+    assert join("/a/b", "../c") == "/a/c"
+    assert join("", "") == ""
+    assert join("a", "") == "a"
+    assert base_name("/a/b/") == "b"
+    assert dir_name("/a/b") == "/a"
+    assert dir_name("a") == "."
+    assert is_within("/a", "/a/b") && !is_within("/a", "/ab")
+    assert !is_strictly_within("/a", "/a/")
+}
+
+test "json text follows JSON.stringify and encoding/json" {
+    assert json_text("a<b>&\u{2028}\n\u{1}", .Js) == "\"a<b>&\u{2028}\\n\\u0001\""
+    assert json_text("a<b>&\u{2028}", .Go) == "\"a\\u003cb\\u003e\\u0026\\u2028\""
+    let o = JsonObj {}
+    o.set_str("b", "x")
+    o.set("a", jstrs(["1"]))
+    o.set_opt("skip", "")
+    assert json_pretty(o.value(), .Js) == "{\n  \"b\": \"x\",\n  \"a\": [\n    \"1\"\n  ]\n}"
+}
+
+test "cli parser handles groups, lists and terminators" {
+    let spec: Vec<CliOpt> = [
+        CliOpt { name: "yes", short: "y" }
+        CliOpt { name: "global", short: "g" }
+        CliOpt { name: "agent", kind: .List, short: "a" }
+        CliOpt { name: "owner", kind: .One }
+    ]
+    let p = parse_cli_args(["-gy", "x", "-a", "claude-code", "codex", "--owner=v", "--nope", "--", "-q"], spec)
+    assert p.flag("yes") && p.flag("global")
+    assert p.values("agent") == ["claude-code", "codex"]
+    assert p.values("owner") == ["v"]
+    assert p.unknown == ["--nope"]
+    assert p.positionals == ["x", "-q"]
+    assert p.saw_terminator
+    let q = parse_cli_args(["--owner", "-y", "--yes=1", "-a", "one", "two"], spec)
+    assert q.errors.len() == 2 && q.flag("yes")
+    assert q.trailing_list_option == "agent"
+}

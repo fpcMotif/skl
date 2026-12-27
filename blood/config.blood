@@ -1,0 +1,11 @@
+namespace skl
+
+pub fn parse_skills_sh_paths(content: str) -> Vec<str> { [] }
+
+pub fn skills_sh_search_dirs(base_path: str) -> Vec<str> needs { World } { [] }
+
+pub fn canonical_skills_dir(global: bool, cwd: str) -> str needs { App } { "" }
+
+pub fn set_config_key(key: str, value: str) needs { World } fails { Fault } { fail plain("unported") }
+
+pub fn get_config_key(key: str) -> str needs { World } fails { Fault } { fail plain("unported") }

@@ -1,0 +1,47 @@
+namespace skl
+
+pub fn is_path_safe(base: str, target: str) -> bool { false }
+
+pub fn paths_overlap(a: str, b: str) -> bool needs { World } { false }
+
+pub fn agent_root_segment(skills_dir: str) -> str { "" }
+
+pub fn should_skip_project_agent_dir(agent: str, global: bool, cwd: str, create_missing: bool, mut batch: InstallBatch) -> bool needs { World } { false }
+
+pub fn install_cwd(cwd: str) -> str needs { App } { "" }
+
+pub fn new_install_batch(global: bool, cwd: str, canonical_base: str, root_seed: Map<str, bool>) -> InstallBatch needs { World } { InstallBatch {} }
+
+pub fn agent_base_dir_with_canonical(agent: str, global: bool, cwd: str, eve_subagent: str, canonical_base: str) -> str needs { World } { "" }
+
+pub fn agent_base_dir(agent: str, global: bool, cwd: str, eve_subagent: str) -> str needs { World } { "" }
+
+pub fn install_path(name: str, agent: str, global: bool, cwd: str) -> str needs { World } { "" }
+
+pub fn canonical_path(name: str, global: bool, cwd: str) -> str needs { World } { "" }
+
+pub fn is_skill_installed(name: str, agent: str, global: bool, cwd: str, eve_subagent: str) -> bool needs { World } { false }
+
+pub fn find_category_dir_skills(target: str) -> Vec<str> needs { World } { [] }
+
+pub fn copy_skill_directory(src: str, dest: str, agent: str, verbose: bool) needs { World } fails { Fault } { fail plain("unported") }
+
+pub fn install_skill_for_agent(skill: Skill, agent: str, opts: InstallOptions) -> InstallResult needs { World } { InstallResult {} }
+
+pub fn install_skill_with_batch(skill: Skill, agent: str, opts: InstallOptions, mut batch: InstallBatch) -> InstallResult needs { World } { InstallResult {} }
+
+pub fn set_installed_skill_name(path: str, name: str) needs { World } fails { Fault } { fail plain("unported") }
+
+pub fn probe_project_agent_roots(targets: Vec<InstallTarget>, global: bool, cwd: str) -> Map<str, bool> needs { World } { Map.new() }
+
+pub fn agent_label(agent: str) -> str { "" }
+
+pub fn build_install_targets(agents: Vec<str>, eve_subagents: Vec<str>) -> Vec<InstallTarget> { [] }
+
+pub fn default_install_mode(targets: Vec<InstallTarget>) -> InstallMode { .Unset }
+
+pub fn skip_agents_without_global_dir(targets: Vec<str>, global: bool, explicit: bool, to: Sink) -> Vec<str> needs { World } { [] }
+
+pub fn split_agents_by_type(agents: Vec<str>, global: bool) -> (Vec<str>, Vec<str>) { ([], []) }
+
+pub fn is_interactive() -> bool needs { World } { false }

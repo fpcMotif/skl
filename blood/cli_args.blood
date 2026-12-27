@@ -1,0 +1,165 @@
+namespace skl
+
+@derive(Copy, Eq)
+pub enum CliKind { Flag, One, List }
+
+pub struct CliOpt {
+    pub name: str
+    pub kind: CliKind = .Flag
+    pub short: str = ""
+    pub value: str = ""
+}
+
+pub struct ParsedCli {
+    pub bools: Vec<str> = []
+    pub strings: Vec<(str, str)> = []
+    pub flag_order: Vec<str> = []
+    pub positionals: Vec<str> = []
+    pub unknown: Vec<str> = []
+    pub errors: Vec<Fault> = []
+    pub trailing_list_option: str = ""
+    pub saw_terminator: bool = false
+}
+
+pub fn ParsedCli.flag(p: ParsedCli, name: str) -> bool { p.bools.contains(name) }
+
+pub fn ParsedCli.values(p: ParsedCli, name: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for kv in p.strings { if kv.0 == name { found.push(kv.1.clone()) } }
+    found
+}
+
+pub fn ParsedCli.has_value(p: ParsedCli, name: str) -> bool {
+    for kv in p.strings { if kv.0 == name { return true } }
+    false
+}
+
+priv fn opt_named(spec: Vec<CliOpt>, name: str) -> Option<u64> {
+    for i in 0..spec.len() { if spec[i].name == name { return .Some(i) } }
+    .None
+}
+
+priv fn opt_short(spec: Vec<CliOpt>, short: str) -> Option<u64> {
+    if short.is_empty() { return .None }
+    for i in 0..spec.len() { if spec[i].short == short { return .Some(i) } }
+    .None
+}
+
+priv fn value_label(o: CliOpt) -> str { non_empty(o.value, "a value") }
+
+priv fn option_token(tok: str) -> bool { tok.len() > 1 && tok.starts_with("-") }
+
+priv fn char_len(s: str, at: u64) -> u64 {
+    let b = s.byte(at)
+    if b < 0x80 { 1 } else if b < 0xe0 { 2 } else if b < 0xf0 { 3 } else { 4 }
+}
+
+priv fn short_flag(spec: Vec<CliOpt>, short: str) -> bool {
+    if opt_short(spec, short) is .Some(i) { spec[i].kind == .Flag } else { false }
+}
+
+priv fn expand_group(arg: str, spec: Vec<CliOpt>, mut tokens: Vec<str>) {
+    let j: u64 = 1
+    while j < arg.len() {
+        let next = j + char_len(arg, j)
+        let s = arg[j..next].clone()
+        let flag = short_flag(spec, s)
+        let glued = next < arg.len() && arg.byte(next) == '='
+        if (flag && glued) || (!flag && opt_short(spec, s).is_some()) {
+            tokens.push("-${arg[j..arg.len()]}")
+            return
+        }
+        tokens.push("-$s")
+        j = next
+    }
+}
+
+priv fn expand_short_groups(args: Vec<str>, spec: Vec<CliOpt>) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let literal = false
+    for arg in args {
+        if literal || arg == "--" {
+            literal = true
+            tokens.push(arg.clone())
+        } else if arg.len() > 2 && arg.byte(0) == '-' && arg.byte(1) != '-' && short_flag(spec, arg[1..1 + char_len(arg, 1)]) {
+            expand_group(arg, spec, mut tokens)
+        } else { tokens.push(arg.clone()) }
+    }
+    tokens
+}
+
+priv fn take_values(mut res: ParsedCli, tokens: Vec<str>, at: u64, o: CliOpt, raw: str) -> u64 {
+    if at + 1 >= tokens.len() {
+        res.errors.push(err_option_requires_value(raw, value_label(o)))
+        return at
+    }
+    if tokens[at + 1].is_empty() || tokens[at + 1].starts_with("-") {
+        res.errors.push(err_option_requires_value(raw, value_label(o)))
+        return if tokens[at + 1].is_empty() { at + 1 } else { at }
+    }
+    let i = at + 1
+    res.strings.push((o.name.clone(), tokens[i].clone()))
+    res.flag_order.push(o.name.clone())
+    if o.kind == .List {
+        while i + 1 < tokens.len() && tokens[i + 1] != "--" && !option_token(tokens[i + 1]) {
+            i += 1
+            res.strings.push((o.name.clone(), tokens[i].clone()))
+            res.trailing_list_option = o.name.clone()
+        }
+    }
+    i
+}
+
+priv fn take_inline(mut res: ParsedCli, o: CliOpt, raw: str, value: str) {
+    if value.is_empty() {
+        res.errors.push(err_option_requires_value(raw, value_label(o)))
+        return
+    }
+    res.strings.push((o.name.clone(), value.clone()))
+    res.flag_order.push(o.name.clone())
+}
+
+priv fn take_flag(mut res: ParsedCli, o: CliOpt, raw: str, glued: bool) {
+    if glued {
+        res.errors.push(err_option_takes_no_value(raw))
+        return
+    }
+    if !res.bools.contains(o.name) { res.bools.push(o.name.clone()) }
+    res.flag_order.push(o.name.clone())
+}
+
+pub fn parse_cli_args(args: Vec<str>, spec: Vec<CliOpt>) -> ParsedCli {
+    let res = ParsedCli {}
+    let tokens = expand_short_groups(args, spec)
+    let i: u64 = 0
+    while i < tokens.len() {
+        let tok = tokens[i].clone()
+        res.trailing_list_option = ""
+        if tok == "--" {
+            res.saw_terminator = true
+            for k in i + 1..tokens.len() { res.positionals.push(tokens[k].clone()) }
+            break
+        }
+        if tok.starts_with("--") {
+            let split = cut(tok[2..tok.len()], "=")
+            let name = if split is .Some(kv) { kv.0.clone() } else { tok[2..tok.len()].clone() }
+            let raw = "--$name"
+            if opt_named(spec, name) is .Some(at) {
+                if spec[at].kind == .Flag { take_flag(mut res, spec[at], raw, split.is_some()) }
+                else if split is .Some(kv) { take_inline(mut res, spec[at], raw, kv.1) }
+                else { i = take_values(mut res, tokens, i, spec[at], raw) }
+            } else { res.unknown.push(raw) }
+        } else if option_token(tok) {
+            let end = 1 + char_len(tok, 1)
+            let raw = "-${tok[1..end]}"
+            let rest = tok[end..tok.len()].clone()
+            if opt_short(spec, tok[1..end]) is .Some(at) {
+                if spec[at].kind == .Flag { take_flag(mut res, spec[at], raw, rest.starts_with("=")) }
+                else if !rest.is_empty() { take_inline(mut res, spec[at], raw, strip_prefix(rest, "=")) }
+                else { i = take_values(mut res, tokens, i, spec[at], raw) }
+            } else { res.unknown.push(raw) }
+        } else { res.positionals.push(tok.clone()) }
+        i += 1
+    }
+    res
+}

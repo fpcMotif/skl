@@ -1,0 +1,5 @@
+namespace skl
+
+pub fn parse_sync_options(args: Vec<str>) -> SyncOptions { SyncOptions {} }
+
+pub fn run_sync(args: Vec<str>, opts: SyncOptions, cwd: str) -> u8 needs { Session } { 0 }

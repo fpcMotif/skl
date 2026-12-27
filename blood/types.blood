@@ -1,0 +1,446 @@
+namespace skl
+
+pub const VERSION: str = "0.9.1"
+
+@derive(Copy, Eq)
+pub enum InstallMode { Unset, Symlink, Copy, Link }
+
+pub fn InstallMode.name(m: InstallMode) -> str {
+    match m {
+        .Unset => ""
+        .Symlink => "symlink"
+        .Copy => "copy"
+        .Link => "link"
+    }
+}
+
+pub fn install_mode_of(s: str) -> InstallMode {
+    if s == "symlink" { .Symlink } else if s == "copy" { .Copy } else if s == "link" { .Link } else { .Unset }
+}
+
+pub struct Skill {
+    pub name: str = ""
+    pub description: str = ""
+    pub path: str = ""
+    pub raw_content: str = ""
+    pub plugin_name: str = ""
+    pub metadata: std.json.Value = .Null
+    pub renamed_from: str = ""
+}
+
+pub struct ParsedSource {
+    pub kind: str = ""
+    pub url: str = ""
+    pub subpath: str = ""
+    pub local_path: str = ""
+    pub git_ref: str = ""
+    pub skill_filter: str = ""
+}
+
+pub struct SkillFile {
+    pub path: str = ""
+    pub content: Vec<u8> = []
+}
+
+pub struct WellKnownEntry {
+    pub version: str = ""
+    pub name: str = ""
+    pub description: str = ""
+    pub files: Vec<str> = []
+    pub base_url: str = ""
+    pub well_known_dir: str = ""
+    pub entry_type: str = ""
+    pub artifact_url: str = ""
+    pub digest: str = ""
+    pub raw: std.json.Value = .Null
+}
+
+pub struct WellKnownCandidate {
+    pub entries: Vec<WellKnownEntry> = []
+    pub resolved_base_url: str = ""
+    pub index_url: str = ""
+}
+
+pub struct WellKnownSkill {
+    pub name: str = ""
+    pub description: str = ""
+    pub content: str = ""
+    pub install_name: str = ""
+    pub source_url: str = ""
+    pub metadata: std.json.Value = .Null
+    pub files: Vec<SkillFile> = []
+    pub version: str = ""
+    pub digest: str = ""
+    pub index_entry: std.json.Value = .Null
+}
+
+pub struct PackPointer {
+    pub repo: str = ""
+    pub skill: str = ""
+    pub tree_hash: str = ""
+}
+
+pub struct RepoTreeEntry {
+    pub path: str = ""
+    pub kind: str = ""
+    pub sha: str = ""
+    pub size: u64 = 0
+    pub mode: str = ""
+}
+
+pub struct RepoTree {
+    pub sha: str = ""
+    pub branch: str = ""
+    pub tree: Vec<RepoTreeEntry> = []
+}
+
+pub struct SourceRequest {
+    pub source: str = ""
+    pub parsed: Option<ParsedSource> = .None
+    pub skills: Vec<str> = []
+    pub full_depth: bool = false
+    pub no_full_depth_retry: bool = false
+    pub include_internal: bool = false
+    pub include_duplicate_names: bool = false
+    pub no_blob: bool = false
+    pub yes: bool = false
+    pub cwd: str = ""
+    pub github_host: str = ""
+    pub defer_well_known_load: bool = false
+    pub locked_skill_paths: Vec<str> = []
+    pub warn_blob_fallback: bool = false
+}
+
+pub struct FetchedSkill {
+    pub skill: Skill = Skill {}
+    pub skill_path: str = ""
+    pub folder_hash: str = ""
+    pub computed_hash: str = ""
+    pub well_known_digest: str = ""
+    pub install_name: str = ""
+    pub source_url: str = ""
+    pub pack_pointer: Option<PackPointer> = .None
+    pub well_known_file_paths: Vec<str> = []
+    pub pending: Option<WellKnownEntry> = .None
+}
+
+pub struct FetchedSource {
+    pub input: str = ""
+    pub parsed: ParsedSource = ParsedSource {}
+    pub source_type: str = ""
+    pub source: str = ""
+    pub source_url: str = ""
+    pub git_ref: str = ""
+    pub commit: str = ""
+    pub root_dir: str = ""
+    pub temp_dir: str = ""
+    pub via: str = ""
+    pub skills: Vec<FetchedSkill> = []
+    pub tree: Option<RepoTree> = .None
+    pub blob_fallback: str = ""
+}
+
+pub struct DownloadedSource {
+    pub root_dir: str = ""
+    pub temp_dir: str = ""
+    pub kind: str = ""
+}
+
+pub struct DownloadLimits {
+    pub download_max_bytes: u64 = 0
+    pub extract_max_bytes: u64 = 0
+    pub extract_max_files: u64 = 0
+}
+
+pub struct NotionPack {
+    pub id: str = ""
+    pub name: str = ""
+    pub description: str = ""
+    pub version_id: str = ""
+}
+
+pub struct NotionDirectory {
+    pub id: str = ""
+    pub version_id: str = ""
+    pub url: str = ""
+}
+
+pub struct GitHubRepoInfo {
+    pub owner: str = ""
+    pub repo: str = ""
+    pub slug: str = ""
+    pub ssh_url: str = ""
+    pub host: str = ""
+}
+
+pub struct GitHubRepoMetadata {
+    pub is_private: bool = false
+    pub full_name: str = ""
+}
+
+pub struct RemoteSkillsRequest {
+    pub parsed: ParsedSource = ParsedSource {}
+    pub skills: Vec<str> = []
+}
+
+pub struct NpmSkillsRequest {
+    pub package: str = ""
+    pub skills: Vec<str> = []
+}
+
+pub struct ParsedSkillsField {
+    pub npm: Vec<NpmSkillsRequest> = []
+    pub remote: Vec<RemoteSkillsRequest> = []
+    pub errors: Vec<Fault> = []
+}
+
+pub struct SkillLockEntry {
+    pub source: str = ""
+    pub source_type: str = ""
+    pub source_url: str = ""
+    pub git_ref: str = ""
+    pub commit: str = ""
+    pub skill_path: str = ""
+    pub skill_name: str = ""
+    pub skill_folder_hash: str = ""
+    pub plugin_name: str = ""
+    pub source_base_url: str = ""
+    pub well_known_digest: str = ""
+    pub install_mode: str = ""
+    pub installed_at: str = ""
+    pub updated_at: str = ""
+}
+
+pub struct SkillLockFile {
+    pub version: u64 = 0
+    pub skills: Map<str, SkillLockEntry> = Map.new()
+    pub last_selected_agents: Vec<str> = []
+    pub raw: std.json.Value = .Null
+}
+
+pub struct LocalLockEntry {
+    pub source: str = ""
+    pub source_url: str = ""
+    pub git_ref: str = ""
+    pub commit: str = ""
+    pub source_type: str = ""
+    pub skill_path: str = ""
+    pub version: str = ""
+    pub via: str = ""
+    pub computed_hash: str = ""
+    pub skill_name: str = ""
+    pub subagents: Vec<str> = []
+    pub well_known_digest: str = ""
+    pub install_mode: str = ""
+}
+
+pub struct LocalLockFile {
+    pub version: u64 = 0
+    pub skills: Map<str, LocalLockEntry> = Map.new()
+    pub raw: std.json.Value = .Null
+}
+
+pub struct UpdateSourceEntry {
+    pub source: str = ""
+    pub source_url: str = ""
+    pub source_type: str = ""
+    pub git_ref: str = ""
+    pub skill_path: str = ""
+}
+
+pub struct DiscoveredSkillLocation {
+    pub name: str = ""
+    pub skill_path: str = ""
+}
+
+pub struct SkillLocationResolution {
+    pub deleted_skills: Vec<str> = []
+    pub ambiguous_skills: Vec<str> = []
+    pub resolved_paths: Map<str, str> = Map.new()
+}
+
+pub struct InstallTarget {
+    pub agent: str = ""
+    pub eve_subagent: str = ""
+}
+
+pub struct InstallOptions {
+    pub global: bool = false
+    pub cwd: str = ""
+    pub mode: InstallMode = .Unset
+    pub eve_subagent: str = ""
+    pub create_missing_agent_root: bool = false
+    pub verbose: bool = false
+}
+
+pub struct InstallResult {
+    pub success: bool = false
+    pub path: str = ""
+    pub canonical_path: str = ""
+    pub mode: InstallMode = .Unset
+    pub symlink_failed: bool = false
+    pub skipped: bool = false
+    pub skip_reason: str = ""
+    pub error: str = ""
+}
+
+pub struct InstallBatch {
+    pub cwd: str = ""
+    pub abs_cwd: str = ""
+    pub global: bool = false
+    pub canonical_base: str = ""
+    pub canonical_ready: Vec<str> = []
+    pub root_exists: Map<str, bool> = Map.new()
+    pub eval_dirs: Map<str, str> = Map.new()
+}
+
+pub struct InstalledSkill {
+    pub name: str = ""
+    pub description: str = ""
+    pub path: str = ""
+    pub canonical_path: str = ""
+    pub scope: str = ""
+    pub agents: Vec<str> = []
+    pub source: str = ""
+    pub source_url: str = ""
+    pub source_type: str = ""
+    pub plugin_name: str = ""
+    pub install_mode: str = ""
+    pub missing: bool = false
+    pub untracked: bool = false
+}
+
+pub struct ListOptions {
+    pub global: bool = false
+    pub cwd: str = ""
+    pub agents: Vec<str> = []
+    pub json: bool = false
+}
+
+pub struct AddOptions {
+    pub global: bool = false
+    pub copy: bool = false
+    pub agent: Vec<str> = []
+    pub verbose: bool = false
+    pub yes: bool = false
+    pub skill: Vec<str> = []
+    pub list: bool = false
+    pub full_depth: bool = false
+    pub all: bool = false
+    pub json: bool = false
+    pub rename: str = ""
+    pub subagent: Vec<str> = []
+    pub metadata: str = ""
+    pub dry_run: bool = false
+    pub force: bool = false
+    pub install_mode: InstallMode = .Unset
+    pub cwd: str = ""
+}
+
+pub struct ParsedAdd {
+    pub sources: Vec<str> = []
+    pub options: AddOptions = AddOptions {}
+    pub errors: Vec<Fault> = []
+}
+
+pub struct InstallFromSourceOptions {
+    pub skills: Vec<str> = []
+    pub agents: Vec<str> = []
+    pub via: str = ""
+    pub frozen_lock: Option<LocalLockFile> = .None
+    pub install_mode: InstallMode = .Unset
+    pub cwd: str = ""
+}
+
+pub struct SourceInstallResult {
+    pub installed: Vec<str> = []
+    pub failed: Vec<str> = []
+    pub error: str = ""
+}
+
+pub struct SyncOptions {
+    pub agent: Vec<str> = []
+    pub yes: bool = false
+    pub force: bool = false
+    pub verbose: bool = false
+    pub copy: bool = false
+    pub dry_run: bool = false
+    pub no_cleanup: bool = false
+    pub no_remote: bool = false
+    pub frozen_lockfile: Option<bool> = .None
+    pub recursive: bool = false
+    pub include: Vec<str> = []
+    pub exclude: Vec<str> = []
+    pub json: bool = false
+    pub errors: Vec<Fault> = []
+}
+
+pub struct RemoveOptions {
+    pub global: bool = false
+    pub agent: Vec<str> = []
+    pub yes: bool = false
+    pub all: bool = false
+    pub errors: Vec<Fault> = []
+}
+
+@derive(Copy, Eq)
+pub enum UpdateMode { Check, Update }
+
+pub struct SearchItem {
+    pub value: str = ""
+    pub label: str = ""
+    pub hint: str = ""
+    pub group: str = ""
+    pub detail: str = ""
+}
+
+pub struct LockedSection {
+    pub title: str = ""
+    pub items: Vec<SearchItem> = []
+    pub hidden_count: u64 = 0
+}
+
+pub struct SearchMultiSelectOptions {
+    pub message: str = ""
+    pub items: Vec<SearchItem> = []
+    pub max_visible: u64 = 0
+    pub initial: Vec<u64> = []
+    pub required: bool = false
+    pub locked: Option<LockedSection> = .None
+    pub no_search: bool = false
+    pub show_detail: bool = false
+    pub detail_lines: u64 = 0
+    pub hide_selected_summary: bool = false
+    pub select_groups: bool = false
+    pub select_all: bool = false
+}
+
+pub struct PromptOption {
+    pub value: str = ""
+    pub label: str = ""
+    pub hint: str = ""
+    pub disabled: bool = false
+}
+
+pub struct ConfirmOptions {
+    pub message: str = ""
+    pub active: str = ""
+    pub inactive: str = ""
+    pub default_no: bool = false
+}
+
+pub struct SelectOptions {
+    pub message: str = ""
+    pub options: Vec<PromptOption> = []
+    pub initial: str = ""
+    pub max_items: u64 = 0
+}
+
+pub struct MultiSelectOptions {
+    pub message: str = ""
+    pub options: Vec<PromptOption> = []
+    pub initial: Vec<str> = []
+    pub optional: bool = false
+    pub cursor_at: str = ""
+    pub max_items: u64 = 0
+}

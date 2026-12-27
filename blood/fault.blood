@@ -1,0 +1,146 @@
+namespace skl
+
+@derive(Copy, Eq)
+pub enum FaultTag { Plain, NotExist, Exist, Denied, NotDir, TimedOut, Cancelled, InvalidLocalLock, SkillExists, MissingRef, Digest }
+
+pub struct Fault {
+    pub code: str = ""
+    pub why: str = ""
+    pub fix: str = ""
+    pub tag: FaultTag = .Plain
+}
+
+pub fn plain(why: str) -> Fault { Fault { why: why.clone() } }
+
+pub fn diag(code: str, why: str) -> Fault { Fault { code: "SKILLS_$code", why: why.clone() } }
+
+pub fn diag_fix(code: str, why: str, fix: str) -> Fault { Fault { code: "SKILLS_$code", why: why.clone(), fix: fix.clone() } }
+
+pub fn Fault.text(f: Fault) -> str { if f.fix.is_empty() { f.why.clone() } else { "${f.why}\n${f.fix}" } }
+
+pub fn Fault.is_code(f: Fault, code: str) -> bool { f.code.len() == code.len() + 7 && f.code.starts_with("SKILLS_") && f.code.ends_with(code) }
+
+pub fn Fault.is_diagnostic(f: Fault) -> bool { !f.code.is_empty() || f.tag == .InvalidLocalLock }
+
+pub fn Fault.format(f: Fault) -> str {
+    if f.code.is_empty() { return f.text() }
+    let s = "[${f.code}] ${f.why}"
+    if !f.fix.is_empty() { s.push("\n╰▶ fix: ${f.fix.replace("\n", "\n        ")}") }
+    s
+}
+
+pub fn fault_of(op: str, e: std.sys.IoError) -> Fault {
+    let tag: FaultTag = match e.kind {
+        .NotFound => .NotExist
+        .Exists => .Exist
+        .Denied => .Denied
+        .NotDir => .NotDir
+        .TimedOut => .TimedOut
+        _ => .Plain
+    }
+    let msg = match e.kind {
+        .NotFound => "no such file or directory"
+        .Exists => "file exists"
+        .Denied => "permission denied"
+        .NotDir => "not a directory"
+        .IsDir => "is a directory"
+        .NotEmpty => "directory not empty"
+        .Invalid => "invalid argument"
+        .BrokenPipe => "broken pipe"
+        _ => std.sys.IoKind.message(e.kind)
+    }
+    Fault { why: "$op ${e.path}: $msg", tag }
+}
+
+priv fn bullet_list(head: str, names: Vec<str>) -> str {
+    let s = head.clone()
+    for n in names { s.push("\n  - $n") }
+    s
+}
+
+pub fn available_skills_fix(names: Vec<str>) -> str { if names.is_empty() { "" } else { bullet_list("Available skills:", names) } }
+
+pub fn err_invalid_agents(invalid: Vec<str>, valid: Vec<str>) -> Fault {
+    diag_fix("INVALID_AGENTS", "Invalid agents: ${std.text.join(invalid, ", ")}", "Valid agents: ${std.text.join(valid, ", ")}")
+}
+pub fn err_option_requires_value(option: str, value: str) -> Fault { diag("OPTION_REQUIRES_VALUE", "$option requires $value") }
+pub fn err_option_takes_no_value(option: str) -> Fault { diag("OPTION_TAKES_NO_VALUE", "$option does not take a value") }
+pub fn err_unknown_option(option: str) -> Fault { diag("UNKNOWN_OPTION", "Unknown option: $option") }
+pub fn err_invalid_option_value(option: str, expected: str) -> Fault { diag("INVALID_OPTION_VALUE", "$option must be $expected") }
+pub fn err_duplicate_option(option: str) -> Fault { diag("DUPLICATE_OPTION", "Only one $option value can be provided") }
+pub fn err_remove_all_with_names(example: str) -> Fault {
+    diag_fix("REMOVE_ALL_WITH_NAMES", "Cannot combine --all with specific skill names.", "Use `skills remove --all` to remove every skill, or omit --all to remove only the named skills.\n   Example: skills remove $example -y")
+}
+pub fn err_prompt_requires_tty() -> Fault {
+    diag("PROMPT_REQUIRES_TTY", "Interactive prompt required but stdin is not a TTY. Nothing was installed. Use --agent <name> (or --agent '*') and -y to run non-interactively.")
+}
+pub fn err_missing_argument(name: str) -> Fault { diag("MISSING_ARGUMENT", "Missing required argument: $name") }
+pub fn err_multiple_sources(received: Vec<str>) -> Fault { diag("MULTIPLE_SOURCES", "Expected one source, received ${received.len()}: ${std.text.join(received, ", ")}") }
+pub fn err_unknown_command(command: str) -> Fault { diag_fix("UNKNOWN_COMMAND", "Unknown command: $command", "Run skills --help for usage.") }
+pub fn err_remove_globally_tracked(skills: Vec<str>) -> Fault {
+    diag_fix("REMOVE_GLOBALLY_TRACKED", "Tracked in the global lock: ${std.text.join(skills, ", ")}", "Remove globally with: skills remove ${std.text.join(skills, " ")} -g")
+}
+pub fn err_remove_untracked_skipped(skills: Vec<str>) -> Fault {
+    diag_fix("REMOVE_UNTRACKED_SKIPPED", "Skipped ${skills.len()} untracked skill(s) not recorded in the lock file: ${std.text.join(skills, ", ")}", "Remove them by name, e.g. skills remove <name>")
+}
+pub fn err_remove_unmanaged_dir_kept(path: str) -> Fault {
+    diag_fix("REMOVE_UNMANAGED_DIR_KEPT", "Kept $path: it is not an unmodified copy installed by skills", "Delete it by hand if you no longer need it")
+}
+pub fn err_unsafe_subpath(subpath: str) -> Fault {
+    diag("UNSAFE_SUBPATH", "Unsafe subpath: \"$subpath\" contains path traversal segments. Subpaths must not contain \"..\" components.")
+}
+pub fn err_subpath_outside_repo(subpath: str) -> Fault {
+    diag("SUBPATH_OUTSIDE_REPO", "Invalid subpath: \"$subpath\" resolves outside the repository directory. Subpath must not contain \"..\" segments that escape the base path.")
+}
+pub fn err_no_matching_skills(requested: Vec<str>, available: Vec<str>) -> Fault {
+    diag_fix("NO_MATCHING_SKILLS", "No matching skills found for: ${std.text.join(requested, ", ")}", available_skills_fix(available))
+}
+pub fn err_no_valid_skills() -> Fault { diag("NO_VALID_SKILLS", "No valid skills found. Skills require a SKILL.md with name and description.") }
+pub fn err_multiple_skills_in_source(cli_name: str, source: str, names: Vec<str>) -> Fault {
+    let example = if names.is_empty() { "<skill>" } else { names[0].clone() }
+    diag_fix("MULTIPLE_SKILLS_IN_SOURCE", bullet_list("This source contains multiple skills. Specify exactly one skill:", names), "Examples:\n  $cli_name use $source@$example\n  $cli_name use $source --skill $example")
+}
+pub fn err_rename_multiple_skills(count: u64) -> Fault {
+    diag_fix("RENAME_MULTIPLE_SKILLS", "--rename installs one skill under a new name, but $count skills were selected.", "Pick one skill with --skill <name> or <source>@<skill>.")
+}
+pub fn err_ambiguous_skill_selector(selector: str) -> Fault { diag("AMBIGUOUS_SKILL_SELECTOR", "Skill selector \"$selector\" matched multiple skills.") }
+pub fn err_conflicting_skill_selectors(from_source: str, from_option: str) -> Fault {
+    diag("CONFLICTING_SKILL_SELECTORS", "Conflicting skill selectors: source selects \"$from_source\" but --skill selects \"$from_option\". Provide one selector.")
+}
+pub fn err_local_path_not_found(p: str) -> Fault { diag("LOCAL_PATH_NOT_FOUND", "Local path does not exist: $p") }
+pub fn err_well_known_scope(scope_path: str, root_url: str) -> Fault {
+    diag("WELLKNOWN_SCOPE_NOT_FOUND", "No skills found for the scoped path '$scope_path' on $root_url. Not falling back to the root skills index because that would install every skill the host publishes. Check the URL, or run 'skills add $root_url' to install from the root index.")
+}
+pub fn err_well_known_digest(skill: str, expected: str, actual: str) -> Fault {
+    diag("WELLKNOWN_DIGEST_MISMATCH", "Digest mismatch for skill '$skill': expected $expected, received $actual.")
+}
+pub fn err_well_known_file_fetch_failed(skill: str, path: str, status: Option<u64>) -> Fault {
+    let suffix = if status is .Some(code) { " (HTTP $code)." } else { "." }
+    diag("WELLKNOWN_FILE_FETCH_FAILED", "Failed to download ${go_quote(path)} for skill ${go_quote(skill)}$suffix The skill cannot be installed without all listed files.")
+}
+pub fn err_category_dir_conflict(path: str, skills: Vec<str>) -> Fault {
+    let shown: Vec<str> = []
+    for s in skills { if shown.len() < 8 { shown.push(s.clone()) } }
+    let ellipsis = if skills.len() > 8 { ", ..." } else { "" }
+    diag_fix("CATEGORY_DIR_CONFLICT", "Refusing to replace $path: it is a category directory with nested skills (${std.text.join(shown, ", ")}$ellipsis). Installing would delete them.", "Move or rename the category directory, then install again.")
+}
+pub fn err_well_known_index() -> Fault {
+    diag("WELLKNOWN_INDEX_NOT_FOUND", "No skills found at this URL. Make sure the server has a /.well-known/agent-skills/index.json or /.well-known/skills/index.json file.")
+}
+pub fn err_lock_missing_source_url(skill: str) -> Fault { diag("LOCK_MISSING_SOURCE_URL", "Cannot restore $skill: skills-lock.json is missing sourceUrl for this generic Git source") }
+pub fn err_invalid_local_lock_file(path: str, reason: str) -> Fault {
+    Fault { code: "SKILLS_INVALID_LOCAL_LOCK", why: "Invalid $path: $reason. Fix or delete the file, then retry.", tag: .InvalidLocalLock }
+}
+pub fn err_invalid_global_lock_file(path: str, reason: str) -> Fault { diag("INVALID_GLOBAL_LOCK", "Invalid $path: $reason. Fix or delete the file, then retry.") }
+pub fn err_no_target_agents() -> Fault { diag("NO_TARGET_AGENTS", "No target agents resolved for this operation") }
+pub fn err_local_lock_busy(path: str) -> Fault {
+    diag("LOCAL_LOCK_BUSY", "Timed out waiting for $path: another skills process is updating skills-lock.json. If none is running, delete the file, then retry.")
+}
+pub fn err_package_skills_not_array() -> Fault { diag("PACKAGE_SKILLS_NOT_ARRAY", "package.json: \"skills\" must be an array") }
+pub fn err_package_skills_invalid_entry(declarer: str, entry: str) -> Fault { diag("PACKAGE_SKILLS_INVALID_ENTRY", "$declarer: invalid \"skills\" entry $entry") }
+pub fn err_package_skills_not_git_source(declarer: str, source: str) -> Fault { diag("PACKAGE_SKILLS_NOT_GIT_SOURCE", "$declarer: \"$source\" is not a git source") }
+pub fn err_package_skills_duplicate_ref(declarer: str, source: str) -> Fault { diag("PACKAGE_SKILLS_DUPLICATE_REF", "$declarer: \"$source\" already has a ref; remove \"ref\"") }
+pub fn err_package_skills_ref_not_allowed(declarer: str, source: str) -> Fault { diag("PACKAGE_SKILLS_REF_NOT_ALLOWED", "$declarer: \"ref\" cannot be used with \"$source\"") }
+pub fn err_package_skills_unresolved_npm(declarer: str, pkg: str) -> Fault { diag("PACKAGE_SKILLS_UNRESOLVED_NPM", "$declarer: cannot resolve \"npm:$pkg\"; is it a dependency?") }
+pub fn err_unsupported_git_transport(transport: str) -> Fault { diag("UNSUPPORTED_GIT_TRANSPORT", "Unsupported Git transport: $transport") }
+pub fn err_cleanup_outside_temp_dir() -> Fault { diag("CLEANUP_OUTSIDE_TEMP_DIR", "Attempted to clean up directory outside of temp directory") }

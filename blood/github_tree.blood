@@ -1,0 +1,9 @@
+namespace skl
+
+pub fn github_api_base() -> str needs { World } { "" }
+
+pub fn fetch_repo_tree(owner_repo: str, git_ref: str) -> Option<RepoTree> needs { World } { .None }
+
+pub fn skill_folder_hash_from_tree(tree: RepoTree, skill_path: str) -> str { "" }
+
+pub fn fetch_github_blob_skills(req: SourceRequest, parsed: ParsedSource, owner_repo: str) -> Option<FetchedSource> needs { World } fails { Fault } { fail plain("unported") }

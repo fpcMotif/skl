@@ -1,0 +1,248 @@
+namespace skl
+
+pub struct AgentDef {
+    pub key: str
+    pub display: str
+    pub dir: str
+    pub global: str
+    pub detect: str
+    pub env: str
+    pub env_base: str
+    pub in_list: bool
+    pub in_prompt: bool
+    pub reads_canonical: bool
+    pub create_by_default: bool
+}
+
+pub const AGENTS: [AgentDef; 79] = [
+    AgentDef { key: "aider-desk", display: "AiderDesk", dir: ".aider-desk/skills", global: "~/.aider-desk/skills", detect: "~/.aider-desk", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "amp", display: "Amp", dir: ".agents/skills", global: "@/agents/skills", detect: "@/amp", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "antigravity", display: "Antigravity", dir: ".agents/skills", global: "~/.gemini/config/skills", detect: "~/.gemini/antigravity|~/.gemini/config", env: "", env_base: "", in_list: true, in_prompt: false, reads_canonical: false, create_by_default: false }
+    AgentDef { key: "antigravity-cli", display: "Antigravity CLI", dir: ".agents/skills", global: "~/.gemini/config/skills", detect: "~/.gemini/antigravity-cli", env: "", env_base: "", in_list: true, in_prompt: false, reads_canonical: false, create_by_default: false }
+    AgentDef { key: "astrbot", display: "AstrBot", dir: "data/skills", global: "~/.astrbot/data/skills", detect: "./data/skills|~/.astrbot", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "autohand-code", display: "Autohand Code CLI", dir: ".autohand/skills", global: "~/.autohand/skills", detect: "~/.autohand", env: "AUTOHAND_HOME", env_base: "~/.autohand", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "augment", display: "Augment", dir: ".augment/skills", global: "~/.augment/skills", detect: "~/.augment", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "bob", display: "IBM Bob", dir: ".bob/skills", global: "~/.bob/skills", detect: "~/.bob", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "claude-code", display: "Claude Code", dir: ".claude/skills", global: "~/.claude/skills", detect: "~/.claude", env: "CLAUDE_CONFIG_DIR", env_base: "~/.claude", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: true }
+    AgentDef { key: "openclaw", display: "OpenClaw", dir: "skills", global: "~/.openclaw/skills", detect: "~/.openclaw|~/.clawdbot|~/.moltbot", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "cline", display: "Cline", dir: ".agents/skills", global: "~/.agents/skills", detect: "~/.cline", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "codearts-agent", display: "CodeArts Agent", dir: ".codeartsdoer/skills", global: "~/.codeartsdoer/skills", detect: "~/.codeartsdoer", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "codebuddy", display: "CodeBuddy", dir: ".codebuddy/skills", global: "~/.codebuddy/skills", detect: "./.codebuddy|~/.codebuddy", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "codemaker", display: "Codemaker", dir: ".codemaker/skills", global: "~/.codemaker/skills", detect: "~/.codemaker", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "codestudio", display: "Code Studio", dir: ".codestudio/skills", global: "~/.codestudio/skills", detect: "~/.codestudio", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "codex", display: "Codex", dir: ".agents/skills", global: "~/.agents/skills", detect: "~/.codex|/etc/codex", env: "CODEX_HOME", env_base: "~/.codex", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "command-code", display: "Command Code", dir: ".commandcode/skills", global: "~/.commandcode/skills", detect: "~/.commandcode", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "continue", display: "Continue", dir: ".continue/skills", global: "~/.continue/skills", detect: "./.continue|~/.continue", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "cortex", display: "Cortex Code", dir: ".cortex/skills", global: "~/.snowflake/cortex/skills", detect: "~/.snowflake/cortex", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "crush", display: "Crush", dir: ".crush/skills", global: "~/.config/crush/skills", detect: "~/.config/crush", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "cursor", display: "Cursor", dir: ".agents/skills", global: "~/.cursor/skills", detect: "~/.cursor", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "deepagents", display: "Deep Agents", dir: ".agents/skills", global: "~/.deepagents/agent/skills", detect: "~/.deepagents", env: "", env_base: "", in_list: true, in_prompt: false, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "devin", display: "Devin for Terminal", dir: ".devin/skills", global: "@/devin/skills", detect: "@/devin", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "dexto", display: "Dexto", dir: ".agents/skills", global: "~/.agents/skills", detect: "~/.dexto", env: "", env_base: "", in_list: true, in_prompt: false, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "droid", display: "Droid", dir: ".agents/skills", global: "~/.factory/skills", detect: "~/.factory", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "eve", display: "Eve", dir: "agent/skills", global: "", detect: "./agent", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "firebender", display: "Firebender", dir: ".agents/skills", global: "~/.firebender/skills", detect: "~/.firebender", env: "", env_base: "", in_list: true, in_prompt: false, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "forgecode", display: "ForgeCode", dir: ".forge/skills", global: "~/.forge/skills", detect: "~/.forge", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "fx", display: "fx", dir: ".agents/skills", global: "~/.agents/skills", detect: "~/.fx", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "gemini-cli", display: "Gemini CLI", dir: ".agents/skills", global: "~/.gemini/skills", detect: "~/.gemini", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "github-copilot", display: "GitHub Copilot", dir: ".agents/skills", global: "~/.copilot/skills", detect: "~/.copilot", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "goose", display: "Goose", dir: ".goose/skills", global: "@/goose/skills", detect: "@/goose", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "grok", display: "Grok Build", dir: ".grok/skills", global: "~/.grok/skills", detect: "~/.grok", env: "GROK_HOME", env_base: "~/.grok", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "hermes-agent", display: "Hermes Agent", dir: ".hermes/skills", global: "~/.hermes/skills", detect: "~/.hermes", env: "HERMES_HOME", env_base: "~/.hermes", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "inference-sh", display: "inference.sh", dir: ".inferencesh/skills", global: "~/.inferencesh/skills", detect: "~/.inferencesh", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "jazz", display: "Jazz", dir: ".jazz/skills", global: "~/.jazz/skills", detect: "~/.jazz|./.jazz", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "junie", display: "Junie", dir: ".junie/skills", global: "~/.junie/skills", detect: "~/.junie", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "iflow-cli", display: "iFlow CLI", dir: ".iflow/skills", global: "~/.iflow/skills", detect: "~/.iflow", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "kilo", display: "Kilo Code", dir: ".agents/skills", global: "~/.kilo/skills", detect: "~/.kilo|~/.kilocode", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "kimchi", display: "Kimchi", dir: ".kimchi/skills", global: "~/.config/kimchi/harness/skills", detect: "~/.config/kimchi", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "kimi-code-cli", display: "Kimi Code CLI", dir: ".agents/skills", global: "~/.agents/skills", detect: "~/.kimi-code|~/.kimi", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "kiro-cli", display: "Kiro CLI", dir: ".kiro/skills", global: "~/.kiro/skills", detect: "~/.kiro", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "kode", display: "Kode", dir: ".kode/skills", global: "~/.kode/skills", detect: "~/.kode", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "lingma", display: "Lingma", dir: ".lingma/skills", global: "~/.lingma/skills", detect: "~/.lingma", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "loaf", display: "Loaf", dir: ".agents/skills", global: "~/.agents/skills", detect: "~/.loaf", env: "", env_base: "", in_list: true, in_prompt: false, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "mcpjam", display: "MCPJam", dir: ".mcpjam/skills", global: "~/.mcpjam/skills", detect: "~/.mcpjam", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "minimax-code", display: "MiniMax Code", dir: ".minimax/skills", global: "~/.minimax/skills", detect: "~/.minimax|/Applications/MiniMax Code.app", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "mistral-vibe", display: "Mistral Vibe", dir: ".vibe/skills", global: "~/.vibe/skills", detect: "~/.vibe", env: "VIBE_HOME", env_base: "~/.vibe", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "moxby", display: "Moxby", dir: ".moxby/skills", global: "~/.moxby/skills", detect: "~/.moxby", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "mux", display: "Mux", dir: ".mux/skills", global: "~/.mux/skills", detect: "~/.mux", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "opencode", display: "OpenCode", dir: ".agents/skills", global: "@/opencode/skills", detect: "@/opencode", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "openhands", display: "OpenHands", dir: ".openhands/skills", global: "~/.openhands/skills", detect: "~/.openhands", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "ona", display: "Ona", dir: ".ona/skills", global: "~/.ona/skills", detect: "~/.ona", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "pi", display: "Pi", dir: ".agents/skills", global: "~/.agents/skills", detect: "~/.pi/agent", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "posit-assistant", display: "Posit Assistant", dir: ".posit/assistant/skills", global: "~/.posit/assistant/skills", detect: "~/.posit/assistant|~/.positai", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "qoder", display: "Qoder", dir: ".qoder/skills", global: "~/.qoder/skills", detect: "~/.qoder", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "qoder-cn", display: "Qoder CN", dir: ".qoder/skills", global: "~/.qoder-cn/skills", detect: "~/.qoder-cn", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "qwen-code", display: "Qwen Code", dir: ".qwen/skills", global: "~/.qwen/skills", detect: "~/.qwen", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "replit", display: "Replit", dir: ".agents/skills", global: "@/agents/skills", detect: "./.replit", env: "", env_base: "", in_list: false, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "reasonix", display: "Reasonix", dir: ".reasonix/skills", global: "~/.reasonix/skills", detect: "~/.reasonix", env: "REASONIX_HOME", env_base: "~/.reasonix", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "rovodev", display: "Rovo Dev", dir: ".rovodev/skills", global: "~/.rovodev/skills", detect: "~/.rovodev", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "roo", display: "Roo Code", dir: ".roo/skills", global: "~/.roo/skills", detect: "~/.roo", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "sarvam-code", display: "Sarvam Code", dir: ".agents/skills", global: "~/.agents/skills", detect: "~/.sarvam", env: "SARVAM_HOME", env_base: "~/.sarvam", in_list: true, in_prompt: false, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "tabnine-cli", display: "Tabnine CLI", dir: ".tabnine/agent/skills", global: "~/.tabnine/agent/skills", detect: "~/.tabnine", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "terramind", display: "Terramind", dir: ".terramind/skills", global: "~/.terramind/skills", detect: "~/.terramind", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "tinycloud", display: "Tinycloud", dir: ".tinycloud/skills", global: "~/.tinycloud/skills", detect: "~/.tinycloud", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "trae", display: "Trae", dir: ".trae/skills", global: "~/.trae/skills", detect: "~/.trae", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "trae-cn", display: "Trae CN", dir: ".trae/skills", global: "~/.trae-cn/skills", detect: "~/.trae-cn", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "warp", display: "Warp", dir: ".agents/skills", global: "~/.agents/skills", detect: "~/.warp", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "windsurf", display: "Windsurf", dir: ".windsurf/skills", global: "~/.codeium/windsurf/skills", detect: "~/.codeium/windsurf", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "zed", display: "Zed", dir: ".agents/skills", global: "~/.agents/skills", detect: "@/zed", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "zcode", display: "ZCode", dir: ".zcode/skills", global: "~/.zcode/skills", detect: "~/.zcode|/Applications/ZCode.app", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "zencoder", display: "Zencoder", dir: ".zencoder/skills", global: "~/.zencoder/skills", detect: "~/.zencoder", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "zenflow", display: "Zenflow", dir: ".zencoder/skills", global: "~/.zencoder/skills", detect: "~/.zencoder", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "neovate", display: "Neovate", dir: ".neovate/skills", global: "~/.neovate/skills", detect: "~/.neovate", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "pochi", display: "Pochi", dir: ".pochi/skills", global: "~/.pochi/skills", detect: "~/.pochi", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "promptscript", display: "PromptScript", dir: ".agents/skills", global: "", detect: "./.promptscript|./promptscript.yaml", env: "", env_base: "", in_list: true, in_prompt: false, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "adal", display: "AdaL", dir: ".adal/skills", global: "~/.adal/skills", detect: "~/.adal", env: "", env_base: "", in_list: true, in_prompt: true, reads_canonical: true, create_by_default: false }
+    AgentDef { key: "universal", display: "Universal", dir: ".agents/skills", global: "@/agents/skills", detect: "", env: "", env_base: "", in_list: false, in_prompt: true, reads_canonical: true, create_by_default: false }
+]
+
+const LEGACY_PROJECT_DIRS: [str; 8] = [".cline/skills", ".codex/skills", ".factory/skills", ".github/skills", ".kilo/skills", ".kilocode/skills", ".opencode/skills", ".pi/skills"]
+
+pub fn agent_index(key: str) -> Option<u64> {
+    for i in 0..AGENTS.len() { if AGENTS[i].key == key { return .Some(i) } }
+    .None
+}
+
+pub fn is_agent(key: str) -> bool { agent_index(key) is .Some(_) }
+
+pub fn agent_display(key: str) -> str {
+    if agent_index(key) is .Some(i) { AGENTS[i].display.clone() } else { key.clone() }
+}
+
+pub fn agent_dir(key: str) -> str {
+    if agent_index(key) is .Some(i) { AGENTS[i].dir.clone() } else { "" }
+}
+
+pub fn all_agent_keys() -> Vec<str> {
+    let out = Vec.with_capacity<str>(AGENTS.len())
+    for i in 0..AGENTS.len() { out.push(AGENTS[i].key.clone()) }
+    out
+}
+
+pub fn sorted_agent_keys() -> Vec<str> {
+    let out = all_agent_keys()
+    out.sort()
+    out
+}
+
+pub fn home_dir() -> str needs { App } { App.env("HOME") }
+
+pub fn config_home() -> str needs { App } {
+    let xdg = App.env("XDG_CONFIG_HOME").trim()
+    if xdg.is_empty() { join(home_dir(), ".config") } else { xdg }
+}
+
+priv fn expand_agent_path(def: AgentDef, spec: str, cwd: str) -> str needs { App } {
+    if !def.env.is_empty() && (spec == def.env_base || spec.starts_with("${def.env_base}/")) {
+        let given = App.env(def.env).trim()
+        if !given.is_empty() { return join(given, spec[def.env_base.len()..spec.len()].clone()) }
+    }
+    if spec.starts_with("~/") { return join(home_dir(), spec[2..spec.len()].clone()) }
+    if spec.starts_with("@/") { return join(config_home(), spec[2..spec.len()].clone()) }
+    if spec.starts_with("./") { return join(cwd, spec[2..spec.len()].clone()) }
+    spec.clone()
+}
+
+pub fn openclaw_global_dir(home: str) -> str needs { std.sys.Fs } {
+    for name in [".openclaw", ".clawdbot", ".moltbot"] {
+        if path_exists(join(home, name)) { return join3(home, name, "skills") }
+    }
+    join3(home, ".openclaw", "skills")
+}
+
+pub fn agent_global_dir(key: str) -> str needs { App, std.sys.Fs } {
+    let .Some(i) = agent_index(key) else { return "" }
+    if key == "openclaw" { return openclaw_global_dir(home_dir()) }
+    if AGENTS[i].global.is_empty() { return "" }
+    expand_agent_path(AGENTS[i], AGENTS[i].global, "")
+}
+
+pub fn agent_has_global(key: str) -> bool {
+    if agent_index(key) is .Some(i) { !AGENTS[i].global.is_empty() } else { false }
+}
+
+priv fn truthy_dependency(pkg: std.json.Value, group: str, name: str) -> bool {
+    let .Some(deps) = pkg.get_view(group) else { return false }
+    let .Some(v) = deps.get_view(name) else { return false }
+    if v.is_null() { return false }
+    if v.as_bool() is .Some(b) { return b }
+    if v.as_str() is .Some(s) { return !s.is_empty() }
+    true
+}
+
+pub fn package_json_has_dependency(path: str, name: str) -> bool needs { std.sys.Fs } {
+    let .Some(text) = read_opt(path) else { return false }
+    let pkg = std.json.Value.parse(text) catch { std.json.Bad { .. } => return false }
+    truthy_dependency(pkg, "dependencies", name) || truthy_dependency(pkg, "devDependencies", name)
+}
+
+pub fn agent_installed(i: u64, cwd: str) -> bool needs { App, std.sys.Fs } {
+    if AGENTS[i].detect.is_empty() { return false }
+    if AGENTS[i].key == "eve" {
+        return path_exists(join(cwd, "agent")) && package_json_has_dependency(join(cwd, "package.json"), "eve")
+    }
+    for spec in AGENTS[i].detect.split("|") {
+        if path_exists(expand_agent_path(AGENTS[i], spec, cwd)) { return true }
+    }
+    if AGENTS[i].key == "zed" {
+        let app_data = App.env("APPDATA").trim()
+        if !app_data.is_empty() && path_exists(join(app_data, "Zed")) { return true }
+        let flatpak = App.env("FLATPAK_XDG_CONFIG_HOME").trim()
+        if !flatpak.is_empty() && path_exists(join(flatpak, "zed")) { return true }
+    }
+    false
+}
+
+pub fn detect_installed_agents(cwd: str) -> Vec<str> needs { App, std.sys.Fs } {
+    let out: Vec<str> = []
+    for i in 0..AGENTS.len() { if agent_installed(i, cwd) { out.push(AGENTS[i].key.clone()) } }
+    out
+}
+
+pub fn is_universal_agent(key: str) -> bool { agent_dir(key) == ".agents/skills" }
+
+pub fn reads_canonical_globally(key: str) -> bool {
+    let .Some(i) = agent_index(key) else { return false }
+    AGENTS[i].dir == ".agents/skills" && AGENTS[i].reads_canonical
+}
+
+pub fn universal_agents() -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..AGENTS.len() { if AGENTS[i].dir == ".agents/skills" && AGENTS[i].in_list { out.push(AGENTS[i].key.clone()) } }
+    out
+}
+
+pub fn visible_universal_agents() -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..AGENTS.len() {
+        if AGENTS[i].dir == ".agents/skills" && AGENTS[i].in_list && AGENTS[i].in_prompt { out.push(AGENTS[i].key.clone()) }
+    }
+    out
+}
+
+pub fn non_universal_agents() -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..AGENTS.len() { if AGENTS[i].dir != ".agents/skills" { out.push(AGENTS[i].key.clone()) } }
+    out
+}
+
+pub fn eve_subagents(cwd: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in list_dir(join(cwd, "agent/subagents")) { if e.kind is .Dir { out.push(e.name.clone()) } }
+    out.sort()
+    out
+}
+
+pub fn eve_subagent_skills_dir(subagent: str, cwd: str) -> str {
+    join3(join(cwd, "agent/subagents"), sanitize_name(subagent), "skills")
+}
+
+pub fn agent_project_skill_dirs() -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..AGENTS.len() {
+        if AGENTS[i].dir != "skills" && !out.contains(AGENTS[i].dir) { out.push(AGENTS[i].dir.clone()) }
+    }
+    for i in 0..LEGACY_PROJECT_DIRS.len() { if !out.contains(LEGACY_PROJECT_DIRS[i]) { out.push(LEGACY_PROJECT_DIRS[i].clone()) } }
+    out.sort()
+    out
+}

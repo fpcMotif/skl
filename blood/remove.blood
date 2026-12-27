@@ -1,0 +1,9 @@
+namespace skl
+
+pub fn remove_skill_dir(dir: str, name: str) needs { World } fails { Fault } { fail plain("unported") }
+
+pub fn remove_skills(names: Vec<str>, opts: RemoveOptions, cwd: str) needs { World } fails { Fault } { fail plain("unported") }
+
+pub fn parse_remove_options(args: Vec<str>) -> (Vec<str>, RemoveOptions) { ([], RemoveOptions {}) }
+
+pub fn run_remove(names: Vec<str>, opts: RemoveOptions, cwd: str) -> u8 needs { Session } { 0 }

@@ -1,0 +1,13 @@
+namespace skl
+
+pub fn fetch_well_known_candidates(base_url: str, headers: Vec<(str, str)>) -> Vec<WellKnownCandidate> needs { World } { [] }
+
+pub fn fetch_well_known_entry(e: WellKnownEntry) -> WellKnownSkill needs { World } fails { Fault } { fail plain("unported") }
+
+pub fn well_known_skill_digest(s: WellKnownSkill) -> str { "" }
+
+pub fn well_known_source_identifier(raw_url: str) -> str { "" }
+
+pub fn is_skills_sh_pack_url(raw_url: str) -> bool { false }
+
+pub fn pack_skill_pointer(s: WellKnownSkill) -> Option<PackPointer> { .None }

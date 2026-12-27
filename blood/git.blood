@@ -1,0 +1,17 @@
+namespace skl
+
+pub fn parse_github_repo_url(url: str) -> Option<GitHubRepoInfo> { .None }
+
+pub fn is_github_https_clone_url(url: str) -> bool { false }
+
+pub fn is_git_installed() -> bool needs { World } { false }
+
+pub fn clone_repo(clone_url: str, git_ref: str) -> str needs { World } fails { Fault } { fail plain("unported") }
+
+pub fn git_tree_hash(repo_dir: str, skill_path: str) -> str needs { World } { "" }
+
+pub fn git_tree_hashes(repo_dir: str, skill_paths: Vec<str>) -> Vec<str> needs { World } { [] }
+
+pub fn head_commit(repo_dir: str) -> str needs { World } { "" }
+
+pub fn cleanup_temp_dir(dir: str) needs { World } fails { Fault } { fail plain("unported") }
