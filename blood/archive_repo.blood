@@ -1,0 +1,205 @@
+namespace skl
+
+priv const AR_REPO_MAX: u64 = 268435456
+priv const AR_REPO_UNPACKED_MAX: u64 = 1073741824
+priv const AR_CACHE_MAX: u64 = 33554432
+priv const AR_CACHE_KEEP: u64 = 32
+
+priv struct ArTree { commit: str = "", dirs: std.Map<str, bool> = std.Map.new(), files: Vec<ArEntry> = [], links: Vec<ArEntry> = [], has_attributes: bool = false }
+
+priv struct ArCached { etag: str = "", body: Vec<u8> = [] }
+
+priv fn ar_plain_chars(s: str, extra: str) -> bool {
+    for i in 0..s.len() { if !std.text.is_ascii_alnum(s.byte(i)) && index_of(extra, s[i..i + 1]) is .None { return false } }
+    !s.is_empty()
+}
+
+priv fn ar_repo_ok(owner_repo: str) -> bool {
+    let parts = owner_repo.split("/")
+    if parts.len() != 2 { return false }
+    for p in parts { if !ar_plain_chars(p, "-_.") || p.starts_with(".") { return false } }
+    true
+}
+
+priv fn ar_ref_ok(git_ref: str) -> bool {
+    if git_ref.is_empty() { return true }
+    if git_ref == "HEAD" || git_ref.contains("..") || git_ref.contains("/.") || !ar_plain_chars(git_ref, "-_./+@") { return false }
+    for prefix in ["-", ".", "/", "refs/", "heads/", "tags/", "remotes/", "pull/"] { if git_ref.starts_with(prefix) { return false } }
+    true
+}
+
+priv fn ar_ref_agrees(git_ref: str, commit: str) -> bool {
+    let want = std.text.ascii_lower_str(git_ref)
+    if want.is_empty() || !gt_is_hex(want) { return true }
+    if want.len() == 40 { want == commit } else { !commit.starts_with(want) }
+}
+
+priv fn ar_odd(what: str) -> Fault { plain("unsupported repository tarball: $what") }
+
+priv fn ar_changes_content(attributes: str) -> bool {
+    for word in ["export-ignore", "export-subst", "filter=", "ident", "crlf", "working-tree-encoding"] { if attributes.contains(word) { return true } }
+    false
+}
+
+priv fn ar_check_name(rel: str) fails { Fault } {
+    for part in rel.split("/") {
+        if part.is_empty() || part == "." || part == ".." || std.text.eq_ignore_ascii_case(part, ".git") || part.contains("\\") || part.contains("\u{fffd}") { fail ar_odd("name $rel") }
+    }
+}
+
+priv fn ar_check_special(s: ArStream, e: ArEntry, base: str) fails { Fault } {
+    if base == ".gitmodules" { fail ar_odd("submodules") }
+    if base != ".gitattributes" { return }
+    if e.kind != '0' || ar_changes_content(std.text.from_utf8_lossy(s.data.slice(e.at, e.at + ar_span(e)?).view_of())) { fail ar_odd("attributes") }
+}
+
+priv fn ar_add_node(mut t: ArTree, s: ArStream, e: ArEntry, rel: str) fails { Fault } {
+    ar_check_name(rel)?
+    let parts = cut_last(rel, "/") ?? ("", rel.clone())
+    if !t.dirs.contains(parts.0) { fail ar_odd("parent of $rel") }
+    t.dirs.put(parts.0.clone(), true)
+    ar_check_special(s, e, parts.1)?
+    if rel == ".gitattributes" { t.has_attributes = true }
+    let node = ArEntry { name: rel.clone(), ..e.clone() }
+    match e.kind {
+        '0' => t.files.push(node)
+        '2' => {
+            if e.link.is_empty() || e.link.contains("\u{fffd}") { fail ar_odd("link $rel") }
+            t.links.push(node)
+        }
+        '5' => {
+            if t.dirs.contains(rel) { fail ar_odd("directory $rel") }
+            let _ = t.dirs.put(rel.clone(), false)
+        }
+        _ => fail ar_odd("entry type of $rel")
+    }
+}
+
+priv fn ar_read_tree(s: ArStream, git_ref: str) -> ArTree fails { Fault } {
+    let pos: u64 = 0
+    let .Some(head) = ar_next(s, mut pos)? else { fail ar_odd("empty") }
+    let commit = std.text.ascii_lower_str(head.comment)
+    if head.kind != 'g' || commit.len() != 40 || !gt_is_hex(commit) || !ar_ref_agrees(git_ref, commit) { fail ar_odd("commit $commit") }
+    let .Some(top) = ar_next(s, mut pos)? else { fail ar_odd("empty") }
+    if top.kind != '5' || index_of(top.name, "/") != .Some(top.name.len() - 1) { fail ar_odd("top directory") }
+    let t = ArTree { commit }
+    t.dirs.put("", false)
+    while ar_next(s, mut pos)? is .Some(e) {
+        ar_need(s, e.at, ar_span(e)?)?
+        if !e.name.starts_with(top.name) { fail ar_odd("second top directory") }
+        let rel = strip_prefix(e.name, top.name)
+        ar_add_node(mut t, s, e, if e.kind == '5' { strip_suffix(rel, "/") } else { rel })?
+    }
+    for used in t.dirs.values_view() { if !used { fail ar_odd("empty directory") } }
+    t
+}
+
+priv fn ar_make_dir(p: str) needs { World } fails { Fault } { std.sys.Fs.create_dir_mode(p, 0o777) catch { e => fail fault_of("mkdir", e) } }
+
+priv fn ar_create_file(p: str, bytes: [u8], mode: u32) needs { World } fails { Fault } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(p), .CreateNew, mode) catch { e => fail fault_of("open", e) }
+    let wrote = try std.sys.Fs.write_all(fd, bytes)
+    let closed = try std.sys.Fs.close(move fd)
+    if wrote.is_err() || closed.is_err() { fail plain("write $p") }
+}
+
+priv fn ar_write_node(s: ArStream, e: ArEntry, root: str) -> bool needs { World } {
+    let mode: u32 = if (e.mode & 0o111) != 0 { 0o777 } else { 0o666 }
+    let len = e.size.to_u64()
+    (try ar_create_file(join(root, e.name), s.data.view_of()[e.at..e.at + len], mode)).is_ok()
+}
+
+priv fn ar_write_tree(s: ArStream, t: ArTree, temp: str, root: str) needs { World } fails { Fault } {
+    for d in t.dirs.keys_view() { ar_make_dir(join(root, d))? }
+    let written = std.tasks.par_map_dynamic(t.files, 1) { f => ar_write_node(s, f, root) }
+    if written.contains(false) { fail ar_odd("name collision") }
+    for l in t.links { make_symlink(l.link, join(root, l.name))? }
+    write_text_file(join(temp, ".skl-commit"), "${t.commit}\n")?
+}
+
+priv fn ar_unpack_tree(s: ArStream, t: ArTree) -> DownloadedSource needs { World } fails { Fault } {
+    let temp = mkdtemp("skills-")?
+    let root = join(temp, "repo")
+    ar_write_tree(s, t, temp, root) catch { e => {
+        let _ = try remove_all(temp)
+        fail e
+    } }
+    DownloadedSource { root_dir: root, temp_dir: temp, kind: "archive" }
+}
+
+priv fn ar_cache_file(key: str) -> str needs { World } {
+    let given = App.env("XDG_CACHE_HOME").trim()
+    let home = App.env("HOME")
+    if !App.env("SKL_NO_CACHE").is_empty() || (given.is_empty() && home.is_empty()) { return "" }
+    let base = if given.is_empty() { join(home, ".cache") } else { given }
+    let digest = std.crypto.sha256(std.bytes.of_str(key).view_of())
+    join3(base, "skl", "${std.enc.hex_str(digest[0..32])}.tgz")
+}
+
+priv fn ar_cache_load(path: str) -> ArCached needs { World } {
+    if path.is_empty() { return ArCached {} }
+    let raw = read_bytes(path) catch { Fault { .. } => return ArCached {} }
+    let end = ar_find(raw.view_of(), 0, '\n')
+    if end == raw.len() { return ArCached {} }
+    ArCached { etag: std.text.from_utf8_lossy(raw.view_of()[0..end]), body: raw.slice(end + 1, raw.len()) }
+}
+
+priv fn ar_cache_store(path: str, etag: str, body: Vec<u8>) needs { World } fails { Fault } {
+    if path.is_empty() || etag.is_empty() || body.len() > AR_CACHE_MAX { return }
+    let dir = dir_name(path)
+    mkdir_all(dir_name(dir))?
+    let _ = try std.sys.Fs.create_dir_mode(dir, 0o700)
+    let raw = std.bytes.of_str("$etag\n")
+    raw.push_bytes(body.view_of())
+    write_atomic_file(path, raw.view_of())?
+    ar_cache_trim(dir)
+}
+
+priv fn ar_cache_trim(dir: str) needs { World } {
+    let aged: Vec<(i64, str)> = []
+    for e in list_dir(dir) {
+        if !e.name.ends_with(".tgz") { continue }
+        let p = join(dir, e.name)
+        if link_stat(p) is .Some(st) { aged.push((st.modified.ns, p)) }
+    }
+    if aged.len() <= AR_CACHE_KEEP { return }
+    aged.sort_by { a, b => a.0.cmp(b.0) }
+    for i in 0..aged.len() - AR_CACHE_KEEP { let _ = try remove_path(aged[i].1) }
+}
+
+priv fn ar_repo_requests(owner_repo: str, name: str, token: str, etag: str) -> Vec<HttpReq> needs { World } {
+    let auth: Vec<(str, str)> = if token.is_empty() { [] } else { [("Authorization", "Bearer $token")] }
+    let headers = auth.clone()
+    if !etag.is_empty() { headers.push(("If-None-Match", etag.clone())) }
+    let timeout_ms = clone_timeout_ms()
+    [
+        HttpReq { url: "https://codeload.github.com/$owner_repo/tar.gz/$name", headers, timeout_ms, max_bytes: AR_REPO_MAX, follow: false }
+        HttpReq { url: "https://raw.githubusercontent.com/$owner_repo/$name/.gitattributes", headers: auth, timeout_ms, max_bytes: 1048576, follow: false }
+    ]
+}
+
+priv fn ar_hides_attributes(probe: HttpResp, t: ArTree) -> bool { if probe.status == 200 { !t.has_attributes } else { probe.status != 404 } }
+
+priv fn ar_repo_source(git_ref: str, body: Vec<u8>, probe: Option<HttpResp>) -> DownloadedSource needs { World } fails { Fault } {
+    let s = ar_gzip_stream(body, AR_REPO_UNPACKED_MAX, AR_REPO_UNPACKED_MAX)?
+    let t = ar_read_tree(s, git_ref)?
+    if probe is .Some(p) { if ar_hides_attributes(p, t) { fail ar_odd("hidden attributes") } }
+    ar_unpack_tree(s, t)?
+}
+
+pub fn download_repo_tarball(owner_repo: str, git_ref: str, token: str) -> Option<DownloadedSource> needs { World } {
+    if !App.env("SKL_NO_TARBALL").is_empty() || !ar_repo_ok(owner_repo) || !ar_ref_ok(git_ref) { return .None }
+    let name = non_empty(git_ref, "HEAD")
+    let slot = ar_cache_file("$owner_repo $name")
+    let kept = ar_cache_load(slot)
+    let got = Http.send(ar_repo_requests(owner_repo, name, token, kept.etag))
+    if got[0].status == 304 && !kept.etag.is_empty() {
+        if (try ar_repo_source(git_ref, kept.body, .None)) is .Ok(d) { return .Some(d) }
+        let _ = try remove_path(slot)
+        return .None
+    }
+    if got[0].status != 200 || !got[0].ok() { return .None }
+    let d = ar_repo_source(git_ref, got[0].body, .Some(got[1].clone())) catch { Fault { .. } => return .None }
+    let _ = try ar_cache_store(slot, got[0].header("etag"), got[0].body)
+    .Some(d)
+}

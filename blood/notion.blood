@@ -1,23 +1,188 @@
 namespace skl
 
-pub fn is_notion_source(source: str) -> bool { false }
+priv const NT_PACK_PREFIX: str = "notion://packs/"
+priv const NT_MAX_OUTPUT: u64 = 10485760
 
-pub fn parse_notion_skill_url(source: str) -> str { "" }
+pub fn is_notion_source(source: str) -> bool { std.text.ascii_lower_str(source) == "notion" }
 
-pub fn fetch_notion_packs() -> Vec<NotionPack> needs { World } fails { Fault } { fail plain("unported") }
+priv fn nt_is_notion_host(host: str) -> bool {
+    let name = std.text.ascii_lower_str(if cut(host, ":") is .Some(kept) { kept.0.clone() } else { host.clone() })
+    for site in ["notion.so", "notion.com"] { if name == site || name.ends_with(".$site") { return true } }
+    false
+}
 
-pub fn fetch_notion_pack_directory(pack: NotionPack) -> NotionDirectory needs { World } fails { Fault } { fail plain("unported") }
+priv fn nt_tail(s: str, len: u64) -> str {
+    if s.len() < len || (s.len() > len && s.byte(s.len() - len - 1) != '-') || !s.is_char_boundary(s.len() - len) { return "" }
+    s[s.len() - len..s.len()].clone()
+}
 
-pub fn fetch_notion_skill_directory(page_id: str) -> NotionDirectory needs { World } fails { Fault } { fail plain("unported") }
+priv fn nt_page_hex(segment: str) -> str {
+    let plain_id = nt_tail(segment, 32)
+    if !plain_id.is_empty() && gt_is_hex(plain_id) { return plain_id }
+    let parts = nt_tail(segment, 36).split("-")
+    let sizes: Vec<u64> = [8, 4, 4, 4, 12]
+    if parts.len() != sizes.len() { return "" }
+    for i in 0..sizes.len() { if parts[i].len() != sizes[i] || !gt_is_hex(parts[i]) { return "" } }
+    std.text.join(parts, "")
+}
 
-pub fn notion_pack_url(pack_id: str) -> str { "" }
+pub fn parse_notion_skill_url(source: str) -> str {
+    if !is_http_url(source) { return "" }
+    let .Some(u) = gt_split_url(source) else { return "" }
+    if !nt_is_notion_host(u.host) { return "" }
+    let last = ""
+    for part in u.path.split("/") { if !part.is_empty() { last = part.clone() } }
+    let id = nt_page_hex(std.text.ascii_lower_str(gt_unescape(last) ?? last))
+    if id.is_empty() { return "" }
+    "${id[0..8]}-${id[8..12]}-${id[12..16]}-${id[16..20]}-${id[20..32]}"
+}
 
-pub fn notion_page_url(page_id: str) -> str { "" }
+priv fn nt_failure(got: std.sys.BytesOutput) -> Option<Fault> {
+    let code = if got.status is .Signal { .. } { -1 } else { exit_code(got.status) }
+    if got.truncated || got.stdout.len() + got.stderr.len() > NT_MAX_OUTPUT { return .Some(diag("NOTION_API_OUTPUT_TOO_LARGE", "ntn api output exceeded 10 MiB")) }
+    if code == 0 { return .None }
+    let msg = trim_space(strip_terminal_escapes(std.text.from_utf8_lossy(got.stderr)))
+    .Some(diag("NOTION_API_FAILED", if msg.is_empty() { "ntn api failed with exit code $code" } else { "ntn api failed: $msg" }))
+}
 
-pub fn is_notion_pack_url(url: str) -> bool { false }
+priv fn nt_cli_missing() -> Fault {
+    diag("NOTION_CLI_MISSING", "Notion CLI (ntn) is required. Install it from:\nhttps://developers.notion.com/cli/get-started/overview\nThen run `ntn login`.")
+}
 
-pub fn download_notion_directory(url: str) -> DownloadedSource needs { World } fails { Fault } { fail plain("unported") }
+priv fn nt_run(args: Vec<str>) -> str needs { World } fails { Fault } {
+    if App.env("SKILLS_DEBUG") == "1" { errln("[notion] ntn ${std.text.join(args, " ")}") }
+    let .Some(program) = look_path("ntn") else { fail nt_cli_missing() }
+    let got = std.sys.run_bytes(ProcReq { program, args: args.clone(), timeout_ms: 30000 }.command(), NT_MAX_OUTPUT) catch { e => {
+        if e.kind == .TimedOut { fail diag("NOTION_API_TIMEOUT", "ntn api timed out after 30 seconds") }
+        if e.kind == .NotFound { fail nt_cli_missing() }
+        fail diag("NOTION_CLI_START_FAILED", "Unable to start ntn: ${strip_terminal_escapes(fault_of("fork/exec", e).why)}")
+    } }
+    if nt_failure(got) is .Some(f) { fail f }
+    std.text.from_utf8_lossy(got.stdout)
+}
 
-pub fn download_notion_url(url: str) -> DownloadedSource needs { World } fails { Fault } { fail plain("unported") }
+priv fn nt_api(args: Vec<str>, label: str) -> std.json.Value needs { World } fails { Fault } {
+    let full: Vec<str> = ["api"]
+    for a in args { full.push(a.clone()) }
+    full.push("--notion-version")
+    full.push("2026-03-11")
+    let text = nt_run(full)?
+    json_parse(text) ?? fail diag("NOTION_INVALID_JSON", "ntn returned invalid JSON for $label")
+}
 
-pub fn filter_notion_packs(packs: Vec<NotionPack>, selectors: Vec<str>) -> Vec<NotionPack> { [] }
+priv fn nt_missing(response: str, field: str) -> Fault { diag("NOTION_RESPONSE_MISSING_FIELD", "Notion Agent Plugins $response is missing $field") }
+
+priv fn nt_invalid(response: str, field: str) -> Fault { diag("NOTION_RESPONSE_INVALID_FIELD", "Notion Agent Plugins $response has an invalid $field") }
+
+priv fn nt_required(v: std.json.Value, key: str, field: str) -> str fails { Fault } {
+    let s = json_str(v, key)
+    if s.is_empty() { fail nt_missing("response", field) }
+    s
+}
+
+priv fn nt_optional(v: std.json.Value, key: str, response: str, field: str) -> str fails { Fault } {
+    let .Some(found) = v.get_view(key) else { return "" }
+    if found is .Null { return "" }
+    found.as_str() ?? fail nt_invalid(response, field)
+}
+
+priv fn nt_pack(v: std.json.Value) -> Option<NotionPack> fails { Fault } {
+    if !(v is .Object { .. }) { fail diag("NOTION_INVALID_PACK", "Notion Agent Plugins response contains an invalid pack") }
+    let .Some(raw) = v.get_view("name") else { fail nt_missing("response", "pack.name") }
+    let .Some(raw_name) = raw.as_str() else { fail nt_missing("response", "pack.name") }
+    let name = sanitize_metadata(raw_name)
+    if name.is_empty() { return .None }
+    let id = nt_required(v, "id", "pack.id")?
+    let description = sanitize_metadata(nt_optional(v, "description", "response", "pack.description")?)
+    .Some(NotionPack { id, name, description, version_id: nt_required(v, "version_id", "pack.version_id")? })
+}
+
+pub fn fetch_notion_packs() -> Vec<NotionPack> needs { World } fails { Fault } {
+    let packs: Vec<NotionPack> = []
+    let seen: std.Set<str> = std.Set.new()
+    let cursor = ""
+    while true {
+        let args: Vec<str> = ["/v1/ai/plugins", "page_size==100"]
+        if !cursor.is_empty() { args.push("start_cursor==$cursor") }
+        let page = nt_api(args, "the Notion packs list")?
+        let results = page.get_view("results")
+        if !(results is .Some(.List { .. })) { fail diag("NOTION_INVALID_LIST_RESPONSE", "Notion Agent Plugins list response is invalid") }
+        let more = json_bool(page, "has_more") ?? fail nt_missing("list response", "has_more")
+        let next = nt_optional(page, "next_cursor", "list response", "next_cursor")?
+        if results is .Some(list) { for item in json_items(list) { if nt_pack(item)? is .Some(p) { packs.push(p) } } }
+        if !more { return packs }
+        if next.is_empty() || !seen.insert(next.clone()) { fail diag("NOTION_INVALID_CURSOR", "Notion Agent Plugins pagination returned an invalid cursor") }
+        cursor = next
+    }
+    packs
+}
+
+priv fn nt_directory(v: std.json.Value, label: str) -> NotionDirectory fails { Fault } {
+    if !(v is .Object { .. }) { fail diag("NOTION_INVALID_DIRECTORY_RESPONSE", "Notion $label directory response is invalid") }
+    NotionDirectory {
+        id: nt_required(v, "id", "$label directory id")?
+        version_id: nt_required(v, "version_id", "$label directory version_id")?
+        url: nt_required(v, "url", "$label directory url")?
+    }
+}
+
+pub fn fetch_notion_pack_directory(pack: NotionPack) -> NotionDirectory needs { World } fails { Fault } {
+    let quoted = json_text(pack.name, .Go)
+    let dir = nt_directory(nt_api(["/v1/ai/plugins/${encode_uri_component(pack.id)}"], "Notion pack $quoted")?, "pack")?
+    if dir.id != pack.id || dir.version_id != pack.version_id { fail diag("NOTION_PACK_CHANGED", "Notion pack $quoted changed while preparing installation") }
+    dir
+}
+
+pub fn fetch_notion_skill_directory(page_id: str) -> NotionDirectory needs { World } fails { Fault } {
+    nt_directory(nt_api(["/v1/ai/skills/${encode_uri_component(page_id)}"], "Notion skill $page_id")?, "skill")?
+}
+
+pub fn notion_pack_url(pack_id: str) -> str { "$NT_PACK_PREFIX${encode_uri_component(pack_id)}" }
+
+pub fn notion_page_url(page_id: str) -> str { "https://www.notion.so/${page_id.replace("-", "")}" }
+
+priv fn nt_pack_id(url: str) -> str { if url.starts_with(NT_PACK_PREFIX) { gt_unescape(strip_prefix(url, NT_PACK_PREFIX)) ?? "" } else { "" } }
+
+pub fn is_notion_pack_url(url: str) -> bool { !nt_pack_id(url).is_empty() }
+
+pub fn download_notion_directory(url: str) -> DownloadedSource needs { World } fails { Fault } {
+    download_source(url, DownloadLimits { download_max_bytes: 52428800, extract_max_bytes: 104857600, extract_max_files: 5000 })?
+}
+
+pub fn download_notion_url(url: str) -> DownloadedSource needs { World } fails { Fault } {
+    let pack_id = nt_pack_id(url)
+    if !pack_id.is_empty() {
+        for p in fetch_notion_packs()? {
+            if p.id == pack_id { return download_notion_directory(fetch_notion_pack_directory(p)?.url)? }
+        }
+        fail diag("NOTION_NO_MATCHING_PACKS", "No matching Notion packs found for: $pack_id")
+    }
+    let page_id = parse_notion_skill_url(url)
+    if page_id.is_empty() { return DownloadedSource {} }
+    download_notion_directory(fetch_notion_skill_directory(page_id)?.url)?
+}
+
+priv fn nt_slug(value: str) -> str {
+    let s = ""
+    let gap = false
+    for c in std.text.lower(value).chars() {
+        let keep = c < 128 && std.text.is_ascii_alnum(c.to_u8())
+        if keep {
+            if gap && !s.is_empty() { s.push("-") }
+            s.push_char(c)
+        }
+        gap = !keep
+    }
+    s
+}
+
+pub fn filter_notion_packs(packs: Vec<NotionPack>, selectors: Vec<str>) -> Vec<NotionPack> {
+    let slugs: std.Set<str> = std.Set.new()
+    let ids: std.Set<str> = std.Set.new()
+    for s in selectors {
+        if s == "*" { return packs.clone() }
+        slugs.insert(nt_slug(s))
+        ids.insert(std.text.lower(s))
+    }
+    packs.filter { p => (!nt_slug(p.name).is_empty() && slugs.contains(nt_slug(p.name))) || (!p.id.is_empty() && ids.contains(std.text.lower(p.id))) }
+}

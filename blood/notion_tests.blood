@@ -1,0 +1,139 @@
+namespace skl
+
+priv fn ntt_boot(root: str, extra: Vec<(str, str)>) -> Boot { gtt_boot(root, join(root, "bin"), extra) }
+
+priv fn ntt_fake(root: str, answers: Vec<(str, str)>) needs { World } fails { Fault } {
+    let body = "echo \"$$*\" >> \"$root/calls\"\ncase \"$$2 $$3 $$4\" in\n"
+    for i in 0..answers.len() {
+        let p = join(root, "answer$i")
+        write_text_file(p, answers[i].1)?
+        body.push("  \"${answers[i].0}\"*) cat \"$p\" ;;\n")
+    }
+    body.push("  *) printf '\\033[31munexpected: %s\\033[0m\\n' \"$$*\" >&2; exit 3 ;;\nesac\n")
+    gtt_script(join(root, "bin/ntn"), body)?
+}
+
+priv fn ntt_packs_fault() -> Fault needs { World } {
+    fetch_notion_packs() catch { e => return e }
+    plain("accepted")
+}
+
+priv fn ntt_url_fault(url: str) -> Fault needs { World } {
+    download_notion_url(url) catch { e => return e }
+    plain("accepted")
+}
+
+test "Notion names, ids and selectors match Go" {
+    assert is_notion_source("Notion") && !is_notion_source("notion.so")
+    assert notion_page_url("01234567-89ab-cdef-0123-456789abcdef") == "https://www.notion.so/0123456789abcdef0123456789abcdef"
+    assert is_notion_pack_url("notion://packs/a%2Fb") && !is_notion_pack_url("notion://packs/") && !is_notion_pack_url("notion://packs/%zz") && !is_notion_pack_url("https://x.test")
+    assert nt_page_hex("my-skill-0123456789abcdef0123456789abcdef") == "0123456789abcdef0123456789abcdef"
+    assert nt_page_hex("x-01234567-89ab-cdef-0123-456789abcdef") == "0123456789abcdef0123456789abcdef"
+    assert nt_page_hex("my skill 0123456789abcdef0123456789abcdef").is_empty() && nt_page_hex("é123456789abcdef0123456789abcdef").is_empty()
+    let packs: Vec<NotionPack> = [NotionPack { id: "pack_123", name: "Alpha  Pack!", version_id: "v1" }, NotionPack { id: "pack_jp", name: "日本語", version_id: "v1" }]
+    let cases: Vec<(Vec<str>, u64)> = [(["pack_123"], 1), (["PACK_JP"], 1), (["---"], 0), (["日本"], 0), (["alpha-pack"], 1), (["Alpha Pack"], 1), (["*"], 2), ([], 0), ([""], 0)]
+    for c in cases { assert filter_notion_packs(packs, c.0).len() == c.1 }
+}
+
+test "Notion page URLs parse once is_http_url is ported" {
+    if !is_http_url("https://x.test") { return }
+    let id = "01234567-89ab-cdef-0123-456789abcdef"
+    let cases: Vec<(str, str)> = [
+        ("https://www.notion.so/acme/My-Skill-0123456789abcdef0123456789ABCDEF", id.clone())
+        ("https://acme.notion.site/x-0123456789abcdef0123456789abcdef", "")
+        ("https://notion.com/p/01234567-89ab-cdef-0123-456789abcdef", id.clone())
+        ("https://notion.com:8443/p/01234567-89ab-cdef-0123-456789abcdef?v=1#x", id.clone())
+        ("https://evil.com/0123456789abcdef0123456789abcdef", "")
+        ("https://evilnotion.so/0123456789abcdef0123456789abcdef", "")
+        ("https://www.notion.so/no-id-here", "")
+        ("https://www.notion.so/", "")
+        ("notion.so/0123456789abcdef0123456789abcdef", "")
+        ("https://www.notion.so/acme/My%20Skill-0123456789abcdef0123456789abcdef/", id.clone())
+        ("https://www.notion.so/acme/My%20Skill%200123456789abcdef0123456789abcdef", "")
+    ]
+    for c in cases { assert parse_notion_skill_url(c.0) == c.1 }
+}
+
+test "ntn failures keep the Go codes and texts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("ntn")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]) } {
+            let f = ntt_packs_fault()
+            assert f.is_code("NOTION_CLI_MISSING") && f.why.ends_with("overview\nThen run `ntn login`.")
+        }
+        provide { App.Live(ntt_boot(root, [])), Http.Fake([]) } {
+            ntt_fake(root, [])?
+            let failed = ntt_packs_fault()
+            assert failed.is_code("NOTION_API_FAILED") && failed.why == "ntn api failed: unexpected: api /v1/ai/plugins page_size==100 --notion-version 2026-03-11"
+            gtt_script(join(root, "bin/ntn"), "exit 7\n")?
+            assert ntt_packs_fault().why == "ntn api failed with exit code 7"
+            gtt_script(join(root, "bin/ntn"), "head -c 11000000 /dev/zero\n")?
+            assert ntt_packs_fault().why == "ntn api output exceeded 10 MiB"
+            write_file(join(root, "bin/ntn"), std.bytes.of_str("#!/no/such/shell\n").view_of(), 0o755)?
+            assert ntt_packs_fault().is_code("NOTION_CLI_MISSING")
+            write_file(join(root, "bin/ntn"), std.bytes.of_str("#!/tmp\n").view_of(), 0o755)?
+            assert ntt_packs_fault().why == "Unable to start ntn: fork/exec $root/bin/ntn: permission denied"
+        }
+        remove_all(root)?
+    }
+}
+
+test "Notion packs are listed across pages and validated" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("packs")
+        provide { App.Live(ntt_boot(root, [])), Http.Fake([]) } {
+            let page1 = "/v1/ai/plugins page_size==100 --notion-version"
+            let packs1 = "{\"results\":[{\"id\":\"p1\",\"name\":\"One Pack\",\"description\":\"d\",\"version_id\":\"v1\"},{\"id\":\"px\",\"name\":\"\\u001b[31m\",\"version_id\":\"vx\"}],\"has_more\":true,\"next_cursor\":\"c2\"}"
+            ntt_fake(root, [("/v1/ai/plugins page_size==100 start_cursor==c2", "{\"results\":[{\"id\":\"p2\",\"name\":\"Two\",\"version_id\":\"v2\"}],\"has_more\":false,\"next_cursor\":null}"), (page1.clone(), packs1)])?
+            let packs = fetch_notion_packs()?
+            assert packs.len() == 2 && packs[0].id == "p1" && packs[0].description == "d" && packs[1].name == "Two" && packs[1].version_id == "v2"
+            let bad: Vec<(str, str, str)> = [
+                ("not json", "NOTION_INVALID_JSON", "ntn returned invalid JSON for the Notion packs list")
+                ("[]", "NOTION_INVALID_LIST_RESPONSE", "Notion Agent Plugins list response is invalid")
+                ("{\"results\":[],\"next_cursor\":null}", "NOTION_RESPONSE_MISSING_FIELD", "Notion Agent Plugins list response is missing has_more")
+                ("{\"results\":[],\"has_more\":false,\"next_cursor\":5}", "NOTION_RESPONSE_INVALID_FIELD", "Notion Agent Plugins list response has an invalid next_cursor")
+                ("{\"results\":[],\"has_more\":true,\"next_cursor\":null}", "NOTION_INVALID_CURSOR", "Notion Agent Plugins pagination returned an invalid cursor")
+                ("{\"results\":[4],\"has_more\":false}", "NOTION_INVALID_PACK", "Notion Agent Plugins response contains an invalid pack")
+                ("{\"results\":[{\"id\":\"a\"}],\"has_more\":false}", "NOTION_RESPONSE_MISSING_FIELD", "Notion Agent Plugins response is missing pack.name")
+                ("{\"results\":[{\"name\":\"a\"}],\"has_more\":false}", "NOTION_RESPONSE_MISSING_FIELD", "Notion Agent Plugins response is missing pack.id")
+                ("{\"results\":[{\"name\":\"a\",\"id\":\"i\",\"description\":1}],\"has_more\":false}", "NOTION_RESPONSE_INVALID_FIELD", "Notion Agent Plugins response has an invalid pack.description")
+                ("{\"results\":[{\"name\":\"a\",\"id\":\"i\"}],\"has_more\":false}", "NOTION_RESPONSE_MISSING_FIELD", "Notion Agent Plugins response is missing pack.version_id")
+            ]
+            for b in bad {
+                ntt_fake(root, [(page1.clone(), b.0.clone())])?
+                let f = ntt_packs_fault()
+                assert f.is_code(b.1) && f.why == b.2
+            }
+            let loop_page = "{\"results\":[],\"has_more\":true,\"next_cursor\":\"c1\"}"
+            ntt_fake(root, [("/v1/ai/plugins page_size==100 start_cursor==c1", loop_page.clone()), (page1, loop_page)])?
+            assert ntt_packs_fault().is_code("NOTION_INVALID_CURSOR")
+        }
+        remove_all(root)?
+    }
+}
+
+test "Notion downloads resolve a fresh directory" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("notiondl")
+        let zip = art_zip([ArtZip { name: "pack/alpha/SKILL.md", data: "---\nname: alpha\ndescription: A\n---\n" }])
+        provide { App.Live(ntt_boot(root, [])), Http.Fake([("https://files.test/p.zip", art_body(zip))]) } {
+            let list = "{\"results\":[{\"id\":\"p1\",\"name\":\"One\",\"version_id\":\"v1\"}],\"has_more\":false}"
+            let good = "{\"id\":\"p1\",\"version_id\":\"v1\",\"url\":\"https://files.test/p.zip\"}"
+            ntt_fake(root, [("/v1/ai/plugins/", good.clone()), ("/v1/ai/plugins page_size", list), ("/v1/ai/skills/", good)])?
+            assert read_text(join(download_notion_url("notion://packs/p1")?.root_dir, "alpha/SKILL.md"))?.contains("alpha")
+            assert fetch_notion_skill_directory("p1")?.url == "https://files.test/p.zip"
+            assert ntt_url_fault("notion://packs/zz").why == "No matching Notion packs found for: zz"
+            assert download_notion_url("https://x.test/other")?.root_dir.is_empty()
+            let stale = try fetch_notion_pack_directory(NotionPack { id: "p1", name: "a <b>", version_id: "v0" })
+            assert stale is .Err(f) && f.is_code("NOTION_PACK_CHANGED") && f.why == "Notion pack \"a \\u003cb\\u003e\" changed while preparing installation"
+            ntt_fake(root, [("/v1/ai/skills/", "{\"id\":\"p1\",\"version_id\":\"v1\"}")])?
+            let missing = try fetch_notion_skill_directory("p1")
+            assert missing is .Err(f) && f.why == "Notion Agent Plugins response is missing skill directory url"
+            if is_http_url("https://x.test") {
+                let calls = read_text(join(root, "calls"))?
+                assert calls.contains("api /v1/ai/plugins/p1 --notion-version 2026-03-11") && notion_pack_url("a/b") == "notion://packs/a%2Fb"
+            }
+        }
+        remove_all(root)?
+    }
+}

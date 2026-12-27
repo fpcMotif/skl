@@ -1,0 +1,285 @@
+namespace skl
+
+priv fn gtt_boot(root: str, bin: str, extra: Vec<(str, str)>) -> Boot {
+    let vars: Vec<(str, str)> = []
+    for v in extra { vars.push(v.clone()) }
+    for who in ["AUTHOR", "COMMITTER"] {
+        vars.push(("GIT_${who}_NAME", "t"))
+        vars.push(("GIT_${who}_EMAIL", "t@example.com"))
+        vars.push(("GIT_${who}_DATE", "2026-01-02T03:04:05Z"))
+    }
+    vars.push(("GIT_CONFIG_NOSYSTEM", "1"))
+    let base = test_boot(root, [])
+    for v in base.vars { vars.push(if v.0 == "PATH" && !bin.is_empty() { ("PATH", "$bin:${v.1}") } else { v.clone() }) }
+    Boot { vars, args: [], cwd: base.cwd.clone() }
+}
+
+priv fn gtt_git(dir: str, args: Vec<str>) -> str needs { World } {
+    let full: Vec<str> = ["-C", dir.clone(), "-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false", "-c", "protocol.file.allow=always"]
+    for a in args { full.push(a.clone()) }
+    let r = run_proc(ProcReq { program: "/usr/bin/git", args: full, env: [("GIT_OPTIONAL_LOCKS", "0")] })
+    if r.ok() { r.text().trim() } else { "git failed: ${r.err_text()}" }
+}
+
+priv fn gtt_put(dir: str, path: str, text: str) needs { World } fails { Fault } {
+    mkdir_all(dir_name(join(dir, path)))?
+    write_text_file(join(dir, path), text)?
+}
+
+priv fn gtt_repo(dir: str, files: Vec<(str, str)>) needs { World } fails { Fault } {
+    mkdir_all(dir)?
+    gtt_git(dir, ["init", "-q"])
+    gtt_git(dir, ["config", "uploadpack.allowAnySHA1InWant", "true"])
+    gtt_commit(dir, files, "one")?
+}
+
+priv fn gtt_commit(dir: str, files: Vec<(str, str)>, message: str) needs { World } fails { Fault } {
+    for f in files { gtt_put(dir, f.0, f.1)? }
+    gtt_git(dir, ["add", "-A"])
+    let _ = gtt_git(dir, ["commit", "-q", "-m", message.clone()])
+}
+
+priv fn gtt_script(path: str, body: str) needs { World } fails { Fault } {
+    mkdir_all(dir_name(path))?
+    write_file(path, std.bytes.of_str("#!/bin/sh\n$body").view_of(), 0o755)?
+}
+
+priv fn gtt_clone_fault(url: str, git_ref: str) -> Fault needs { World } {
+    clone_repo(url, git_ref) catch { e => return e }
+    plain("accepted")
+}
+
+priv fn gtt_ported() -> bool { is_commit_sha("abababababababababababababababababababab") }
+
+test "GitHub clone URLs are recognised like the Go regexes" {
+    let cases: Vec<(str, str)> = [
+        ("https://github.com/acme/skills.git", "acme/skills git@github.com:acme/skills.git")
+        ("https://user@GitHub.com/acme/skills/?x=1#y", "acme/skills git@GitHub.com:acme/skills.git")
+        ("ssh://git@github.com/acme/skills", "acme/skills git@github.com:acme/skills.git")
+        ("git@github.com:acme/skills.GIT", "acme/skills git@github.com:acme/skills.git")
+        ("https://github.com/acme/a%20b", "acme/a b git@github.com:acme/a b.git")
+        ("https://github.com/acme/.git", "acme/.git git@github.com:acme/.git.git")
+        ("https://github.com/acme", "")
+        ("https://github.com/acme/skills/tree", "")
+        ("https://github.com:443/acme/skills", "")
+        ("https://github.com/acme/%zz", "")
+        ("https://gitlab.com/acme/skills", "")
+        ("git@github.com:acme/skills/x", "")
+        ("/github.com/acme/skills", "")
+    ]
+    for c in cases {
+        let got = if parse_github_repo_url(c.0) is .Some(r) { "${r.slug} ${r.ssh_url}" } else { "" }
+        assert got == c.1
+    }
+    assert parse_github_repo_url("https://ghe.test/a/b") is .None && parse_github_repo_url_on("https://GHE.test/a/b", "ghe.test") is .Some(_)
+    assert is_github_https_clone_url("HTTPS://github.com/a/b") && !is_github_https_clone_url("http://github.com/a/b") && !is_github_https_clone_url("git@github.com:a/b")
+    assert is_github_https_clone_url_on("https://ghe.test/a/b", "ghe.test")
+}
+
+test "git output is classified like the Go regexes" {
+    for m in ["warning: Could not find remote branch x to clone.\nfatal: Remote branch x not found in upstream origin", "fatal: couldn't find remote ref deadbeef", "error: upload-pack: not our ref d22f"] { assert gt_missing_ref(m) }
+    assert !gt_missing_ref("fatal: repository not found") && !gt_missing_ref("remote branch a\n not found in upstream origin")
+    assert gt_sso_blocked("The 'acme' organization has enabled or enforced SAML SSO.")
+    assert gt_auth_failure("remote: Repository not found.") && !gt_auth_failure("fatal: early EOF")
+    assert gt_gh_uses_ssh("  - Git operations protocol: ssh\n") && gt_gh_uses_ssh("GIT OPERATIONS PROTOCOL:\n\tssh")
+    assert !gt_gh_uses_ssh("Git operations protocol: https") && !gt_gh_uses_ssh("Git operations protocol:ssh")
+}
+
+test "clone_repo refuses unsafe input before it starts git" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("gitbad")
+        provide { App.Live(test_boot("/nowhere", [])), Http.Fake([]) } {
+            for u in ["ext::sh -c touch% /tmp/pwned", "EXT::whatever"] {
+                let f = gtt_clone_fault(u, "")
+                assert f.is_code("UNSUPPORTED_GIT_TRANSPORT") && f.why == "Unsupported Git transport: ext"
+            }
+            assert gtt_clone_fault("--upload-pack=touch /tmp/pwned", "").why == "Failed to clone --upload-pack=touch /tmp/pwned: invalid repository URL"
+            assert gtt_clone_fault("https://git.example.com/o/r.git", "--upload-pack=x").why == "Failed to clone https://git.example.com/o/r.git: invalid ref \"--upload-pack=x\""
+        }
+        provide { App.Live(Boot { vars: [("PATH", root.clone()), ("TMPDIR", "$root/tmp")] }), Http.Fake([]) } {
+            assert !is_git_installed()
+            assert gtt_clone_fault("https://git.example.com/o/r.git", "").why == "Failed to clone https://git.example.com/o/r.git: git is not installed or not on PATH"
+        }
+        remove_all(root)?
+    }
+}
+
+test "clone_repo clones branches and survives a broken LFS setup" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("gitclone")
+        provide { App.Live(gtt_boot(root, "", [])), Http.Fake([]) } {
+            let repo = join(root, "repo")
+            gtt_repo(repo, [("SKILL.md", "first"), (".gitattributes", "*.bin filter=lfs diff=lfs merge=lfs -text\n"), ("data.bin", "version https://git-lfs.github.com/spec/v1\n")])?
+            gtt_git(repo, ["checkout", "-q", "-b", "feature/install"])
+            gtt_commit(repo, [("SKILL.md", "second")], "two")?
+            gtt_git(repo, ["checkout", "-q", "main"])
+            write_text_file(join(root, "home/.gitconfig"), "[filter \"lfs\"]\n\trequired = true\n\tprocess = git-lfs-missing-binary filter-process\n\tsmudge = git-lfs-missing-binary smudge -- %f\n")?
+            let main_dir = clone_repo("file://$repo", "")?
+            assert main_dir.starts_with(join(root, "tmp/skills-")) && read_text(join(main_dir, "SKILL.md"))? == "first"
+            assert path_exists(join(main_dir, "data.bin")) && !path_exists(join(main_dir, ".git/hooks"))
+            let branch_dir = clone_repo("file://$repo", "feature/install")?
+            assert read_text(join(branch_dir, "SKILL.md"))? == "second"
+            cleanup_temp_dir(main_dir)?
+            cleanup_temp_dir(branch_dir)?
+            let f = gtt_clone_fault("file://$repo", "no-such-branch")
+            assert f.is_code("GIT_CLONE_FAILED")
+            assert f.why.ends_with("fatal: Remote branch no-such-branch not found in upstream origin")
+            assert f.why.starts_with("Failed to clone file://$repo: Cloning into '")
+            assert list_dir(join(root, "tmp")).is_empty()
+        }
+        remove_all(root)?
+    }
+}
+
+test "clone_repo never fetches file transport submodules" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("gitsub")
+        provide { App.Live(gtt_boot(root, "", [])), Http.Fake([]) } {
+            gtt_repo(join(root, "sub"), [("secret.txt", "local file")])?
+            gtt_repo(join(root, "repo"), [("SKILL.md", "x")])?
+            gtt_git(join(root, "repo"), ["submodule", "add", "-q", "file://$root/sub", "vendor/sub"])
+            gtt_commit(join(root, "repo"), [], "with submodule")?
+            let dir = clone_repo("file://$root/repo", "")?
+            assert path_exists(join(dir, ".gitmodules")) && !path_exists(join(dir, "vendor/sub/secret.txt"))
+            if gtt_ported() {
+                let link = gtt_git(join(root, "repo"), ["rev-parse", "HEAD:vendor/sub"])
+                assert git_tree_hashes(dir, ["vendor/sub/SKILL.md", "nope/SKILL.md"]) == [link, ""]
+            }
+        }
+        remove_all(root)?
+    }
+}
+
+test "commit clones and tree hashes match git and use one process" {
+    if !gtt_ported() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("gitsha")
+        let bin = join(root, "bin")
+        provide { App.Live(gtt_boot(root, bin, [])), Http.Fake([]) } {
+            gtt_script(join(bin, "git"), "echo \"$$*\" >> \"$root/log\"\nexec /usr/bin/git \"$$@\"\n")?
+            let repo = join(root, "repo")
+            gtt_repo(repo, [("skills/a/SKILL.md", "first"), ("skills/b c/SKILL.md", "b")])?
+            let first = gtt_git(repo, ["rev-parse", "HEAD"])
+            gtt_commit(repo, [("skills/a/SKILL.md", "second")], "two")?
+            let dir = clone_repo("file://$repo", "")?
+            write_text_file(join(root, "log"), "")?
+            let paths: Vec<str> = ["skills/a/SKILL.md", "SKILL.md", "missing/SKILL.md", "skills\\b c\\SKILL.md", "", "../x/SKILL.md", "skills/a/SKILL.md"]
+            let a = gtt_git(repo, ["rev-parse", "HEAD:skills/a"])
+            let top = gtt_git(repo, ["rev-parse", "HEAD^{tree}"])
+            let b = gtt_git(repo, ["rev-parse", "HEAD:skills/b c"])
+            assert git_tree_hashes(dir, ["skills/a/SKILL.md", "skills/b c/SKILL.md", "missing/SKILL.md"]) == [a.clone(), b.clone(), ""]
+            assert read_text(join(root, "log"))?.lines().len() == 1
+            assert git_tree_hashes(dir, paths) == [a.clone(), top.clone(), "", b, top, "", a.clone()]
+            for i in 0..paths.len() { assert git_tree_hash(dir, paths[i]) == git_tree_hashes(dir, paths)[i] }
+            assert git_tree_hashes(dir, []).is_empty()
+            assert head_commit(dir) == gtt_git(repo, ["rev-parse", "HEAD"]) && head_commit(root).is_empty()
+            let sha_dir = clone_repo("file://$repo", first)?
+            assert read_text(join(sha_dir, "skills/a/SKILL.md"))? == "first" && head_commit(sha_dir) == first
+        }
+        remove_all(root)?
+    }
+}
+
+test "commit clones fall back to a direct fetch with hardened flags" {
+    if !gtt_ported() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("gitfake")
+        let bin = join(root, "bin")
+        provide { App.Live(gtt_boot(root, bin, [("LC_ALL", "fr_FR.UTF-8"), ("GIT_ALLOW_PROTOCOL", "ext:fd")])), Http.Fake([]) } {
+            gtt_script(join(bin, "git"), "echo \"ARGS $$* LC_ALL=$$LC_ALL PROTO=$$GIT_ALLOW_PROTOCOL PROMPT=$$GIT_TERMINAL_PROMPT SMUDGE=$$GIT_LFS_SKIP_SMUDGE\" >> \"$root/log\"\nfor a in \"$$@\"; do\n  if [ \"$$a\" = \"--branch\" ]; then echo 'fatal: Remote branch abc not found in upstream origin' >&2; exit 128; fi\ndone\nexit 0\n")?
+            let sha = "abababababababababababababababababababab"
+            clone_repo("https://git.example.com/o/r.git", sha)?
+            let log = read_text(join(root, "log"))?
+            assert log.lines().len() == 5
+            for l in log.lines() {
+                assert l.contains("-c core.longpaths=true") && l.contains("-c filter.lfs.smudge=")
+                assert l.contains("LC_ALL=C ") && l.contains("PROTO=https:http:ssh:git:file") && l.contains("PROMPT=0") && l.contains("SMUDGE=1")
+            }
+            for want in ["clone --depth 1 --branch $sha -- https://git.example.com/o/r.git", "init -q", "remote add -- origin https://git.example.com/o/r.git", "fetch --depth 1 origin $sha", "checkout -q FETCH_HEAD"] { assert log.contains(want) }
+        }
+        remove_all(root)?
+    }
+}
+
+test "clone_repo reports a timeout with the Go text" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("gitslow")
+        let bin = join(root, "bin")
+        provide { App.Live(gtt_boot(root, bin, [("SKILLS_CLONE_TIMEOUT_MS", "500")])), Http.Fake([]) } {
+            gtt_script(join(bin, "git"), "exec sleep 20\n")?
+            let f = gtt_clone_fault("https://git.example.com/o/r.git", "")
+            assert f.is_code("GIT_CLONE_TIMEOUT") && f.why.starts_with("Clone timed out after 1s. Common causes:\n  - Large repository: raise")
+            assert list_dir(join(root, "tmp")).is_empty()
+        }
+        remove_all(root)?
+    }
+}
+
+test "GitHub auth failures try gh and then ssh" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("gitgh")
+        let bin = join(root, "bin")
+        provide { App.Live(gtt_boot(root, bin, [("GH_HOST", ""), ("LC_ALL", "de_DE.UTF-8")])), Http.Fake([]) } {
+            gtt_script(join(bin, "git"), "echo \"git $$* SSH=$$GIT_SSH_COMMAND\" >> \"$root/log\"\necho 'remote: Repository not found.' >&2\nexit 128\n")?
+            gtt_script(join(bin, "gh"), "if [ \"$$1\" = auth ]; then echo 'Git operations protocol: https'; exit 0; fi\necho \"gh $$* LC_ALL=$$LC_ALL PROTO=$$GIT_ALLOW_PROTOCOL PROMPT=$$GIT_TERMINAL_PROMPT SMUDGE=$$GIT_LFS_SKIP_SMUDGE\" >> \"$root/log\"\nexit 1\n")?
+            let f = gtt_clone_fault("https://github.com/acme/private.git", "main")
+            assert f.is_code("GIT_AUTH_FAILED")
+            assert f.why == "Authentication failed for https://github.com/acme/private.git.\n  - For private repos, ensure you have access\n  - Retry with SSH: npx skills add git@github.com:acme/private.git\n  - Check access with: gh auth status -h github.com or ssh -T git@github.com"
+            let log = read_text(join(root, "log"))?.lines()
+            assert log.len() == 3
+            for want in ["gh repo clone acme/private ", "-- --depth=1 --config filter.lfs.required=false", "--config core.longpaths=true", "--config filter.lfs.smudge= ", "--branch main", "LC_ALL=C ", "PROTO=https:http:ssh:git:file", "PROMPT=0", "SMUDGE=1"] { assert log[1].contains(want) }
+            assert log[2].contains("clone --depth 1 --branch main -- git@github.com:acme/private.git") && log[2].ends_with("SSH=ssh -o BatchMode=yes")
+            write_text_file(join(root, "log"), "")?
+            assert gtt_clone_fault("https://github.com/-evil/repo.git", "").is_code("GIT_AUTH_FAILED")
+            assert !read_text(join(root, "log"))?.contains("repo clone")
+            assert gtt_clone_fault("https://git.example.com/o/r.git", "").why.contains("Run 'gh auth login' or configure git credentials")
+        }
+        remove_all(root)?
+    }
+}
+
+test "GitHub fallbacks can succeed and SSO gets its own text" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("gitsso")
+        let bin = join(root, "bin")
+        provide { App.Live(gtt_boot(root, bin, [("GIT_SSH_COMMAND", "ssh -x")])), Http.Fake([]) } {
+            gtt_script(join(bin, "gh"), "if [ \"$$1\" = auth ]; then echo 'Git operations protocol: ssh'; exit 0; fi\necho \"$$3\" > \"$$4/from\"\n")?
+            gtt_script(join(bin, "git"), "case \"$$*\" in *git@github.com*) exit 0;; esac\necho 'remote: enforced SSO' >&2\nexit 128\n")?
+            let dir = clone_repo("https://github.com/acme/private.git", "")?
+            assert read_text(join(dir, "from"))? == "git@github.com:acme/private.git\n"
+            gtt_script(join(bin, "gh"), "exit 1\n")?
+            assert is_dir(clone_repo("https://github.com/acme/private.git", "")?)
+            gtt_script(join(bin, "git"), "echo 'remote: enforced SSO' >&2\nexit 128\n")?
+            let f = gtt_clone_fault("https://github.com/acme/private.git", "")
+            assert f.is_code("GIT_SAML_SSO_BLOCKED") && f.why.starts_with("GitHub blocked HTTPS access to https://github.com/acme/private.git because the organization enforces SAML SSO.\n")
+            assert f.why.ends_with("  - Or rerun with SSH: npx skills add git@github.com:acme/private.git\n  - Verify access with: gh auth status -h github.com or ssh -T git@github.com")
+        }
+        remove_all(root)?
+    }
+}
+
+test "cleanup_temp_dir stays inside the temp dir" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("gitclean")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]) } {
+            let tmp = join(root, "tmp")
+            let out = join(root, "outside")
+            gtt_put(out, "victim/keep.txt", "keep")?
+            gtt_put("$tmp-sibling", "f", "x")?
+            make_symlink(out, join(tmp, "link"))?
+            for bad in [tmp.clone(), "$tmp/", out.clone(), "$tmp-sibling", "$tmp/../outside", root.clone(), "$tmp/link/victim", "/no-such-dir/x"] {
+                let refused = try cleanup_temp_dir(bad)
+                assert refused is .Err(f) && f.is_code("CLEANUP_OUTSIDE_TEMP_DIR")
+            }
+            assert path_exists(join(out, "victim/keep.txt")) && path_exists("$tmp-sibling/f")
+            cleanup_temp_dir("$tmp/link")?
+            assert !link_exists("$tmp/link") && path_exists(join(out, "victim/keep.txt"))
+            for quiet in ["", "$tmp/missing/x", "$tmp/missing"] { cleanup_temp_dir(quiet)? }
+            let inside = mkdtemp("skills-test-")?
+            gtt_put(inside, "a/b", "x")?
+            cleanup_temp_dir(inside)?
+            assert !path_exists(inside)
+        }
+        remove_all(root)?
+    }
+}

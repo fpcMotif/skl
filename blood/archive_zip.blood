@@ -1,0 +1,253 @@
+namespace skl
+
+priv const AR_U16_MAX: u64 = 65535
+priv const AR_U32_MAX: u64 = 4294967295
+priv const AR_SAFE_INT: u64 = 9007199254740991
+priv const AR_CP437: str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u{a0}"
+
+@derive(Copy)
+priv struct ArZipDir { entries: u64, offset: u64, size: u64, trailer: u64 }
+
+@derive(Copy)
+priv struct ArZipSizes { comp: u64, uncomp: u64, local: u64, disk: u64 }
+
+priv struct ArZipEntry {
+    flags: u64
+    method: u64
+    crc: u64
+    sizes: ArZipSizes
+    name_at: u64
+    name_len: u64
+    path: str
+    is_dir: bool
+    next: u64
+}
+
+pub fn archive_invalid(why: str) -> Fault { diag("ARCHIVE_INVALID", why) }
+
+priv fn ar_multi_disk() -> Fault { diag("ARCHIVE_MULTI_DISK_ZIP", "Multi-disk zip archives are not supported") }
+
+pub fn archive_unsafe_path(path: str) -> Fault { diag("ARCHIVE_UNSAFE_PATH", "Archive contains unsafe path: $path") }
+
+priv fn ar_link_entry() -> Fault { diag("ARCHIVE_LINK_ENTRY", "Archive links are not supported") }
+
+priv fn ar_ensure(b: [u8], off: u64, len: u64, label: str) fails { Fault } {
+    if off > b.len() || len > b.len() - off { fail archive_invalid("Invalid zip archive: $label is out of bounds") }
+}
+
+priv fn ar_u16(b: [u8], off: u64) -> u64 { std.bytes.load_u16_le(b, off).to_u64() }
+
+priv fn ar_u32(b: [u8], off: u64) -> u64 { std.bytes.load_u32_le(b, off).to_u64() }
+
+priv fn ar_u64(b: [u8], off: u64, label: str) -> u64 fails { Fault } {
+    ar_ensure(b, off, 8, label)?
+    let v = std.bytes.load_u64_le(b, off)
+    if v > AR_SAFE_INT { fail archive_invalid("Invalid zip archive: $label exceeds the safe integer range") }
+    v
+}
+
+priv fn ar_zip_end(b: [u8]) -> Option<u64> {
+    if b.len() < 22 { return .None }
+    let last = b.len() - 22
+    for back in 0..std.num.min(last, AR_U16_MAX) + 1 {
+        let off = last - back
+        if ar_u32(b, off) == 0x06054b50 && off + 22 + ar_u16(b, off + 20) == b.len() { return .Some(off) }
+    }
+    .None
+}
+
+priv fn ar_zip_dir(b: [u8], end: u64) -> ArZipDir fails { Fault } {
+    let one_disk = ar_u16(b, end + 4) == 0 && ar_u16(b, end + 6) == 0
+    let on_disk = ar_u16(b, end + 8)
+    let entries = ar_u16(b, end + 10)
+    let size = ar_u32(b, end + 12)
+    let offset = ar_u32(b, end + 16)
+    let wide = on_disk == AR_U16_MAX || entries == AR_U16_MAX || size == AR_U32_MAX || offset == AR_U32_MAX
+    if !one_disk || (!wide && on_disk != entries) { fail ar_multi_disk() }
+    if wide { ar_zip64_dir(b, end)? } else { ArZipDir { entries, offset, size, trailer: end } }
+}
+
+priv fn ar_zip64_dir(b: [u8], end: u64) -> ArZipDir fails { Fault } {
+    let bad = archive_invalid("Invalid zip64 end of central directory")
+    if end < 20 { fail archive_invalid("Invalid zip archive: zip64 locator is out of bounds") }
+    let loc = end - 20
+    if ar_u32(b, loc) != 0x07064b50 { fail archive_invalid("Invalid zip64 locator") }
+    if ar_u32(b, loc + 4) != 0 || ar_u32(b, loc + 16) != 1 { fail ar_multi_disk() }
+    let at = ar_u64(b, loc + 8, "zip64 end offset")?
+    ar_ensure(b, at, 56, "zip64 end of central directory")?
+    if ar_u32(b, at) != 0x06064b50 { fail bad }
+    let record = ar_u64(b, at + 4, "zip64 end size")?
+    if record < 44 { fail bad }
+    ar_ensure(b, at, record + 12, "zip64 end of central directory")?
+    if at + record + 12 != loc { fail bad }
+    if ar_u32(b, at + 16) != 0 || ar_u32(b, at + 20) != 0 { fail ar_multi_disk() }
+    let on_disk = ar_u64(b, at + 24, "zip64 entries on disk")?
+    let entries = ar_u64(b, at + 32, "zip64 total entries")?
+    if on_disk != entries { fail ar_multi_disk() }
+    let size = ar_u64(b, at + 40, "zip64 central directory size")?
+    ArZipDir { entries, offset: ar_u64(b, at + 48, "zip64 central directory offset")?, size, trailer: at }
+}
+
+priv fn ar_has_drive(p: str) -> bool { p.len() >= 2 && std.text.is_ascii_alpha(p.byte(0)) && p.byte(1) == ':' }
+
+priv fn ar_zip_path(raw: str) -> Option<str> {
+    if raw.is_empty() || raw.contains("\0") { return .None }
+    let p = raw.replace("\\", "/")
+    if p.starts_with("/") || ar_has_drive(p) { return .None }
+    let kept: Vec<str> = []
+    for part in p.split("/") {
+        if part == ".." { return .None }
+        if !part.is_empty() && part != "." { kept.push(part.clone()) }
+    }
+    if kept.is_empty() { return if p.ends_with("/") { .Some("") } else { .None } }
+    if p.ends_with("/") { kept.push("") }
+    .Some(std.text.join(kept, "/"))
+}
+
+priv fn ar_zip_extra(b: [u8], start: u64, len: u64, target: u64) -> Option<(u64, u64)> fails { Fault } {
+    let end = start + len
+    let off = start
+    while off < end {
+        if off + 4 > end { fail archive_invalid("Invalid zip extra field") }
+        let size = ar_u16(b, off + 2)
+        ar_ensure(b, off + 4, size, "zip extra field")?
+        if off + 4 + size > end { fail archive_invalid("Invalid zip extra field") }
+        if ar_u16(b, off) == target { return .Some((off + 4, size)) }
+        off += 4 + size
+    }
+    .None
+}
+
+priv fn ar_utf8_name(name: [u8]) -> str fails { Fault } {
+    if !std.bytes.is_valid_utf8(name) { fail archive_invalid("Invalid UTF-8 zip entry name") }
+    std.text.from_utf8_lossy(name)
+}
+
+priv fn ar_cp437_name(name: [u8]) -> str {
+    let high: Vec<u32> = []
+    for c: u32 in AR_CP437.chars() { high.push(c) }
+    let s = ""
+    for i in 0..name.len() {
+        let c = name[i]
+        std.text.push_scalar(mut s, if c < 128 { c.to_u32() } else { high[c.to_u64() - 128] })
+    }
+    s
+}
+
+priv fn ar_zip_name(b: [u8], at: u64, len: u64, is_utf8: bool, unicode: Option<(u64, u64)>) -> str fails { Fault } {
+    let name = b[at..at + len]
+    if is_utf8 { return ar_utf8_name(name)? }
+    if unicode is .Some(u) {
+        if u.1 >= 5 && b[u.0] == 1 && ar_u32(b, u.0 + 1) == std.hash.crc32(name).to_u64() { return ar_utf8_name(b[u.0 + 5..u.0 + u.1])? }
+    }
+    ar_cp437_name(name)
+}
+
+priv fn ar_zip64_next(b: [u8], end: u64, mut at: u64, label: str) -> u64 fails { Fault } {
+    if at + 8 > end { fail archive_invalid("Invalid zip64 extra field: missing $label") }
+    at += 8
+    ar_u64(b, at - 8, "zip64 $label")?
+}
+
+priv fn ar_zip_sizes(b: [u8], extra_at: u64, extra_len: u64, given: ArZipSizes) -> ArZipSizes fails { Fault } {
+    let s = given
+    if s.uncomp == AR_U32_MAX || s.comp == AR_U32_MAX || s.local == AR_U32_MAX || s.disk == AR_U16_MAX {
+        let .Some(extra) = ar_zip_extra(b, extra_at, extra_len, 1)? else { fail archive_invalid("Invalid zip64 extra field") }
+        let at = extra.0
+        let end = extra.0 + extra.1
+        if s.uncomp == AR_U32_MAX { s.uncomp = ar_zip64_next(b, end, mut at, "uncompressed size")? }
+        if s.comp == AR_U32_MAX { s.comp = ar_zip64_next(b, end, mut at, "compressed size")? }
+        if s.local == AR_U32_MAX { s.local = ar_zip64_next(b, end, mut at, "local header offset")? }
+        if s.disk == AR_U16_MAX {
+            if at + 4 > end { fail archive_invalid("Invalid zip64 extra field: missing disk start") }
+            s.disk = ar_u32(b, at)
+        }
+    }
+    if s.disk != 0 { fail ar_multi_disk() }
+    s
+}
+
+priv fn ar_zip_entry(b: [u8], off: u64) -> ArZipEntry fails { Fault } {
+    ar_ensure(b, off, 46, "central directory entry")?
+    if ar_u32(b, off) != 0x02014b50 { fail archive_invalid("Invalid zip central directory entry") }
+    let flags = ar_u16(b, off + 8)
+    let name_len = ar_u16(b, off + 28)
+    let extra_len = ar_u16(b, off + 30)
+    let variable = name_len + extra_len + ar_u16(b, off + 32)
+    ar_ensure(b, off + 46, variable, "central directory entry data")?
+    let extra_at = off + 46 + name_len
+    let given = ArZipSizes { comp: ar_u32(b, off + 20), uncomp: ar_u32(b, off + 24), local: ar_u32(b, off + 42), disk: ar_u16(b, off + 34) }
+    let sizes = ar_zip_sizes(b, extra_at, extra_len, given)?
+    let raw = ar_zip_name(b, off + 46, name_len, (flags & 0x800) != 0, ar_zip_extra(b, extra_at, extra_len, 0x7075)?)?
+    let .Some(path) = ar_zip_path(raw) else { fail archive_unsafe_path(raw) }
+    if (flags & 1) != 0 { fail diag("ARCHIVE_ENCRYPTED_ENTRY", "Encrypted zip entries are not supported") }
+    let file_type = (ar_u32(b, off + 38) >> 16) & 0o170000
+    if file_type != 0 && file_type != 0o100000 && file_type != 0o040000 { fail ar_link_entry() }
+    ArZipEntry {
+        flags, method: ar_u16(b, off + 10), crc: ar_u32(b, off + 16), sizes, name_at: off + 46, name_len, path
+        is_dir: raw.ends_with("/") || raw.ends_with("\\") || file_type == 0o040000
+        next: off + 46 + variable
+    }
+}
+
+priv fn ar_zip_payload(b: [u8], e: ArZipEntry, limit: u64) -> u64 fails { Fault } {
+    let at = e.sizes.local
+    ar_ensure(b, at, 30, "local file header")?
+    if ar_u32(b, at) != 0x04034b50 { fail archive_invalid("Invalid zip local file header") }
+    let name_len = ar_u16(b, at + 26)
+    let extra_len = ar_u16(b, at + 28)
+    ar_ensure(b, at + 30, name_len + extra_len, "local file header data")?
+    let same_name = std.slice.eq(b[at + 30..at + 30 + name_len], b[e.name_at..e.name_at + e.name_len])
+    if ar_u16(b, at + 6) != e.flags || ar_u16(b, at + 8) != e.method || !same_name { fail archive_invalid("Zip local header does not match central directory") }
+    let start = at + 30 + name_len + extra_len
+    ar_ensure(b, start, e.sizes.comp, "file data")?
+    if start + e.sizes.comp > limit { fail archive_invalid("Invalid zip archive: file data overlaps central directory") }
+    start
+}
+
+priv fn ar_inflate(packed: [u8], size: u64) -> Vec<u8> fails { Fault } {
+    let out: Vec<u8> = []
+    let options = std.compress.deflate.Options { max_out: size, max_blocks: std.u64.MAX, size_hint: size }
+    match try std.compress.deflate.inflate_consumed_into(packed, options, 32768, mut out) {
+        .Ok(_) => {}
+        .Err(.Truncated) | .Err(.OutputTooLarge) => fail archive_invalid("Zip entry size mismatch")
+        .Err(_) => fail archive_invalid("Invalid zip archive: flate: corrupt input")
+    }
+    out
+}
+
+priv fn ar_zip_contents(b: [u8], e: ArZipEntry, limit: u64) -> Vec<u8> fails { Fault } {
+    let start = ar_zip_payload(b, e, limit)?
+    let packed = b[start..start + e.sizes.comp]
+    let data = match e.method {
+        0 => packed.to_vec()
+        8 => ar_inflate(packed, e.sizes.uncomp)?
+        _ => fail diag("ARCHIVE_UNSUPPORTED_COMPRESSION", "Unsupported zip compression method: ${e.method}")
+    }
+    if data.len() != e.sizes.uncomp { fail archive_invalid("Zip entry size mismatch") }
+    if std.hash.crc32(data.view_of()).to_u64() != e.crc { fail archive_invalid("Zip entry checksum mismatch") }
+    data
+}
+
+pub fn read_zip_archive(data: Vec<u8>, max_extracted_bytes: u64, max_entries: u64) -> Vec<SkillFile> fails { Fault } {
+    let b = data.view_of()
+    let .Some(end) = ar_zip_end(b) else { fail archive_invalid("Invalid zip archive") }
+    let dir = ar_zip_dir(b, end)?
+    if dir.entries > max_entries { fail diag("ARCHIVE_TOO_MANY_FILES", "Archive contains too many files (${dir.entries}). Maximum is $max_entries.") }
+    ar_ensure(b, dir.offset, dir.size, "central directory")?
+    if dir.offset + dir.size > dir.trailer { fail archive_invalid("Invalid zip archive: central directory overlaps archive trailer") }
+    let files: std.Map<str, Vec<u8>> = std.Map.new()
+    let extracted: u64 = 0
+    let off = dir.offset
+    for _ in 0..dir.entries {
+        let e = ar_zip_entry(b, off)?
+        off = e.next
+        extracted += e.sizes.uncomp
+        if extracted > max_extracted_bytes { fail diag("ARCHIVE_TOO_LARGE", "Archive extracts to more than $max_extracted_bytes bytes.") }
+        if !e.is_dir { files.put(e.path.clone(), ar_zip_contents(b, e, dir.offset)?) }
+    }
+    if off != dir.offset + dir.size { fail archive_invalid("Invalid zip central directory size") }
+    let out: Vec<SkillFile> = []
+    files.for_each { path, content => out.push(SkillFile { path: path.clone(), content: content.clone() }) }
+    out
+}

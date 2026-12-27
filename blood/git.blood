@@ -1,17 +1,401 @@
 namespace skl
 
-pub fn parse_github_repo_url(url: str) -> Option<GitHubRepoInfo> { .None }
+priv const GT_PROTOCOLS: str = "https:http:ssh:git:file"
+priv const GT_SUBMODULE_PROTOCOLS: str = "https:http:ssh:git"
 
-pub fn is_github_https_clone_url(url: str) -> bool { false }
+priv struct GtUrl { scheme: str = "", host: str = "", path: str = "" }
 
-pub fn is_git_installed() -> bool needs { World } { false }
+priv fn gt_scheme_ok(s: str) -> bool {
+    if s.is_empty() || !std.text.is_ascii_alpha(s.byte(0)) { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '+' && b != '-' && b != '.' { return false }
+    }
+    true
+}
 
-pub fn clone_repo(clone_url: str, git_ref: str) -> str needs { World } fails { Fault } { fail plain("unported") }
+priv fn gt_is_hex(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_digit(b) && (b < 'a' || b > 'f') { return false }
+    }
+    true
+}
 
-pub fn git_tree_hash(repo_dir: str, skill_path: str) -> str needs { World } { "" }
+priv fn gt_unescape(s: str) -> Option<str> {
+    let text = ""
+    std.url.decode_segment(s, mut text) catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
 
-pub fn git_tree_hashes(repo_dir: str, skill_paths: Vec<str>) -> Vec<str> needs { World } { [] }
+priv fn gt_split_url(url: str) -> Option<GtUrl> {
+    for i in 0..url.len() { if url.byte(i) < 0x20 || url.byte(i) == 0x7f { return .None } }
+    let .Some(parts) = cut(url, "://") else { return .None }
+    if !gt_scheme_ok(parts.0) { return .None }
+    let rest = parts.1.clone()
+    for sep in ["#", "?"] { if cut(rest, sep) is .Some(kept) { rest = kept.0.clone() } }
+    let slash = index_of(rest, "/") ?? rest.len()
+    let authority = rest[0..slash].clone()
+    let path = rest[slash..rest.len()].clone()
+    if gt_unescape(path) is .None { return .None }
+    let host = if cut_last(authority, "@") is .Some(kept) { kept.1.clone() } else { authority }
+    .Some(GtUrl { scheme: std.text.ascii_lower_str(parts.0), host, path })
+}
 
-pub fn head_commit(repo_dir: str) -> str needs { World } { "" }
+priv fn gt_is_github(host: str, configured: str) -> bool {
+    let h = std.text.ascii_lower_str(host)
+    h == "github.com" || (!h.is_empty() && h == configured)
+}
 
-pub fn cleanup_temp_dir(dir: str) needs { World } fails { Fault } { fail plain("unported") }
+priv fn gt_repo_info(host: str, owner: str, repo: str) -> GitHubRepoInfo {
+    GitHubRepoInfo { owner: owner.clone(), repo: repo.clone(), slug: "$owner/$repo", ssh_url: "git@$host:$owner/$repo.git", host: host.clone() }
+}
+
+priv fn gt_drop_git(repo: str) -> str {
+    if repo.len() > 4 && repo.ends_with(".git") { strip_suffix(repo, ".git") } else { repo.clone() }
+}
+
+priv fn gt_parse_scp(url: str, configured: str) -> Option<GitHubRepoInfo> {
+    if !std.text.ascii_lower_str(url).starts_with("git@") { return .None }
+    let .Some(parts) = cut(url[4..url.len()].clone(), ":") else { return .None }
+    let .Some(names) = cut(parts.1, "/") else { return .None }
+    if parts.0.is_empty() || names.0.is_empty() || names.1.is_empty() || names.1.contains("/") { return .None }
+    if !gt_is_github(parts.0, configured) { return .None }
+    let bare = names.1.len() > 4 && std.text.ascii_lower_str(names.1).ends_with(".git")
+    let repo = if bare { names.1[0..names.1.len() - 4].clone() } else { names.1.clone() }
+    .Some(gt_repo_info(parts.0, names.0, repo))
+}
+
+pub fn parse_github_repo_url_on(url: str, configured: str) -> Option<GitHubRepoInfo> {
+    if gt_parse_scp(url, configured) is .Some(info) { return .Some(info) }
+    let .Some(u) = gt_split_url(url) else { return .None }
+    if !gt_is_github(u.host, configured) { return .None }
+    let path = gt_unescape(u.path) ?? ""
+    let names = strip_suffix(path, "/").split("/")
+    if names.len() != 3 || !names[0].is_empty() || names[1].is_empty() || names[2].is_empty() { return .None }
+    .Some(gt_repo_info(u.host, names[1], gt_drop_git(names[2])))
+}
+
+pub fn parse_github_repo_url(url: str) -> Option<GitHubRepoInfo> { parse_github_repo_url_on(url, "") }
+
+pub fn is_github_https_clone_url_on(url: str, configured: str) -> bool {
+    let .Some(u) = gt_split_url(url) else { return false }
+    u.scheme == "https" && gt_is_github(u.host, configured)
+}
+
+pub fn is_github_https_clone_url(url: str) -> bool { is_github_https_clone_url_on(url, "") }
+
+pub fn is_git_installed() -> bool needs { World } { look_path("git").is_some() }
+
+pub fn clone_timeout_ms() -> u64 needs { App } {
+    let n = num(App.env("SKILLS_CLONE_TIMEOUT_MS"))
+    if n == 0 || n > std.i64.MAX.to_u64() { 300000 } else { std.num.min(n, 1000000000000) }
+}
+
+priv fn gt_missing_ref(msg: str) -> bool {
+    let low = std.text.ascii_lower_str(msg)
+    if low.contains("couldn't find remote ref") || low.contains("upload-pack: not our ref") { return true }
+    for line in low.lines() {
+        if cut(line, "remote branch ") is .Some(kept) { if kept.1.contains(" not found in upstream origin") { return true } }
+    }
+    false
+}
+
+priv fn gt_sso_blocked(msg: str) -> bool {
+    let low = std.text.ascii_lower_str(msg)
+    low.contains("saml sso") || low.contains("enforced sso") || low.contains("enabled or enforced saml") || low.contains("re-authorize the oauth application")
+}
+
+priv fn gt_auth_failure(msg: str) -> bool {
+    for hint in ["Authentication failed", "could not read Username", "Permission denied", "Repository not found", "requested URL returned error: 403"] {
+        if msg.contains(hint) { return true }
+    }
+    gt_sso_blocked(msg)
+}
+
+priv fn gt_gh_uses_ssh(status: str) -> bool {
+    let low = std.text.ascii_lower_str(status)
+    let label = "git operations protocol:"
+    for piece in low.split(label).slice(1, low.split(label).len()) {
+        let trimmed = piece.trim()
+        if trimmed.len() < piece.len() && trimmed.starts_with("ssh") && std.text.is_ascii_space(piece.byte(0)) { return true }
+    }
+    false
+}
+
+priv struct GtRun { ok: bool = false, output: str = "", timed_out: bool = false, cause: str = "" }
+
+priv fn GtRun.message(r: GtRun) -> str {
+    if r.timed_out { return "git timed out" }
+    let text = trim_space(r.output)
+    if text.is_empty() { r.cause.clone() } else { text }
+}
+
+priv struct GtJob {
+    program: str
+    url: str
+    git_ref: str
+    dir: str
+    deadline: u64
+    protocols: str = GT_PROTOCOLS
+    ssh_command: str = ""
+}
+
+priv fn gt_env(job: GtJob) -> Vec<(str, str)> {
+    let env: Vec<(str, str)> = [("GIT_TERMINAL_PROMPT", "0"), ("GIT_ALLOW_PROTOCOL", job.protocols.clone()), ("GIT_LFS_SKIP_SMUDGE", "1"), ("LC_ALL", "C"), ("GIT_TEMPLATE_DIR", "")]
+    if !job.ssh_command.is_empty() { env.push(("GIT_SSH_COMMAND", job.ssh_command.clone())) }
+    env
+}
+
+priv fn gt_exec(req: ProcReq, deadline: u64) -> GtRun needs { World } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { return GtRun { timed_out: true } }
+    let cmd = req.command()
+    cmd.stderr = .MergeStdout
+    cmd.timeout_ns = deadline - now
+    match try std.sys.run_bytes(cmd, 0) {
+        .Ok(got) => {
+            let code = exit_code(got.status)
+            let cause = if got.status is .Signal { .. } { "signal: killed" } else { "exit status $code" }
+            GtRun { ok: code == 0 && !got.truncated, output: std.text.from_utf8_lossy(got.stdout), cause }
+        }
+        .Err(e) => GtRun { timed_out: e.kind == .TimedOut, cause: fault_of("fork/exec", e).why.clone() }
+    }
+}
+
+priv fn gt_config() -> Vec<str> { ["filter.lfs.required=false", "filter.lfs.smudge=", "filter.lfs.clean=", "filter.lfs.process=", "core.longpaths=true"] }
+
+priv fn gt_git(job: GtJob, cwd: str, args: Vec<str>) -> GtRun needs { World } {
+    let full: Vec<str> = []
+    for c in gt_config() {
+        full.push("-c")
+        full.push(c.clone())
+    }
+    for a in args { full.push(a.clone()) }
+    gt_exec(ProcReq { program: job.program.clone(), args: full, cwd: cwd.clone(), env: gt_env(job) }, job.deadline)
+}
+
+priv fn gt_reset_dir(dir: str) -> bool needs { World } {
+    let _ = try remove_all(dir)
+    (try mkdir_all(dir)).is_ok()
+}
+
+priv fn gt_clone(job: GtJob) -> GtRun needs { World } {
+    let args: Vec<str> = ["clone", "--depth", "1"]
+    if !job.git_ref.is_empty() {
+        args.push("--branch")
+        args.push(job.git_ref.clone())
+    }
+    args.push("--")
+    args.push(job.url.clone())
+    args.push(job.dir.clone())
+    gt_git(job, "", args)
+}
+
+priv fn gt_clone_at_sha(job: GtJob) -> GtRun needs { World } {
+    let steps: Vec<Vec<str>> = [
+        ["init", "-q"]
+        ["remote", "add", "--", "origin", job.url.clone()]
+        ["fetch", "--depth", "1", "origin", job.git_ref.clone()]
+        ["checkout", "-q", "FETCH_HEAD"]
+    ]
+    let last = GtRun {}
+    for step in steps {
+        last = gt_git(job, job.dir, step)
+        if !last.ok { return last }
+    }
+    last
+}
+
+priv fn gt_gh_clone(job: GtJob, repo: GitHubRepoInfo) -> bool needs { World } {
+    if repo.host.starts_with("-") { return false }
+    let .Some(gh) = look_path("gh") else { return false }
+    let status = gt_exec(
+        ProcReq { program: gh.clone(), args: ["auth", "status", "-h", repo.host.clone()], env: [("GIT_TERMINAL_PROMPT", "0")] },
+        std.num.min(job.deadline, std.sys.Clock.now() + 5000000000),
+    )
+    if !status.ok { return false }
+    let target = if gt_gh_uses_ssh(status.output) { repo.ssh_url.clone() } else { repo.slug.clone() }
+    if target.starts_with("-") { return false }
+    let args: Vec<str> = ["repo", "clone", target, job.dir.clone(), "--", "--depth=1"]
+    for c in gt_config() {
+        args.push("--config")
+        args.push(c.clone())
+    }
+    if !job.git_ref.is_empty() {
+        args.push("--branch")
+        args.push(job.git_ref.clone())
+    }
+    gt_exec(ProcReq { program: gh, args, env: gt_env(job) }, job.deadline).ok
+}
+
+priv fn gt_ssh_clone(job: GtJob, repo: GitHubRepoInfo) -> bool needs { World } {
+    if !gt_reset_dir(job.dir) { return false }
+    let ssh = GtJob { url: repo.ssh_url.clone(), ssh_command: non_empty(App.env("GIT_SSH_COMMAND"), "ssh -o BatchMode=yes"), ..job.clone() }
+    let got = gt_clone(ssh)
+    if !got.ok && is_commit_sha(job.git_ref) && gt_missing_ref(got.message()) && gt_reset_dir(job.dir) { got = gt_clone_at_sha(ssh) }
+    if got.ok { gt_update_submodules(ssh) }
+    got.ok
+}
+
+priv fn gt_update_submodules(job: GtJob) needs { World } {
+    if !path_exists(join(job.dir, ".gitmodules")) { return }
+    let sub = GtJob { protocols: GT_SUBMODULE_PROTOCOLS, ..job.clone() }
+    let args: Vec<str> = ["submodule", "update", "--init", "--recursive"]
+    let shallow = args.clone()
+    shallow.push("--depth")
+    shallow.push("1")
+    if gt_git(sub, job.dir, shallow).ok || gt_git(sub, job.dir, args).ok { return }
+    errln("Warning: failed to initialize Git submodules; installed skills may be incomplete.")
+}
+
+priv fn gt_failed(url: str, why: str) -> Fault { diag("GIT_CLONE_FAILED", "Failed to clone $url: $why") }
+
+priv fn gt_auth_fault(url: str, repo: Option<GitHubRepoInfo>, msg: str) -> Fault {
+    let .Some(r) = repo else {
+        return diag("GIT_AUTH_FAILED", "Authentication failed for $url.\n  - For private repos, ensure you have access\n  - For SSH: Check your keys with 'ssh -T git@github.com'\n  - For HTTPS: Run 'gh auth login' or configure git credentials")
+    }
+    let check = "gh auth status -h ${r.host} or ssh -T git@${r.host}"
+    if gt_sso_blocked(msg) {
+        return diag("GIT_SAML_SSO_BLOCKED", "GitHub blocked HTTPS access to $url because the organization enforces SAML SSO.\n  skills tried your existing git credentials and available fallbacks, but none succeeded.\n  - Re-authorize your GitHub credentials/app for that org's SSO policy\n  - Or rerun with SSH: npx skills add ${r.ssh_url}\n  - Verify access with: $check")
+    }
+    diag("GIT_AUTH_FAILED", "Authentication failed for $url.\n  - For private repos, ensure you have access\n  - Retry with SSH: npx skills add ${r.ssh_url}\n  - Check access with: $check")
+}
+
+priv fn gt_timeout_fault(timeout_ms: u64) -> Fault {
+    diag("GIT_CLONE_TIMEOUT", "Clone timed out after ${(timeout_ms + 500) / 1000}s. Common causes:\n  - Large repository: raise the timeout with SKILLS_CLONE_TIMEOUT_MS=600000 (10m)\n  - Slow network: retry, or clone manually and pass the local path to 'skills add'\n  - Private repo without credentials: ensure auth is configured\n      - For SSH: ssh-add -l (to check loaded keys)\n      - For HTTPS: gh auth status (if using GitHub CLI)")
+}
+
+priv fn gt_obtain(job: GtJob, timeout_ms: u64) needs { World } fails { Fault } {
+    let first = gt_clone(job)
+    if first.ok || (is_commit_sha(job.git_ref) && gt_missing_ref(first.message()) && gt_reset_dir(job.dir) && gt_clone_at_sha(job).ok) {
+        gt_update_submodules(job)
+        return
+    }
+    if first.timed_out { fail gt_timeout_fault(timeout_ms) }
+    let msg = first.message()
+    let host = github_host()
+    let repo = parse_github_repo_url_on(job.url, host)
+    if !gt_auth_failure(msg) { fail gt_failed(job.url, msg) }
+    if repo is .Some(r) && is_github_https_clone_url_on(job.url, host) {
+        if gt_reset_dir(job.dir) && gt_gh_clone(job, r) {
+            gt_update_submodules(job)
+            return
+        }
+        if gt_ssh_clone(job, r) { return }
+    }
+    fail gt_auth_fault(job.url, repo, msg)
+}
+
+pub fn clone_repo(clone_url: str, git_ref: str) -> str needs { World } fails { Fault } {
+    if std.text.ascii_lower_str(clone_url).starts_with("ext::") { fail err_unsupported_git_transport("ext") }
+    if clone_url.starts_with("-") { fail gt_failed(clone_url, "invalid repository URL") }
+    if git_ref.starts_with("-") { fail gt_failed(clone_url, "invalid ref ${go_quote(git_ref)}") }
+    let .Some(program) = look_path("git") else { fail gt_failed(clone_url, "git is not installed or not on PATH") }
+    let dir = mkdtemp("skills-")?
+    let timeout_ms = clone_timeout_ms()
+    let job = GtJob { program, url: clone_url.clone(), git_ref: git_ref.clone(), dir: dir.clone(), deadline: std.sys.Clock.now() + timeout_ms * 1000000 }
+    gt_obtain(job, timeout_ms) catch { e => {
+        let _ = try remove_all(dir)
+        fail e
+    } }
+    dir
+}
+
+priv fn gt_folder(skill_path: str) -> str {
+    let path = skill_path.replace("\\", "/")
+    if cut_last(path, "/") is .Some(kept) { kept.0.clone() } else { "" }
+}
+
+priv fn gt_rev(folder: str) -> str { if folder.is_empty() { "HEAD^{tree}" } else { "HEAD:$folder" } }
+
+priv fn gt_hash(line: str) -> str {
+    let hash = line.trim()
+    if is_commit_sha(hash) { std.text.ascii_lower_str(hash) } else { "" }
+}
+
+priv fn gt_query(repo_dir: str, args: Vec<str>) -> ProcReq needs { World } {
+    let full: Vec<str> = ["-C", repo_dir.clone()]
+    for a in args { full.push(a.clone()) }
+    ProcReq {
+        program: look_path("git") ?? "git", args: full, timeout_ms: clone_timeout_ms()
+        env: [("GIT_OPTIONAL_LOCKS", "0"), ("GIT_TERMINAL_PROMPT", "0"), ("LC_ALL", "C")]
+    }
+}
+
+priv fn gt_rev_parse(repo_dir: str, rev: str) -> str needs { World } {
+    let got = run_proc(gt_query(repo_dir, ["rev-parse", "--verify", "--end-of-options", rev.clone()]))
+    if got.ok() { gt_hash(got.text()) } else { "" }
+}
+
+priv fn gt_batch(repo_dir: str, revs: Vec<str>) -> Vec<str> needs { World } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(gt_query(repo_dir, ["cat-file", "--batch-check=%(objectname)"]).command(), std.sys.SpawnOptions.piped())?
+    let _ = try child.write_all("${std.text.join(revs, "\n")}\n")
+    child.close_stdin()
+    let done = std.sys.IoChild.close(move child)?
+    done.stdout.lines()
+}
+
+priv fn gt_marker(repo_dir: str) -> str needs { World } {
+    if link_exists(join(repo_dir, ".git")) { return "" }
+    (read_opt(join(dir_name(repo_dir), ".skl-commit")) ?? "").trim()
+}
+
+priv fn gt_unpacked_hash(repo_dir: str, folder: str) -> str needs { World } {
+    let at = repo_dir.clone()
+    let names = if folder.is_empty() { [] } else { folder.split("/") }
+    for i in 0..names.len() {
+        if names[i].is_empty() || names[i] == "." || names[i] == ".." { return "" }
+        at = join(at, names[i])
+        if read_symlink(at) is .Some(target) { return if i + 1 == names.len() { git_blob_sha1(target) } else { "" } }
+    }
+    (try local_git_tree_hash(at)).ok() ?? ""
+}
+
+pub fn git_tree_hash(repo_dir: str, skill_path: str) -> str needs { World } {
+    let folder = gt_folder(skill_path)
+    if gt_marker(repo_dir).is_empty() { gt_rev_parse(repo_dir, gt_rev(folder)) } else { gt_unpacked_hash(repo_dir, folder) }
+}
+
+pub fn git_tree_hashes(repo_dir: str, skill_paths: Vec<str>) -> Vec<str> needs { World } {
+    if skill_paths.is_empty() { return [] }
+    if !gt_marker(repo_dir).is_empty() { return std.tasks.par_map_dynamic(skill_paths, 1) { p => gt_unpacked_hash(repo_dir, gt_folder(p)) } }
+    let revs: Vec<str> = []
+    for p in skill_paths {
+        let folder = gt_folder(p)
+        revs.push(if folder.contains("\n") || folder.contains("..") { "" } else { gt_rev(folder) })
+    }
+    let asked = revs.filter { r => !r.is_empty() }
+    let got = gt_batch(repo_dir, asked) catch { std.sys.IoError { .. } => [] }
+    let has_modules = path_exists(join(repo_dir, ".gitmodules"))
+    let out: Vec<str> = []
+    let at: u64 = 0
+    for i in 0..revs.len() {
+        let hash = ""
+        if !revs[i].is_empty() {
+            if at < got.len() { hash = gt_hash(got[at]) }
+            at += 1
+        }
+        if hash.is_empty() && (has_modules || revs[i].is_empty()) { hash = git_tree_hash(repo_dir, skill_paths[i]) }
+        out.push(hash)
+    }
+    out
+}
+
+pub fn head_commit(repo_dir: str) -> str needs { World } {
+    let marker = gt_marker(repo_dir)
+    if marker.is_empty() { gt_rev_parse(repo_dir, "HEAD^{commit}") } else { marker }
+}
+
+pub fn cleanup_temp_dir(dir: str) needs { World } fails { Fault } {
+    if dir.is_empty() { return }
+    let target = abs_path(dir)
+    let .Some(real_tmp) = eval_symlinks(temp_dir()) else { fail err_cleanup_outside_temp_dir() }
+    let .Some(real_parent) = eval_symlinks(dir_name(target)) else {
+        if !link_exists(target) && is_strictly_within(abs_path(temp_dir()), target) { return }
+        fail err_cleanup_outside_temp_dir()
+    }
+    let resolved = join(real_parent, base_name(target))
+    if !is_strictly_within(real_tmp, resolved) { fail err_cleanup_outside_temp_dir() }
+    remove_all(resolved)?
+}

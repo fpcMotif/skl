@@ -1,0 +1,458 @@
+namespace skl
+
+priv struct ArtZip {
+    name: str = ""
+    raw_name: Vec<u8> = []
+    local_name: str = ""
+    data: str = ""
+    deflate: bool = false
+    flags: u64 = 0
+    mode: u64 = 0
+    extra: Vec<u8> = []
+    crc: Option<u64> = .None
+}
+
+priv struct ArtTar { name: str = "", body: str = "", kind: u8 = 48, mode: u64 = 0o644, link: str = "" }
+
+priv fn art_le(mut b: Vec<u8>, v: u64, width: u64) { for i in 0..width { b.push(((v >> (8 * i)) & 0xff).to_u8()) } }
+
+priv fn art_zip(entries: Vec<ArtZip>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let dir: Vec<u8> = []
+    for e in entries {
+        let name = if e.raw_name.is_empty() { std.bytes.of_str(e.name) } else { e.raw_name.clone() }
+        let local = if e.local_name.is_empty() { name.clone() } else { std.bytes.of_str(e.local_name) }
+        let raw = std.bytes.of_str(e.data)
+        let packed = if e.deflate { std.compress.deflate.deflate(raw.view_of()) } else { raw.clone() }
+        let method: u64 = if e.deflate { 8 } else { 0 }
+        let crc = e.crc ?? std.hash.crc32(raw.view_of()).to_u64()
+        let at = out.len()
+        for f in [(0x04034b50u64, 4u64), (20, 2), (e.flags, 2), (method, 2), (0, 4), (crc, 4), (packed.len(), 4), (raw.len(), 4), (local.len(), 2), (0, 2)] { art_le(mut out, f.0, f.1) }
+        out.push_bytes(local.view_of())
+        out.push_bytes(packed.view_of())
+        for f in [(0x02014b50u64, 4u64), (0x0314, 2), (20, 2), (e.flags, 2), (method, 2), (0, 4), (crc, 4), (packed.len(), 4), (raw.len(), 4), (name.len(), 2)] { art_le(mut dir, f.0, f.1) }
+        for f in [(e.extra.len(), 2u64), (0, 2), (0, 2), (0, 2), (e.mode << 16, 4), (at, 4)] { art_le(mut dir, f.0, f.1) }
+        dir.push_bytes(name.view_of())
+        dir.push_bytes(e.extra.view_of())
+    }
+    let at = out.len()
+    out.push_bytes(dir.view_of())
+    for f in [(0x06054b50u64, 4u64), (0, 4), (entries.len(), 2), (entries.len(), 2), (dir.len(), 4), (at, 4), (0, 2)] { art_le(mut out, f.0, f.1) }
+    out
+}
+
+priv fn art_octal(mut b: Vec<u8>, value: u64, digits: u64) {
+    for i in 0..digits { b.push(((value >> (3 * (digits - 1 - i))) & 7).to_u8() + 48) }
+    b.push(0)
+}
+
+priv fn art_padded(mut b: Vec<u8>, text: str, width: u64) {
+    let raw = std.bytes.of_str(text)
+    b.push_bytes(raw.view_of())
+    for _ in raw.len()..width { b.push(0) }
+}
+
+priv fn art_header(name: str, kind: u8, size: u64, mode: u64, link: str) -> Vec<u8> {
+    let h: Vec<u8> = []
+    art_padded(mut h, name, 100)
+    for f in [mode, 0, 0] { art_octal(mut h, f, 7) }
+    for f in [size, 0] { art_octal(mut h, f, 11) }
+    art_padded(mut h, "        ", 8)
+    h.push(kind)
+    art_padded(mut h, link, 100)
+    art_padded(mut h, "ustar", 6)
+    art_padded(mut h, "00", 2)
+    art_padded(mut h, "", 247)
+    let sum: u64 = 0
+    for b in h { sum += b.to_u64() }
+    let digits: Vec<u8> = []
+    art_octal(mut digits, sum, 6)
+    for i in 0..7 { h[148 + i] = digits[i] }
+    h
+}
+
+priv fn art_push(mut out: Vec<u8>, name: str, kind: u8, body: Vec<u8>, mode: u64, link: str) {
+    out.push_bytes(art_header(name, kind, body.len(), mode, link).view_of())
+    out.push_bytes(body.view_of())
+    while out.len() % 512 != 0 { out.push(0) }
+}
+
+priv fn art_record(key: str, value: str) -> str {
+    let len = key.len() + value.len() + 3
+    len += "$len".len()
+    if "$len".len() + key.len() + value.len() + 3 > len { len += 1 }
+    "$len $key=$value\n"
+}
+
+priv fn art_tar(entries: Vec<ArtTar>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for e in entries { art_push(mut out, e.name, e.kind, std.bytes.of_str(e.body), e.mode, e.link) }
+    for _ in 0..1024 { out.push(0) }
+    out
+}
+
+priv fn art_gz(data: Vec<u8>) -> Vec<u8> { std.compress.gzip.compress(data.view_of()) }
+
+priv fn art_pack(data: Vec<u8>, gz: bool) -> Vec<u8> { if gz { art_gz(data) } else { data.clone() } }
+
+priv fn art_many(text: str, n: u64) -> str {
+    let s = ""
+    for _ in 0..n { s.push(text) }
+    s
+}
+
+priv fn art_zip_fault(data: Vec<u8>, max_bytes: u64, max_entries: u64) -> Fault {
+    read_zip_archive(data, max_bytes, max_entries) catch { e => return e }
+    plain("accepted")
+}
+
+priv fn art_tar_fault(data: Vec<u8>, dir: str, gz: bool, max_bytes: u64, max_entries: u64) -> Fault needs { World } {
+    extract_tar(data, dir, gz, max_bytes, max_entries) catch { e => return e }
+    plain("accepted")
+}
+
+priv fn art_content(files: Vec<SkillFile>, path: str) -> str {
+    for f in files { if f.path == path { return std.text.from_utf8_lossy(f.content.view_of()) } }
+    "missing"
+}
+
+priv fn art_unicode_extra(raw: str, name: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    art_le(mut out, 0x7075, 2)
+    art_le(mut out, name.len() + 5, 2)
+    out.push(1)
+    art_le(mut out, std.hash.crc32(std.bytes.of_str(raw).view_of()).to_u64(), 4)
+    out.push_bytes(std.bytes.of_str(name).view_of())
+    out
+}
+
+priv fn art_mode(p: str) -> u16 needs { World } { if link_stat(p) is .Some(st) { st.mode & 0o7777 } else { 0 } }
+
+test "zip reads stored and deflated entries and skips directories" {
+    let files = read_zip_archive(art_zip([
+        ArtZip { name: "a.txt", data: "stored" }
+        ArtZip { name: "b.txt", data: art_many("deflate me ", 50), deflate: true }
+        ArtZip { name: "./c/./d.txt", data: "dots" }
+        ArtZip { name: "empty", deflate: true }
+        ArtZip { name: "x/" }
+        ArtZip { name: "./e/./", mode: 0o040755 }
+        ArtZip { name: "a.txt", data: "last wins" }
+    ]), 1048576, 10)?
+    assert files.len() == 4
+    assert art_content(files, "a.txt") == "last wins" && art_content(files, "c/d.txt") == "dots" && art_content(files, "empty").is_empty()
+    assert art_content(files, "b.txt") == art_many("deflate me ", 50)
+}
+
+test "zip rejections keep the Go codes and texts" {
+    let cases: Vec<(ArtZip, str, str)> = [
+        (ArtZip { name: "../evil.txt", data: "x" }, "ARCHIVE_UNSAFE_PATH", "Archive contains unsafe path: ../evil.txt")
+        (ArtZip { name: "a/../../evil.txt", data: "x" }, "ARCHIVE_UNSAFE_PATH", "")
+        (ArtZip { name: "/etc/passwd", data: "x" }, "ARCHIVE_UNSAFE_PATH", "")
+        (ArtZip { name: "C:/evil.txt", data: "x" }, "ARCHIVE_UNSAFE_PATH", "")
+        (ArtZip { name: "a\\..\\..\\evil.txt", data: "x" }, "ARCHIVE_UNSAFE_PATH", "")
+        (ArtZip { name: "a\0b", data: "x" }, "ARCHIVE_UNSAFE_PATH", "")
+        (ArtZip { name: ".", data: "x" }, "ARCHIVE_UNSAFE_PATH", "")
+        (ArtZip { name: "secret.txt", data: "x", flags: 1 }, "ARCHIVE_ENCRYPTED_ENTRY", "Encrypted zip entries are not supported")
+        (ArtZip { name: "link", data: "/etc/passwd", mode: 0o120777 }, "ARCHIVE_LINK_ENTRY", "Archive links are not supported")
+        (ArtZip { name: "fifo", mode: 0o010644 }, "ARCHIVE_LINK_ENTRY", "")
+        (ArtZip { name: "a.txt", data: "hello", crc: .Some(12345) }, "ARCHIVE_INVALID", "Zip entry checksum mismatch")
+        (ArtZip { name: "a.txt", data: "hello", local_name: "b.txt" }, "ARCHIVE_INVALID", "Zip local header does not match central directory")
+        (ArtZip { raw_name: [0xff, 0xfe], data: "x", flags: 0x800 }, "ARCHIVE_INVALID", "Invalid UTF-8 zip entry name")
+        (ArtZip { name: "legacy.txt", data: "x", extra: art_unicode_extra("legacy.txt", "../evil.txt") }, "ARCHIVE_UNSAFE_PATH", "Archive contains unsafe path: ../evil.txt")
+        (ArtZip { name: "a.txt", data: "x", extra: [1, 0, 9] }, "ARCHIVE_INVALID", "Invalid zip extra field")
+    ]
+    for c in cases {
+        let f = art_zip_fault(art_zip([c.0.clone()]), 1048576, 100)
+        assert f.is_code(c.1)
+        assert c.2.is_empty() || f.why == c.2
+    }
+}
+
+test "zip enforces the entry and size limits" {
+    let many = art_zip([ArtZip { name: "a/" }, ArtZip { name: "b/" }, ArtZip { name: "c.txt", data: "x" }])
+    assert art_zip_fault(many, 1000, 2).why == "Archive contains too many files (3). Maximum is 2."
+    let big = art_zip([ArtZip { name: "a", data: art_many("x", 30) }, ArtZip { name: "b", data: art_many("x", 30), deflate: true }])
+    assert art_zip_fault(big, 59, 9).why == "Archive extracts to more than 59 bytes."
+    assert read_zip_archive(big, 60, 9)?.len() == 2
+}
+
+test "zip refuses garbage and damaged structure" {
+    for text in ["", "PK", "not a zip at all, definitely not"] { assert art_zip_fault(std.bytes.of_str(text), 1000, 9).why == "Invalid zip archive" }
+    let good = art_zip([ArtZip { name: "a.txt", data: "x" }])
+    let end = good.len() - 22
+    let patch: Vec<(u64, u8, str)> = [
+        (end + 12, 50, "Invalid zip central directory size")
+        (end + 4, 1, "Multi-disk zip archives are not supported")
+        (end + 8, 2, "Multi-disk zip archives are not supported")
+        (end + 19, 9, "Invalid zip archive: central directory is out of bounds")
+        (end + 16, 40, "Invalid zip archive: central directory overlaps archive trailer")
+        (0, 0, "Invalid zip local file header")
+        (22, 2, "Zip entry size mismatch")
+    ]
+    for p in patch {
+        let bad = good.clone()
+        bad[p.0] = p.1
+        if p.0 == 22 { bad[end - 27] = p.1 }
+        let f = art_zip_fault(bad, 1000, 9)
+        assert f.why == p.2
+    }
+}
+
+test "zip64 locator before the start of the file is refused" {
+    let tiny: Vec<u8> = []
+    for f in [(0x06054b50u64, 4u64), (0, 4), (0xffff, 2), (0xffff, 2), (0, 4), (0, 4), (0, 2)] { art_le(mut tiny, f.0, f.1) }
+    assert art_zip_fault(tiny, 1000, 9).why == "Invalid zip archive: zip64 locator is out of bounds"
+}
+
+test "zip64 records are read" {
+    let plain_zip = art_zip([ArtZip { name: "a.txt", data: "wide" }])
+    let end = plain_zip.len() - 22
+    let dir_at: u64 = 30 + 5 + 4
+    let wide = plain_zip.slice(0, end)
+    for f in [(0x06064b50u64, 4u64), (44, 8), (45, 2), (45, 2), (0, 4), (0, 4), (1, 8), (1, 8), (end - dir_at, 8), (dir_at, 8)] { art_le(mut wide, f.0, f.1) }
+    for f in [(0x07064b50u64, 4u64), (0, 4), (end, 8), (1, 4)] { art_le(mut wide, f.0, f.1) }
+    for f in [(0x06054b50u64, 4u64), (0, 4), (0xffff, 2), (0xffff, 2), (0xffffffff, 4), (0xffffffff, 4), (0, 2)] { art_le(mut wide, f.0, f.1) }
+    assert art_content(read_zip_archive(wide, 1000, 9)?, "a.txt") == "wide"
+    wide[end + 56 + 16] = 2
+    assert art_zip_fault(wide, 1000, 9).is_code("ARCHIVE_MULTI_DISK_ZIP")
+}
+
+test "zip names decode as CP437, UTF-8 or the Info-ZIP unicode field" {
+    let files = read_zip_archive(art_zip([
+        ArtZip { raw_name: [99, 97, 102, 0x82, 45, 0x81, 46, 116], data: "cp" }
+        ArtZip { name: "日本/スキル.md", data: "utf", flags: 0x800 }
+        ArtZip { name: "legacy.txt", data: "uni", extra: art_unicode_extra("legacy.txt", "unicodé/naïve.txt") }
+        ArtZip { name: "stale.txt", data: "raw", extra: art_unicode_extra("other.txt", "ignored.txt") }
+        ArtZip { raw_name: [0xff, 0x80], data: "ends" }
+    ]), 1000, 9)?
+    assert art_content(files, "café-ü.t") == "cp" && art_content(files, "日本/スキル.md") == "utf"
+    assert art_content(files, "unicodé/naïve.txt") == "uni" && art_content(files, "stale.txt") == "raw"
+    assert art_content(files, "\u{a0}Ç") == "ends"
+}
+
+test "tar extracts files with safe modes, plain and gzipped" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("tar")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]) } {
+            for gz in [true, false] {
+                let dest = join(root, if gz { "gz" } else { "plain" })
+                let data = art_tar([
+                    ArtTar { name: "pkg/", kind: '5', mode: 0o755 }
+                    ArtTar { name: "pkg/SKILL.md", body: "skill" }
+                    ArtTar { name: "./pkg/run.sh", body: "#!/bin/sh", mode: 0o755 }
+                    ArtTar { name: "pkg/suid", body: "s", mode: 0o4755 }
+                    ArtTar { name: "pkg/fifo", kind: '6' }
+                    ArtTar { name: "old/", kind: 0 }
+                    ArtTar { name: "old/file", kind: 0, body: art_many("y", 600) }
+                ])
+                extract_tar(art_pack(data, gz), dest, gz, 1048576, 100)?
+                assert read_text(join(dest, "pkg/SKILL.md"))? == "skill" && read_text(join(dest, "old/file"))?.len() == 600
+                assert art_mode(join(dest, "pkg/SKILL.md")) == 0o644
+                assert art_mode(join(dest, "pkg/run.sh")) == 0o755 && art_mode(join(dest, "pkg/suid")) == 0o755
+                assert !link_exists(join(dest, "pkg/fifo"))
+            }
+        }
+        remove_all(root)?
+    }
+}
+
+test "tar rejections keep the Go codes and texts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("tarbad")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]) } {
+            let unsafe_paths = ["../evil.md", "a/../../evil.md", "/etc/evil", "\\etc\\passwd", "C:/evil", "C:evil", "d:rel", "a/./b.txt", ".", "./.", "sub/.", "sub\\..\\..\\x"]
+            for gz in [true, false] {
+                for p in unsafe_paths {
+                    let f = art_tar_fault(art_pack(art_tar([ArtTar { name: "SKILL.md", body: "ok" }, ArtTar { name: p.clone(), body: "bad" }]), gz), join(root, "out"), gz, 1048576, 50)
+                    assert f.is_code("ARCHIVE_UNSAFE_PATH") && f.why == "Archive contains unsafe path: $p"
+                }
+                for kind in [49u8, 50] {
+                    let f = art_tar_fault(art_pack(art_tar([ArtTar { name: "a.md", body: "x" }, ArtTar { name: "ln", kind, link: "a.md" }]), gz), join(root, "out"), gz, 1048576, 50)
+                    assert f.is_code("ARCHIVE_LINK_ENTRY") && !link_exists(join(root, "out/ln"))
+                }
+                let three = art_pack(art_tar([ArtTar { name: "a/", kind: '5' }, ArtTar { name: "b/", kind: '5' }, ArtTar { name: "c.md", body: "xyz" }]), gz)
+                assert art_tar_fault(three, join(root, "out"), gz, 1000, 2).why == "Archive contains too many files (3). Maximum is 2. Set SKILLS_EXTRACT_MAX_FILES to override."
+                assert art_tar_fault(three, join(root, "out"), gz, 2, 9).why == "Archive extracts to more than 2 bytes. Set SKILLS_EXTRACT_MAX_BYTES to override."
+                extract_tar(three, join(root, "exact"), gz, 3, 3)?
+            }
+            assert !path_exists(join(root, "evil.md"))
+        }
+        remove_all(root)?
+    }
+}
+
+test "tar refuses damaged input with the Go reader texts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("tardamage")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]) } {
+            let good = art_tar([ArtTar { name: "f", body: art_many("z", 700) }])
+            let flipped = good.clone()
+            flipped[0] = 'g'
+            let cases: Vec<(Vec<u8>, str)> = [
+                (art_tar([]), "Empty or invalid tar archive")
+                ([], "Empty or invalid tar archive")
+                (std.bytes.of_str("just some text"), "Invalid tar archive: unexpected EOF")
+                (flipped, "Invalid tar archive: archive/tar: invalid tar header")
+                (good.slice(0, 900), "Invalid tar archive: unexpected EOF")
+                (good.slice(0, good.len() - 600), "Invalid tar archive: unexpected EOF")
+                (good.slice(0, good.len() - 512), "accepted")
+                (good.slice(0, 512 + 700), "accepted")
+            ]
+            for c in cases {
+                let f = art_tar_fault(c.0, join(root, "out"), false, 1048576, 10)
+                assert f.why == c.1
+            }
+            assert art_tar_fault(std.bytes.of_str("not gzip at all"), join(root, "out"), true, 1000, 9).why == "Invalid gzip archive: gzip: invalid header"
+            assert art_tar_fault([0x1f, 0x8b], join(root, "out"), true, 1000, 9).why == "Invalid gzip archive: unexpected EOF"
+        }
+        remove_all(root)?
+    }
+}
+
+test "tar stops at its end marker and ignores a damaged gzip tail" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("tartail")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]) } {
+            let gz = art_gz(art_tar([ArtTar { name: "f", body: "kept" }]))
+            let tail = gz.clone()
+            for b in [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] { tail.push(b) }
+            let bad_sum = gz.clone()
+            bad_sum[gz.len() - 8] = bad_sum[gz.len() - 8] ^ 0xff
+            for data in [tail, bad_sum] {
+                extract_tar(data, join(root, "out"), true, 1000, 9)?
+                assert read_text(join(root, "out/f"))? == "kept"
+                remove_all(join(root, "out"))?
+            }
+            assert art_tar_fault(gz.slice(0, gz.len() - 30), join(root, "out"), true, 1000, 9).is_code("ARCHIVE_INVALID")
+            let open_end = art_gz(art_tar([ArtTar { name: "f", body: "kept" }]).slice(0, 1024))
+            extract_tar(open_end, join(root, "out"), true, 1000, 9)?
+            assert art_tar_fault(open_end.slice(0, open_end.len() - 4), join(root, "out"), true, 1000, 9).why == "Invalid tar archive: unexpected EOF"
+        }
+        remove_all(root)?
+    }
+}
+
+test "tar caps the decompressed stream before long name records fill memory" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("tarbomb")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]) } {
+            let specs: Vec<ArtTar> = []
+            for _ in 0..4 { specs.push(ArtTar { name: "././@LongLink", kind: 'L', body: art_many("a", 614400) }) }
+            specs.push(ArtTar { name: "f.txt", body: "x" })
+            assert art_tar_fault(art_gz(art_tar(specs)), join(root, "out"), true, 1024, 1).is_code("ARCHIVE_TOO_LARGE")
+        }
+        remove_all(root)?
+    }
+}
+
+test "tar honours pax and GNU long names, sizes and globals" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("tarpax")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]) } {
+            let deep = "${art_many("d", 120)}/${art_many("n", 90)}"
+            let out = join(root, "out")
+            extract_tar(art_tar([
+                ArtTar { name: "pax_global_header", kind: 'g', body: art_record("comment", "c0ffee") }
+                ArtTar { name: "PaxHeader", kind: 'x', body: "${art_record("path", deep)}${art_record("mtime", "1.5")}" }
+                ArtTar { name: "short", body: "one" }
+                ArtTar { name: "././@LongLink", kind: 'L', body: "$deep-gnu\0" }
+                ArtTar { name: "short", body: "two" }
+            ]), out, false, 1000, 3)?
+            assert read_text(join(out, deep))? == "one" && read_text(join(out, "$deep-gnu"))? == "two"
+            for bad in ["8 path=a\n", "99 path=a\n", "xx path=a\n", art_record("size", "nine"), art_record("mtime", "1.x"), art_record("path", "a\0b"), art_record("GNU.sparse.major", "1")] {
+                assert art_tar_fault(art_tar([ArtTar { name: "p", kind: 'x', body: bad.clone() }, ArtTar { name: "f", body: "x" }]), out, false, 1000, 9).is_code("ARCHIVE_INVALID")
+            }
+        }
+        remove_all(root)?
+    }
+}
+
+priv const ART_SKILL: str = "---\nname: direct\ndescription: Direct skill\n---\nbody\n"
+
+priv fn art_source_fault(url: str, limits: DownloadLimits) -> Fault needs { World } {
+    download_source(url, limits) catch { e => return e }
+    plain("accepted")
+}
+
+priv fn art_body(body: Vec<u8>) -> HttpResp { HttpResp { status: 200, body: body.clone() } }
+
+test "download_source stages a raw SKILL.md once frontmatter parsing is ported" {
+    if (try parse_frontmatter(ART_SKILL)).is_err() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("dlmd")
+        provide { App.Live(test_boot(root, [("SKILLS_DOWNLOAD_MAX_BYTES", "1000000")])), Http.Fake([("https://x.test/SKILL.md", page(200, ART_SKILL)), ("https://x.test/half", page(200, "---\nname: x\n---\n"))]) } {
+            let d = download_source("https://x.test/SKILL.md", DownloadLimits { download_max_bytes: 5 })?
+            assert d.kind == "skill-md" && d.root_dir == join(d.temp_dir, "skill")
+            assert read_text(join(d.root_dir, "SKILL.md"))? == ART_SKILL
+            cleanup_temp_dir(d.temp_dir)?
+            assert art_source_fault("https://x.test/half", DownloadLimits {}).is_code("DOWNLOAD_NOT_A_SKILL")
+        }
+        remove_all(root)?
+    }
+}
+
+test "download_source unpacks archives and picks the single top directory" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("dlarchive")
+        let zip = art_zip([ArtZip { name: "my-skill/SKILL.md", data: ART_SKILL, deflate: true }, ArtZip { name: "my-skill/refs/guide.md", data: "guide" }, ArtZip { name: "__MACOSX/._junk", data: "junk" }])
+        let two = art_gz(art_tar([ArtTar { name: "a/SKILL.md", body: ART_SKILL }, ArtTar { name: "b/SKILL.md", body: ART_SKILL }]))
+        let one = art_tar([ArtTar { name: "only/SKILL.md", body: ART_SKILL }])
+        let routes: Vec<(str, HttpResp)> = [("https://x.test/zip", art_body(zip)), ("https://x.test/tgz", art_body(two)), ("https://x.test/tar", art_body(one))]
+        provide { App.Live(test_boot(root, [])), Http.Fake(move routes) } {
+            let z = download_source("https://x.test/zip", DownloadLimits {})?
+            assert z.kind == "archive" && base_name(z.root_dir) == "my-skill" && read_text(join(z.root_dir, "refs/guide.md"))? == "guide"
+            assert z.temp_dir.starts_with(join(root, "tmp/skills-download-"))
+            assert base_name(download_source("https://x.test/tgz", DownloadLimits {})?.root_dir) == "extract"
+            assert base_name(download_source("https://x.test/tar", DownloadLimits {})?.root_dir) == "only"
+        }
+        remove_all(root)?
+    }
+}
+
+test "download_source reports failures and leaves no temp dirs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("dlbad")
+        let routes: Vec<(str, HttpResp)> = [
+            ("https://x.test/error", page(500, "")), ("https://x.test/empty", page(200, "")), ("https://x.test/text", page(200, "just some text, not a skill or archive"))
+            ("https://x.test/unsafe.zip", art_body(art_zip([ArtZip { name: "../evil.md", data: "x" }])))
+            ("https://x.test/unsafe.tgz", art_body(art_gz(art_tar([ArtTar { name: "../evil.md", body: "x" }]))))
+            ("https://x.test/many.zip", art_body(art_zip([ArtZip { name: "a.md", data: "a" }, ArtZip { name: "b.md", data: "b" }])))
+            ("https://x.test/big", HttpResp { status: 200, too_large: true, error: "response too large" })
+            ("https://x.test/bigger", HttpResp { too_large: true, error: "response too large" })
+            ("https://x.test/down", HttpResp { error: "no such host" })
+        ]
+        provide { App.Live(test_boot(root, [])), Http.Fake(move routes) } {
+            let cases: Vec<(str, str, str)> = [
+                ("missing", "DOWNLOAD_HTTP_ERROR", "Download failed with HTTP 404")
+                ("error", "DOWNLOAD_HTTP_ERROR", "Download failed with HTTP 500")
+                ("empty", "DOWNLOAD_EMPTY", "Downloaded URL is empty")
+                ("text", "DOWNLOAD_NOT_A_SKILL", "Downloaded URL is not a valid SKILL.md file or supported archive")
+                ("unsafe.zip", "ARCHIVE_UNSAFE_PATH", "Archive contains unsafe path: ../evil.md")
+                ("unsafe.tgz", "ARCHIVE_UNSAFE_PATH", "Archive contains unsafe path: ../evil.md")
+                ("many.zip", "ARCHIVE_TOO_MANY_FILES", "Archive contains too many files (2). Maximum is 1.")
+                ("big", "DOWNLOAD_TOO_LARGE", "Download is larger than 10485760 bytes. Set SKILLS_DOWNLOAD_MAX_BYTES to override.")
+                ("bigger", "DOWNLOAD_TOO_LARGE", "")
+            ]
+            for c in cases {
+                let f = art_source_fault("https://x.test/${c.0}", DownloadLimits { extract_max_files: 1 })
+                assert f.is_code(c.1) && (c.2.is_empty() || f.why == c.2)
+            }
+            assert art_source_fault("https://x.test/down", DownloadLimits {}).why == "Get \"https://x.test/down\": no such host"
+            assert list_dir(join(root, "tmp")).is_empty()
+        }
+        remove_all(root)?
+    }
+}
+
+test "write_archive_files refuses to leave its directory" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("dlwrite")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]) } {
+            write_archive_files(join(root, "in"), [SkillFile { path: "a/b.md", content: std.bytes.of_str("b") }])?
+            assert read_text(join(root, "in/a/b.md"))? == "b" && single_top_level_dir(join(root, "in")) == join(root, "in/a")
+            let refused = try write_archive_files(join(root, "in"), [SkillFile { path: "../b.md" }])
+            assert refused is .Err(f) && f.is_code("ARCHIVE_UNSAFE_PATH")
+        }
+        remove_all(root)?
+    }
+}
