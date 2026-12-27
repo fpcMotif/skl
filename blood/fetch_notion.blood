@@ -1,0 +1,93 @@
+namespace skl
+
+priv struct FsrcPack { target: str = "", lock_url: str = "", plugin: std.json.Value = .Null }
+
+priv fn fsrc_notion_page(req: SourceRequest, parsed: ParsedSource, page_id: str) -> FetchedSource needs { World } fails { Fault } {
+    let got = download_notion_directory(fetch_notion_skill_directory(page_id)?.url)?
+    let url = notion_page_url(page_id)
+    let out = FetchedSource {
+        input: non_empty(req.source, parsed.url), parsed: parsed.clone(), source_type: "download", source: url.clone(), source_url: url
+        root_dir: got.root_dir.clone(), temp_dir: got.temp_dir.clone(), via: "download"
+    }
+    let skills = discover_skills(got.root_dir, "", DiscoverOptions { include_internal: true, full_depth: req.full_depth }) catch { e => {
+        cleanup_source(mut out)
+        fail e
+    } }
+    out.skills = fsrc_with_paths(got.root_dir, skills)
+    out
+}
+
+priv fn fsrc_stage_pack(staging: str, dir_name: str, name: str, got: DownloadedSource) -> FsrcPack needs { World } fails { Fault } {
+    let skills = discover_skills(got.root_dir, "", DiscoverOptions { include_internal: true, full_depth: true })?
+    if skills.is_empty() { fail diag("NOTION_PACK_NO_SKILLS", "pack contains no valid skills") }
+    let target = join3(staging, "packs", dir_name)
+    mkdir_all(join(staging, "packs"))?
+    rename_path(got.root_dir, target)?
+    let rels: Vec<str> = []
+    for s in skills { rels.push("./${rel_path(got.root_dir, s.path) ?? "."}") }
+    let plugin = JsonObj {}
+    plugin.set_str("name", name)
+    plugin.set_str("source", "./$dir_name")
+    plugin.set("skills", jstrs(rels))
+    FsrcPack { target, plugin: plugin.value() }
+}
+
+priv fn fsrc_pack(staging: str, at: u64, pack: NotionPack) -> FsrcPack needs { World } fails { Fault } {
+    let got = download_notion_directory(fetch_notion_pack_directory(pack)?.url)?
+    let slug = sanitize_name(pack.name)
+    let staged = try fsrc_stage_pack(staging, "pack-$at-${slug[0..std.num.min(slug.len(), 100)]}", pack.name, got)
+    let used = FetchedSource { temp_dir: got.temp_dir.clone() }
+    cleanup_source(mut used)
+    let done = staged?
+    done.lock_url = notion_pack_url(pack.id)
+    done
+}
+
+priv fn fsrc_write_manifest(staging: str, packs: Vec<FsrcPack>) needs { World } fails { Fault } {
+    let plugins: Vec<std.json.Value> = []
+    for p in packs { plugins.push(p.plugin.clone()) }
+    let meta = JsonObj {}
+    meta.set_str("pluginRoot", "./packs")
+    let manifest = JsonObj {}
+    manifest.set("metadata", meta.value())
+    manifest.set("plugins", jlist(plugins))
+    mkdir_all(join(staging, ".claude-plugin"))?
+    write_text_file(join3(staging, ".claude-plugin", "marketplace.json"), "${json_pretty(manifest.value(), .Go)}\n")?
+}
+
+priv fn fsrc_stage_packs(staging: str, selected: Vec<NotionPack>) -> Vec<FetchedSkill> needs { World } fails { Fault } {
+    let packs: Vec<FsrcPack> = []
+    for i in 0..selected.len() {
+        packs.push(fsrc_pack(staging, i + 1, selected[i]) catch { e => fail diag("NOTION_PACK_PREPARE_FAILED", "Failed to prepare Notion pack ${json_text(selected[i].name, .Go)}: ${e.text()}") })
+    }
+    fsrc_write_manifest(staging, packs)?
+    let out: Vec<FetchedSkill> = []
+    for s in discover_skills(staging, "", DiscoverOptions { include_internal: true, full_depth: true })? {
+        let one = FetchedSkill { skill: s.clone() }
+        for p in packs {
+            if !is_within(p.target, s.path) { continue }
+            one = fsrc_with_paths(p.target, [s.clone()])[0].clone()
+            one.source_url = p.lock_url.clone()
+            break
+        }
+        out.push(one)
+    }
+    out
+}
+
+priv fn fsrc_notion_packs(req: SourceRequest, parsed: ParsedSource) -> FetchedSource needs { World } fails { Fault } {
+    let packs = fetch_notion_packs()?
+    if packs.is_empty() { fail diag("NOTION_NO_PACKS", "Notion returned no packs for the authenticated workspace") }
+    let selected = if req.skills.is_empty() { packs } else { filter_notion_packs(packs, req.skills) }
+    if selected.is_empty() { fail diag("NOTION_NO_MATCHING_PACKS", "No matching Notion packs found for: ${std.text.join(req.skills, ", ")}") }
+    let staging = mkdtemp("skills-notion-")?
+    let out = FetchedSource {
+        input: non_empty(req.source, parsed.url), parsed: parsed.clone(), source_type: "download", source: "notion", source_url: "notion"
+        root_dir: staging.clone(), temp_dir: staging.clone(), via: "download"
+    }
+    out.skills = fsrc_stage_packs(staging, selected) catch { e => {
+        cleanup_source(mut out)
+        fail e
+    } }
+    out
+}

@@ -1,0 +1,144 @@
+namespace skl
+
+priv fn evt_header(json: str) -> str fails { std.json.Bad } { eve_header(std.json.Value.parse(json)?).trim_end() }
+
+test "eve header keeps the wanted keys and the layout yaml.v3 prints" {
+    assert evt_header("{\"license\":\"MIT\",\"version\":2,\"name\":\"eve-skill\",\"description\":\"d\",\"allowed-tools\":\"Bash\",\"metadata\":{\"b10\":true,\"b9\":null,\"list\":[\"a\",{\"k\":\"v\",\"z\":\"1\"},[],\"yes\",\"a\\nb\"]}}")? == "name: eve-skill\ndescription: d\nlicense: MIT\nversion: 2\nmetadata:\n  b9: null\n  b10: true\n  list:\n    - a\n    - k: v\n      z: \"1\"\n    - []\n    - \"yes\"\n    - |-\n      a\n      b"
+    assert evt_header("{\"name\":1,\"compatibility\":null,\"metadata\":[]}")? == ""
+}
+
+test "eve text values are quoted exactly when yaml.v3 quotes them" {
+    let texts: Vec<str> = [
+        "plain"
+        "true"
+        "yes"
+        "1"
+        "1.5"
+        "1e3"
+        "0x1F"
+        "1:30"
+        "2024-01-02"
+        "~"
+        ""
+        "a: b"
+        "a #b"
+        "- a"
+        " lead"
+        "trail "
+        "it's"
+        "say \"hi\""
+        "@x"
+        "a\tb"
+        "a\nb\n"
+        "a\n\nb"
+        "\nlead"
+        "https://a.b/c?d=e#f"
+        "café"
+        "😀"
+        "\u{1}"
+        "<<"
+        "0.1.0"
+        ".inf"
+        "key:"
+        " a\nb"
+        "\n"
+        "a\u{d}b"
+        "say: \"x\"\\y"
+        "x\n\n"
+    ]
+    let nested = JsonObj {}
+    for i in 0..texts.len() { nested.set_str("k${if i < 10 { "0" } else { "" }}$i", texts[i]) }
+    let data = JsonObj {}
+    data.set("metadata", nested.value())
+    let shown = eve_header(data.value())
+    let lines: Vec<str> = [
+        "metadata:"
+        "  k00: plain"
+        "  k01: \"true\""
+        "  k02: \"yes\""
+        "  k03: \"1\""
+        "  k04: \"1.5\""
+        "  k05: \"1e3\""
+        "  k06: \"0x1F\""
+        "  k07: \"1:30\""
+        "  k08: \"2024-01-02\""
+        "  k09: \"~\""
+        "  k10: \"\""
+        "  k11: 'a: b'"
+        "  k12: 'a #b'"
+        "  k13: '- a'"
+        "  k14: ' lead'"
+        "  k15: 'trail '"
+        "  k16: it's"
+        "  k17: say \"hi\""
+        "  k18: '@x'"
+        "  k19: \"a\\tb\""
+        "  k20: |"
+        "    a"
+        "    b"
+        "  k21: |-"
+        "    a"
+        ""
+        "    b"
+        "  k22: |-"
+        "    lead"
+        "  k23: https://a.b/c?d=e#f"
+        "  k24: café"
+        "  k25: \"\\U0001F600\""
+        "  k26: \"\\x01\""
+        "  k27: !!merge <<"
+        "  k28: 0.1.0"
+        "  k29: \".inf\""
+        "  k30: 'key:'"
+        "  k31: |2-"
+        "     a"
+        "    b"
+        "  k32: \"\""
+        "  k33: \"a\\rb\""
+        "  k34: 'say: \"x\"\\y'"
+        "  k35: |+"
+        "    x"
+    ]
+    assert shown.trim_end() == std.text.join(lines, "\n")
+}
+
+test "eve keys sort naturally and lists drop texts yaml.v3 cannot read back" {
+    let json = "{\"metadata\":{\"b10\":1,\"b9\":1,\"10\":1,\"9\":1,\"a\":1,\"A\":1,\"_x\":1,\"n\":[2,1.50,1e21,1e20,0.00001,123456789.125,18446744073709551615,-0.5],\"two\\nlines\":[[\"x\",{}],{\"b\":1,\"a\":[]}]},\"compatibility\":[\"\\nlost\"]}"
+    let lines: Vec<str> = [
+        "metadata:"
+        "  _x: 1"
+        "  \"9\": 1"
+        "  \"10\": 1"
+        "  A: 1"
+        "  a: 1"
+        "  b9: 1"
+        "  b10: 1"
+        "  \"n\":"
+        "    - 2"
+        "    - 1.5"
+        "    - 1e+21"
+        "    - 1e+20"
+        "    - 1e-05"
+        "    - 1.23456789125e+08"
+        "    - 18446744073709551615"
+        "    - -0.5"
+        "  ? |-"
+        "    two"
+        "    lines"
+        "  : - - x"
+        "      - {}"
+        "    - a: []"
+        "      b: 1"
+    ]
+    assert evt_header(json)? == std.text.join(lines, "\n")
+}
+
+test "eve rewriting keeps bytes that are not text" {
+    assert eve_skill_bytes(std.bytes.of_str("no header")) == std.bytes.of_str("no header")
+    let raw = std.bytes.of_str("tail")
+    raw.push(0xff)
+    raw.push(65)
+    assert eve_skill_bytes(raw) == raw
+    let (text, at) = valid_text_prefix(raw)
+    assert text == "tail" && at == 4
+}

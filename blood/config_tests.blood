@@ -1,0 +1,49 @@
+namespace skl
+
+test "skills.sh.json paths stay inside the repo" {
+    let text = "{\"paths\":[\"./skills\",\"./a/../b\",\"./skills/\",\"./..\",\"./../x\",\"./\",\"a\",\"/a\",\"./a\\\\b\",1,null,\"./c//d\"]}"
+    assert parse_skills_sh_paths(text) == ["skills", "b", "c/d"]
+    for bad in ["", "[]", "null", "{}", "{\"paths\":{}}", "{\"paths\":[\"./a\""] { assert parse_skills_sh_paths(bad).is_empty() }
+}
+
+test "config round trips and resolves the canonical dir" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("config")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]) } {
+            let path = "$root/home/.config/skills/config.json"
+            assert canonical_skills_dir(true, "") == "$root/home/.agents/skills"
+            assert canonical_skills_dir(false, "/p") == "/p/.agents/skills"
+            assert get_config_key("canonicalDir.global")? == ""
+            set_config_key("canonicalDir.global", "~/s")?
+            assert read_text(path)? == "{\n  \"canonicalDir\": {\n    \"global\": \"~/s\"\n  }\n}"
+            set_config_key("canonicalDir.project", "rel")?
+            assert get_config_key("canonicalDir.global")? == "~/s" && get_config_key("canonicalDir.project")? == "rel"
+            assert canonical_skills_dir(true, "") == "$root/home/s"
+            assert canonical_skills_dir(false, "/p") == "/p/rel"
+            let unknown = try set_config_key("nope", "x")
+            assert unknown is .Err(e) && e.text() == "unknown config key \"nope\""
+            write_text_file(path, "{\"canonicalDir\":{\"global\":1,\"project\":\"p\"}}")?
+            assert get_config_key("canonicalDir.project")? == ""
+            write_text_file("$root/work/skills.sh.json", "{\"paths\":[\"./x\"]}")?
+            assert skills_sh_search_dirs(join(root, "work")) == ["$root/work/x"]
+            assert skills_sh_search_dirs(root).is_empty()
+        }
+        remove_all(root)?
+    }
+}
+
+test "config follows XDG_CONFIG_HOME and reports a blocked folder" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("config-xdg")
+        provide { App.Live(test_boot(root, [("XDG_CONFIG_HOME", "$root/cfg")])), Http.Fake([]) } {
+            set_config_key("canonicalDir.project", "x")?
+            assert is_file("$root/cfg/skills/config.json")
+        }
+        provide { App.Live(test_boot(root, [("XDG_CONFIG_HOME", "$root/file")])), Http.Fake([]) } {
+            write_text_file("$root/file", "x")?
+            let blocked = try set_config_key("canonicalDir.project", "x")
+            assert blocked is .Err(e) && e.text() == "mkdir $root/file: not a directory"
+        }
+        remove_all(root)?
+    }
+}

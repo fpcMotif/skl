@@ -1,17 +1,282 @@
 namespace skl
 
-pub fn is_excluded_path(rel_path: str) -> bool { false }
+priv struct HsRef { rel: str, full: str }
 
-pub fn hash_skill_files(files: Vec<SkillFile>) -> str { "" }
+priv struct HsWalk { root: str, trail: Vec<str>, refs: Vec<HsRef> }
 
-pub fn skill_folder_hash(dir: str) -> str needs { World } fails { Fault } { fail plain("unported") }
+priv struct HsItem { mode: str, name: str, sha: Vec<u8> }
 
-pub fn collect_skill_folder_files(dir: str) -> Vec<SkillFile> needs { World } fails { Fault } { fail plain("unported") }
+priv const HS_READ_PARALLEL_FROM: u64 = 96
 
-pub fn skill_tree_hash(dir: str) -> str needs { World } fails { Fault } { fail plain("unported") }
+priv const HS_READ_BATCH: u64 = 1024
 
-pub fn git_blob_sha1(data: [u8]) -> str { "" }
+priv const HS_TREE_SKIP_DIRS: [str; 8] = [".git", "node_modules", ".next", "dist", "build", "__pycache__", ".venv", "venv"]
 
-pub fn local_git_tree_hash(dir: str) -> str needs { World } fails { Fault } { fail plain("unported") }
+priv const HS_BINARY_EXTENSIONS: [str; 32] = [
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf", ".zip", ".gz", ".tgz", ".mp4", ".mov", ".mp3", ".wav", ".woff", ".woff2",
+    ".ttf", ".otf", ".wasm", ".parquet", ".arrow", ".pickle", ".pkl", ".npy", ".npz", ".model", ".onnx", ".pt", ".pth", ".h5", ".hdf5", ".safetensors",
+]
 
-pub fn collate_cmp(a: str, b: str) -> Ordering { .Equal }
+priv fn hs_has(names: [str], name: str) -> bool {
+    for n in names { if n == name { return true } }
+    false
+}
+
+priv fn hs_excluded(name: str, dir: bool) -> bool {
+    if dir { name == ".git" || name == "__pycache__" || name == "__pypackages__" } else { name == "metadata.json" || name.starts_with("_") }
+}
+
+pub fn is_excluded_path(rel_path: str) -> bool {
+    let parts: Vec<str> = []
+    for part in rel_path.replace("\\", "/").split("/") { if !part.is_empty() { parts.push(part.clone()) } }
+    for i in 0..parts.len() { if hs_excluded(parts[i], i + 1 < parts.len()) { return true } }
+    false
+}
+
+priv fn hs_slashes(rel: str) -> str { if rel.contains("\\") { rel.replace("\\", "/") } else { rel.clone() } }
+
+priv fn hs_lf(content: [u8]) -> Vec<u8> {
+    let kept: Vec<u8> = Vec.with_capacity<u8>(content.len())
+    let from: u64 = 0
+    let at = std.bytes.find_byte(content, 0, content.len(), 13)
+    while at + 1 < content.len() {
+        if content[at + 1] == 10 {
+            kept.push_bytes(content[from..at])
+            from = at + 1
+        }
+        at = std.bytes.find_byte(content, at + 1, content.len(), 13)
+    }
+    kept.push_bytes(content[from..content.len()])
+    kept
+}
+
+priv fn hs_frame(mut h: std.crypto.Sha256, path: str, content: [u8]) {
+    if std.bytes.find_byte_opt(content, 13) is .Some(_) && std.bytes.find_byte_opt(content, 0) is .None {
+        let lf = hs_lf(content)
+        h.update("$path\0${lf.len()}\0")
+        h.update(lf)
+    } else {
+        h.update("$path\0${content.len()}\0")
+        h.update(content)
+    }
+}
+
+priv fn hs_hex(mut h: std.crypto.Sha256) -> str { std.enc.hex_str(h.finish()) }
+
+pub fn hash_skill_files(files: Vec<SkillFile>) -> str {
+    let order: Vec<(str, u64)> = []
+    for i in 0..files.len() { order.push((hs_slashes(files[i].path), i)) }
+    order.sort_by { a, b => a.0.cmp(b.0) }
+    let h = std.crypto.Sha256.new()
+    for o in order { hs_frame(mut h, o.0, files[o.1].content) }
+    hs_hex(mut h)
+}
+
+priv fn hs_missing(dir: str) -> Fault needs { std.sys.Fs } {
+    let at = dir.clone()
+    while !link_exists(dir_name(at)) && dir_name(at) != at { at = dir_name(at) }
+    Fault { why: "lstat $at: no such file or directory", tag: .NotExist }
+}
+
+priv fn hs_walk(mut w: HsWalk, dir: str, real: str, prefix: str) needs { std.sys.Fs } fails { Fault } {
+    if hs_has(w.trail, real) { return }
+    w.trail.push(real.clone())
+    for e in read_dir(dir)? {
+        let full = join(dir, e.name)
+        let child = ""
+        let kind = e.kind
+        if kind == .Symlink {
+            let .Some(target) = eval_symlinks(full) else { continue }
+            if !is_within(w.root, target) { continue }
+            let .Some(st) = follow_stat(target) else { continue }
+            kind = st.kind
+            child = target
+        } else if kind == .Dir { child = join(real, e.name) }
+        if (kind != .Dir && kind != .File) || hs_excluded(e.name, kind == .Dir) { continue }
+        if kind == .Dir { hs_walk(mut w, full, child, "$prefix${e.name}/")? } else { w.refs.push(HsRef { rel: "$prefix${e.name}", full }) }
+    }
+    w.trail.truncate(w.trail.len() - 1)
+}
+
+priv fn hs_folder_refs(dir: str) -> Vec<HsRef> needs { std.sys.Fs } fails { Fault } {
+    if !path_exists(dir) { fail hs_missing(dir) }
+    let .Some(root) = eval_symlinks(dir) else { fail hs_missing(dir) }
+    let w = HsWalk { root: root.clone(), trail: [], refs: [] }
+    hs_walk(mut w, root, root, "")?
+    w.refs
+}
+
+priv fn hs_read(refs: [HsRef]) -> Vec<Result<Vec<u8>, Fault>> needs { std.sys.Fs, std.tasks.Tasks } {
+    if refs.len() >= HS_READ_PARALLEL_FROM { return std.tasks.par_map_dynamic(refs, 32) { r => try read_bytes(r.full) } }
+    [try read_bytes(r.full) for r in refs]
+}
+
+pub fn skill_folder_hash(dir: str) -> str needs { World } fails { Fault } {
+    let refs = hs_folder_refs(dir)?
+    for r in mut refs { if r.rel.contains("\\") { r.rel = hs_slashes(r.rel) } }
+    refs.sort_by { a, b => a.rel.cmp(b.rel) }
+    let h = std.crypto.Sha256.new()
+    let from: u64 = 0
+    while from < refs.len() {
+        let to = if refs.len() - from > HS_READ_BATCH { from + HS_READ_BATCH } else { refs.len() }
+        let read = hs_read(refs.view_of()[from..to])
+        for i in from..to {
+            match read[i - from] {
+                .Ok(content) => hs_frame(mut h, refs[i].rel, content)
+                .Err(e) => fail e.clone()
+            }
+        }
+        from = to
+    }
+    hs_hex(mut h)
+}
+
+pub fn collect_skill_folder_files(dir: str) -> Vec<SkillFile> needs { World } fails { Fault } {
+    let refs = hs_folder_refs(dir)?
+    let read = hs_read(refs)
+    let files: Vec<SkillFile> = []
+    for i in 0..refs.len() {
+        match read[i] {
+            .Ok(content) => files.push(SkillFile { path: refs[i].rel.clone(), content: content.clone() })
+            .Err(e) => fail e.clone()
+        }
+    }
+    files
+}
+
+priv fn hs_extension(name: str) -> str {
+    let .Some(dot) = last_index_of(name, ".") else { return "" }
+    if dot == 0 { "" } else { std.text.lower(name[dot..name.len()].clone()) }
+}
+
+priv fn hs_tree_refs(dir: str, prefix: str, mut refs: Vec<HsRef>) needs { std.sys.Fs } fails { Fault } {
+    for e in read_dir(dir)? {
+        let full = join(dir, e.name)
+        if e.kind == .Dir {
+            if !hs_has(HS_TREE_SKIP_DIRS, e.name) { hs_tree_refs(full, "$prefix${e.name}/", mut refs)? }
+        } else if e.kind == .File && !hs_has(HS_BINARY_EXTENSIONS, hs_extension(e.name)) { refs.push(HsRef { rel: "$prefix${e.name}", full }) }
+    }
+}
+
+priv fn hs_utf16_rank(b: u8) -> u8 { if b >= 0xf0 { b - 2 } else if b >= 0xee { b + 5 } else { b } }
+
+priv fn hs_utf16_cmp(a: str, b: str) -> Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n { if a.byte(i) != b.byte(i) { return hs_utf16_rank(a.byte(i)).cmp(hs_utf16_rank(b.byte(i))) } }
+    a.len().cmp(b.len())
+}
+
+priv fn hs_sized(mut h: std.crypto.Sha256, data: [u8]) {
+    h.update("${data.len()}\n")
+    h.update(data)
+}
+
+pub fn skill_tree_hash(dir: str) -> str needs { World } fails { Fault } {
+    let refs: Vec<HsRef> = []
+    hs_tree_refs(dir, "", mut refs)?
+    refs.sort_by { a, b => hs_utf16_cmp(a.rel, b.rel) }
+    let read = hs_read(refs)
+    let h = std.crypto.Sha256.new()
+    h.update("skills-sh-tree-v2\n${refs.len()}\n")
+    for i in 0..refs.len() {
+        hs_sized(mut h, refs[i].rel)
+        match read[i] {
+            .Ok(content) => if std.bytes.is_valid_utf8(content) { hs_sized(mut h, content) } else { hs_sized(mut h, std.text.from_utf8_lossy(content)) }
+            .Err(e) => fail e.clone()
+        }
+    }
+    hs_hex(mut h)
+}
+
+priv fn hs_git_object(kind: str, data: [u8]) -> Vec<u8> {
+    let h = std.crypto.Sha1.new()
+    h.update("$kind ${data.len()}\0")
+    h.update(data)
+    let sum = h.finish()
+    let out: Vec<u8> = []
+    out.push_bytes(sum)
+    out
+}
+
+pub fn git_blob_sha1(data: [u8]) -> str { std.enc.hex_str(hs_git_object("blob", data)) }
+
+priv fn hs_git_item(dir: str, e: std.sys.DirEntry) -> Option<HsItem> needs { std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    if e.name == ".git" { return .None }
+    let full = join(dir, e.name)
+    match e.kind {
+        .Symlink => {
+            let target = std.sys.Fs.read_link(full) catch { x => fail fault_of("readlink", x) }
+            .Some(HsItem { mode: "120000", name: e.name.clone(), sha: hs_git_object("blob", target) })
+        }
+        .Dir => {
+            let .Some(sha) = hs_git_tree(full)? else { return .None }
+            .Some(HsItem { mode: "40000", name: e.name.clone(), sha })
+        }
+        .File => {
+            let st = std.sys.Fs.lstat(full) catch { x => fail fault_of("lstat", x) }
+            .Some(HsItem { mode: if (st.mode & 73) != 0 { "100755" } else { "100644" }, name: e.name.clone(), sha: hs_git_object("blob", read_bytes(full)?) })
+        }
+        .Other => .None
+    }
+}
+
+priv fn hs_git_items(dir: str) -> Vec<Result<Option<HsItem>, Fault>> needs { std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    let entries = read_dir(dir)?
+    if entries.len() >= HS_READ_PARALLEL_FROM { return std.tasks.par_map_dynamic(entries, 16) { e => try hs_git_item(dir, e) } }
+    [try hs_git_item(dir, e) for e in entries]
+}
+
+priv fn hs_git_key(i: HsItem) -> str { if i.mode == "40000" { "${i.name}/" } else { i.name.clone() } }
+
+priv fn hs_git_tree(dir: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    let items: Vec<HsItem> = []
+    for got in move hs_git_items(dir)? {
+        match move got {
+            .Ok(found) => if move found is .Some(item) { items.push(item) }
+            .Err(e) => fail e
+        }
+    }
+    if items.is_empty() { return .None }
+    items.sort_by { a, b => hs_git_key(a).cmp(hs_git_key(b)) }
+    let body: Vec<u8> = []
+    for i in items {
+        body.push_bytes("${i.mode} ${i.name}\0")
+        body.push_bytes(i.sha)
+    }
+    .Some(hs_git_object("tree", body))
+}
+
+pub fn local_git_tree_hash(dir: str) -> str needs { World } fails { Fault } {
+    let sha = hs_git_tree(dir)? ?? hs_git_object("tree", [])
+    std.enc.hex_str(sha)
+}
+
+priv fn hs_legacy_refs(dir: str, prefix: str, mut refs: Vec<HsRef>) needs { std.sys.Fs } fails { Fault } {
+    let name = base_name(dir)
+    if name == ".git" || name == "node_modules" { return }
+    for e in read_dir(dir)? {
+        let full = join(dir, e.name)
+        if e.kind == .Dir { hs_legacy_refs(full, "$prefix${e.name}/", mut refs)? } else if e.kind == .File { refs.push(HsRef { rel: "$prefix${e.name}", full }) }
+    }
+}
+
+priv fn hs_path_cmp(a: str, b: str) -> Ordering {
+    let by_locale = collate_cmp(a, b)
+    if by_locale == .Equal { a.cmp(b) } else { by_locale }
+}
+
+priv fn legacy_folder_hash(dir: str) -> str needs { World } fails { Fault } {
+    let refs: Vec<HsRef> = []
+    if is_dir(dir) && !is_symlink(dir) { hs_legacy_refs(dir, "", mut refs)? }
+    refs.sort_by { a, b => hs_path_cmp(a.rel, b.rel) }
+    let read = hs_read(refs)
+    let h = std.crypto.Sha256.new()
+    for i in 0..refs.len() {
+        h.update(refs[i].rel)
+        match read[i] {
+            .Ok(content) => h.update(content)
+            .Err(e) => fail e.clone()
+        }
+    }
+    hs_hex(mut h)
+}

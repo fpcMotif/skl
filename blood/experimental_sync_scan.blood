@@ -1,0 +1,315 @@
+namespace skl
+
+priv struct SyPackage {
+    name: str = ""
+    version: str = ""
+    deps: Vec<str> = []
+    workspaces: Vec<str> = []
+    skills: std.json.Value = .Null
+}
+
+priv struct SySkill {
+    skill: Skill = Skill {}
+    package: str = ""
+    version: str = ""
+    skill_path: str = ""
+    via: str = ""
+    depth: u64 = 0
+    real: str = ""
+}
+
+priv struct SyScan {
+    dir: str = ""
+    field: std.json.Value = .Null
+    skills: Vec<SySkill> = []
+}
+
+priv struct SyProject {
+    name: str = ""
+    dir: str = ""
+    depth: u64 = 0
+    info: SyPackage = SyPackage {}
+}
+
+priv struct SyDeclarer {
+    name: str = ""
+    dir: str = ""
+    depth: u64 = 0
+    field: std.json.Value = .Null
+}
+
+priv struct SyDiscovery {
+    skills: Vec<SySkill> = []
+    remote: Vec<FieldRemote> = []
+    warnings: Vec<Fault> = []
+    errors: Vec<Fault> = []
+    seen: Set<str> = Set.new()
+    remote_keys: Vec<str> = []
+}
+
+priv fn sy_text_or_null(v: std.json.Value) -> Option<str> { if v.is_null() { .Some("") } else { v.as_str() } }
+
+priv fn sy_str_list(v: std.json.Value) -> Option<Vec<str>> {
+    if v.is_null() { return .Some([]) }
+    if !v.is_array() { return .None }
+    let items: Vec<str> = []
+    for item in json_items(v) {
+        let .Some(s) = sy_text_or_null(item) else { return .None }
+        items.push(s)
+    }
+    .Some(items)
+}
+
+priv fn sy_dep_names(v: std.json.Value) -> Option<Vec<str>> {
+    if v.is_null() { return .Some([]) }
+    if !v.is_object() { return .None }
+    let names = json_keys(v)
+    for name in names {
+        let .Some(range) = v.get_view(name) else { return .None }
+        if !range.is_null() && !range.is_str() { return .None }
+    }
+    .Some(names)
+}
+
+priv fn sy_workspace_list(v: std.json.Value) -> Vec<str> {
+    if sy_str_list(v) is .Some(list) { return list }
+    let list: Vec<str> = []
+    for key in json_keys(v) {
+        if std.text.ascii_lower_str(key) != "packages" { continue }
+        let .Some(raw) = v.get_view(key) else { continue }
+        let .Some(found) = sy_str_list(raw.to_owned()) else { return [] }
+        list = found
+    }
+    list
+}
+
+priv fn sy_parse_package(text: str) -> Option<SyPackage> {
+    let .Some(v) = json_parse(text) else { return .None }
+    if v.is_null() { return .Some(SyPackage {}) }
+    if !v.is_object() { return .None }
+    let p = SyPackage {}
+    for key in json_keys(v) {
+        let .Some(raw) = v.get_view(key) else { continue }
+        let field = std.text.ascii_lower_str(key)
+        if field == "name" || field == "version" {
+            let .Some(s) = sy_text_or_null(raw) else { return .None }
+            if raw.is_null() { continue }
+            if field == "name" { p.name = s } else { p.version = s }
+        } else if field == "workspaces" {
+            p.workspaces = sy_workspace_list(raw)
+        } else if field == "skills" {
+            p.skills = raw.to_owned()
+        } else if field == "dependencies" || field == "devdependencies" || field == "optionaldependencies" || field == "peerdependencies" {
+            let .Some(names) = sy_dep_names(raw) else { return .None }
+            p.deps.append_move(names)
+        }
+    }
+    p.deps.sort()
+    p.deps.dedup()
+    .Some(p)
+}
+
+priv fn sy_read_package(dir: str) -> Option<SyPackage> needs { std.sys.Fs } {
+    let .Some(text) = read_opt(join(dir, "package.json")) else { return .None }
+    sy_parse_package(text)
+}
+
+priv fn sy_find_package(from: str, name: str) -> str needs { std.sys.Fs } {
+    let dir = from.clone()
+    loop {
+        let candidate = join3(dir, "node_modules", name)
+        if path_exists(join(candidate, "package.json")) { return candidate }
+        let up = dir_name(dir)
+        if up == dir { return "" }
+        dir = up
+    }
+}
+
+priv fn sy_nested_skills(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    for sub in ["skills", "dist/skills"] {
+        for e in list_dir(join(dir, sub)) { if !(e.kind is .File) { found.push("$sub/${e.name}/SKILL.md") } }
+    }
+    found
+}
+
+priv fn sy_load_skill(dir: str, rel: str, version: str) -> Option<SySkill> needs { World } {
+    let .Ok(.Some(skill)) = try parse_skill_md_metadata_only(join(dir, rel), false) else { return .None }
+    let real = eval_symlinks(skill.path) ?? skill.path.clone()
+    .Some(SySkill { skill, version: version.clone(), skill_path: rel.clone(), real })
+}
+
+priv fn sy_scan_package(dir: str) -> SyScan needs { World } {
+    let scan = SyScan { dir: dir.clone() }
+    let .Some(info) = sy_read_package(dir) else { return scan }
+    scan.field = info.skills.clone()
+    if sy_load_skill(dir, "SKILL.md", info.version) is .Some(root) {
+        scan.skills.push(root)
+        return scan
+    }
+    for rel in sy_nested_skills(dir) { if sy_load_skill(dir, rel, info.version) is .Some(s) { scan.skills.push(s) } }
+    scan
+}
+
+priv fn sy_scan_all(dirs: Vec<str>) -> Map<str, SyScan> needs { World } {
+    let unique: Set<str> = Set.new()
+    for dir in dirs { if !dir.is_empty() { let _ = unique.insert(dir.clone()) } }
+    let by_dir: Map<str, SyScan> = Map.new()
+    let scans = std.tasks.par_map_dynamic(unique.items(), 2) { dir => sy_scan_package(dir) }
+    for scan in move scans { let _ = by_dir.put(scan.dir.clone(), scan) }
+    by_dir
+}
+
+priv fn sy_yaml_body(text: str) -> str {
+    let .Some(parts) = cut("\n$text", "\n---") else { return text.clone() }
+    for line in parts.0.split("\n") { if !line.trim().is_empty() && !line.trim().starts_with("#") { return text.clone() } }
+    parts.1.clone()
+}
+
+priv fn sy_pnpm_patterns(text: str) -> Vec<str> {
+    let (data, _) = parse_frontmatter("---\n${sy_yaml_body(text)}\n---\n") catch { Fault { .. } => return [] }
+    let .Some(packages) = data.get_view("packages") else { return [] }
+    if packages.is_array() { json_strs(packages.to_owned()) } else { [] }
+}
+
+priv fn sy_may_hold(rel: str, pattern: str) -> bool {
+    let have = rel.split("/")
+    let want = pattern.split("/")
+    for i in 0..have.len() {
+        if i < want.len() && want[i].contains("**") { return true }
+        if i + 1 >= want.len() || !sy_glob(have[i], want[i]) { return false }
+    }
+    true
+}
+
+priv fn sy_any_glob(name: str, patterns: Vec<str>) -> bool {
+    for p in patterns { if sy_glob(name, p) { return true } }
+    false
+}
+
+priv fn sy_skipped_dir(name: str) -> bool { name == "node_modules" || name == ".git" }
+
+priv fn sy_workspace_dirs(cwd: str, patterns: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let included: Vec<str> = []
+    let negated: Vec<str> = []
+    for p in patterns { if p.starts_with("!") { negated.push(strip_prefix(p, "!")) } else { included.push(join(p, "package.json")) } }
+    if included.is_empty() || sy_skipped_dir(base_name(cwd)) || is_symlink(cwd) { return [] }
+    let found: Vec<str> = []
+    let level: Vec<str> = [""]
+    while !level.is_empty() {
+        let lists = std.tasks.par_map_dynamic(level, 4) { rel => list_dir(join(cwd, rel)) }
+        let deeper: Vec<str> = []
+        for i in 0..level.len() {
+            for e in lists[i] {
+                let rel = if level[i].is_empty() { e.name.clone() } else { "${level[i]}/${e.name}" }
+                if e.kind is .Dir {
+                    if !sy_skipped_dir(e.name) && included.find_index({ p => sy_may_hold(rel, p) }).is_some() { deeper.push(rel) }
+                } else if e.name == "package.json" && !level[i].is_empty() && sy_any_glob(rel, included) && !sy_any_glob(level[i], negated) {
+                    found.push(join(cwd, level[i]))
+                }
+            }
+        }
+        level = deeper
+    }
+    found.sort()
+    found
+}
+
+priv fn sy_projects(cwd: str, move root: SyPackage, recursive: bool) -> Vec<SyProject> needs { World } {
+    let patterns: Vec<str> = []
+    if recursive {
+        patterns = root.workspaces.clone()
+        if read_opt(join(cwd, "pnpm-workspace.yaml")) is .Some(text) { patterns.append_move(sy_pnpm_patterns(text)) }
+    }
+    let projects: Vec<SyProject> = [SyProject { name: ".", dir: cwd.clone(), info: root }]
+    let dirs = sy_workspace_dirs(cwd, patterns)
+    let infos = std.tasks.par_map_dynamic(dirs, 4) { dir => sy_read_package(dir) }
+    for i in 0..dirs.len() {
+        if infos[i] is .Some(info) {
+            let name = non_empty(info.name, rel_path(cwd, dirs[i]) ?? ".")
+            projects.push(SyProject { name, dir: dirs[i].clone(), depth: 1, info: info.clone() })
+        }
+    }
+    projects
+}
+
+priv fn sy_add_skills(mut res: SyDiscovery, found: Vec<SySkill>, package: str, via: str, depth: u64) {
+    for s in found {
+        if res.seen.insert(s.real.clone()) {
+            res.skills.push(SySkill { package: package.clone(), via: via.clone(), depth, ..s.clone() })
+        }
+    }
+}
+
+priv fn sy_report(mut res: SyDiscovery, declarer: str, move f: Fault) {
+    if declarer == "." { res.errors.push(f) } else { res.warnings.push(f) }
+}
+
+priv fn sy_add_remote(mut res: SyDiscovery, r: RemoteSkillsRequest, declarer: str) {
+    let key = json_compact(jlist([jstr(r.parsed.url), jstr(r.parsed.git_ref), jstr(r.parsed.subpath), jstrs(r.skills)]), .Js)
+    if res.remote_keys.find_index({ k => k == key }) is .Some(at) {
+        if !res.remote[at].declarers.contains(declarer) { res.remote[at].declarers.push(declarer.clone()) }
+        return
+    }
+    res.remote_keys.push(key)
+    res.remote.push(FieldRemote { parsed: r.parsed.clone(), skills: r.skills.clone(), via: declarer.clone(), declarers: [declarer.clone()] })
+}
+
+priv fn sy_requested_skills(found: Vec<SySkill>, wanted: Vec<str>) -> Vec<SySkill> {
+    if wanted.is_empty() { return found.clone() }
+    found.filter { s => wanted.contains(base_name(s.skill.path)) || wanted.contains(sanitize_name(s.skill.name)) }
+}
+
+priv fn sy_follow_field(mut res: SyDiscovery, mut scans: Map<str, SyScan>, mut declarers: Vec<SyDeclarer>, d: SyDeclarer, real: str) needs { World } {
+    if !d.field.is_array() {
+        if d.name == "." { res.errors.push(err_package_skills_not_array()) }
+        return
+    }
+    let parsed = parse_skills_field(json_items(d.field), d.name)
+    for e in parsed.errors { sy_report(mut res, d.name, e.clone()) }
+    for r in parsed.remote { sy_add_remote(mut res, r, d.name) }
+    for r in parsed.npm {
+        let target = sy_find_package(real, r.package)
+        if target.is_empty() {
+            sy_report(mut res, d.name, err_package_skills_unresolved_npm(d.name, r.package))
+            continue
+        }
+        if !scans.contains(target) { let _ = scans.put(target.clone(), sy_scan_package(target)) }
+        if scans.get_view(target) is .Some(scan) {
+            sy_add_skills(mut res, sy_requested_skills(scan.skills, r.skills), r.package, d.name, d.depth)
+            declarers.push(SyDeclarer { name: r.package.clone(), dir: target.clone(), depth: d.depth + 1, field: scan.field.clone() })
+        }
+    }
+}
+
+priv fn sy_discover(cwd: str, recursive: bool) -> SyDiscovery needs { World } {
+    let res = SyDiscovery {}
+    let .Some(root) = sy_read_package(cwd) else { return res }
+    let projects = sy_projects(cwd, root, recursive)
+    let wants: Vec<(str, str)> = []
+    for p in projects { for dep in p.info.deps { wants.push((p.dir.clone(), dep.clone())) } }
+    let dirs = std.tasks.par_map_dynamic(wants, 8) { w => sy_find_package(w.0, w.1) }
+    let scans = sy_scan_all(dirs)
+    let declarers: Vec<SyDeclarer> = []
+    let at: u64 = 0
+    for p in projects {
+        declarers.push(SyDeclarer { name: p.name.clone(), dir: p.dir.clone(), depth: p.depth, field: p.info.skills.clone() })
+        for dep in p.info.deps {
+            if scans.get_view(dirs[at]) is .Some(scan) {
+                sy_add_skills(mut res, scan.skills, dep, "", p.depth)
+                declarers.push(SyDeclarer { name: dep.clone(), dir: scan.dir.clone(), depth: p.depth + 1, field: scan.field.clone() })
+            }
+            at += 1
+        }
+    }
+    let visited: Set<str> = Set.new()
+    let next: u64 = 0
+    while next < declarers.len() {
+        let d = declarers[next].clone()
+        next += 1
+        if d.field.is_null() { continue }
+        let .Some(real) = eval_symlinks(d.dir) else { continue }
+        if visited.insert(real.clone()) { sy_follow_field(mut res, mut scans, mut declarers, d, real) }
+    }
+    res
+}

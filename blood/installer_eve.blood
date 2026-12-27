@@ -1,0 +1,447 @@
+namespace skl
+
+@derive(Copy)
+priv struct EvShape { plain: bool, single: bool, block: bool, broken: bool }
+
+priv fn ev_printable(c: u32) -> bool {
+    c == 10 || (c >= 0x20 && c <= 0x7e) || (c >= 0xa0 && c < 0xd800) || (c >= 0xe000 && c <= 0xfffd && c != 0xfeff)
+}
+
+priv fn ev_break(c: u32) -> bool { c == 10 || c == 13 || c == 0x85 || c == 0x2028 || c == 0x2029 }
+
+priv fn ev_indicator(cs: Vec<u32>, i: u64) -> bool {
+    let c = cs[i]
+    let last = i + 1 >= cs.len() || cs[i + 1] == ' ' || cs[i + 1] == '\t'
+    if c == ':' { return last }
+    if i > 0 { return c == '#' && (cs[i - 1] == ' ' || cs[i - 1] == '\t' || ev_break(cs[i - 1])) }
+    if c == '?' || c == '-' { return last }
+    c < 128 && "#,[]{}&*!|>'\"%@`".contains(std.text.from_scalar(c))
+}
+
+priv fn ev_chars(s: str) -> Vec<u32> {
+    let cs: Vec<u32> = []
+    for c in s.chars() {
+        let scalar: u32 = c
+        cs.push(scalar)
+    }
+    cs
+}
+
+priv fn ev_shape(s: str) -> EvShape {
+    let cs = ev_chars(s)
+    let marked = s.starts_with("---") || s.starts_with("...")
+    let special = false
+    let tab = false
+    let broken = false
+    let break_space = false
+    let space_break = false
+    for i in 0..cs.len() {
+        let c = cs[i]
+        if ev_indicator(cs, i) { marked = true }
+        if c == '\t' { tab = true } else if !ev_printable(c) || c == 0x2028 || c == 0x2029 { special = true }
+        if ev_break(c) { broken = true }
+        if i == 0 { continue }
+        if c == ' ' && ev_break(cs[i - 1]) { break_space = true }
+        if ev_break(c) && cs[i - 1] == ' ' { space_break = true }
+    }
+    let n = cs.len()
+    let padded = n > 0 && (cs[0] == ' ' || cs[n - 1] == ' ')
+    let single = !(break_space || space_break || tab || special)
+    EvShape {
+        plain: single && !padded && !broken && !marked
+        single
+        broken
+        block: !(space_break || special || (n > 0 && cs[n - 1] == ' '))
+    }
+}
+
+priv fn ev_digits(s: str, from: u64, radix: u32) -> bool {
+    if from >= s.len() { return false }
+    for i in from..s.len() {
+        let b = std.text.ascii_lower(s.byte(i)).to_u32()
+        let d: u32 = if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else { 99 }
+        if d >= radix { return false }
+    }
+    true
+}
+
+priv fn ev_radix_fits(s: str, from: u64, radix: u32, limit: u64) -> bool {
+    let n: u64 = 0
+    for i in from..s.len() {
+        let b = std.text.ascii_lower(s.byte(i))
+        let d: u64 = if b >= 'a' { (b - 'a' + 10).to_u64() } else { (b - '0').to_u64() }
+        if n > (limit - d) / radix.to_u64() { return false }
+        n = n * radix.to_u64() + d
+    }
+    true
+}
+
+priv fn ev_radix_number(s: str) -> bool {
+    let signed = s.starts_with("-") || s.starts_with("+")
+    let at: u64 = if signed { 1 } else { 0 }
+    if at + 2 >= s.len() || s.byte(at) != '0' { return false }
+    let mark = std.text.ascii_lower(s.byte(at + 1))
+    let radix: u32 = if mark == 'x' { 16 } else if mark == 'o' { 8 } else if mark == 'b' { 2 } else { 0 }
+    let limit: u64 = if !signed { 0xffff_ffff_ffff_ffff } else if s.starts_with("-") { 0x8000_0000_0000_0000 } else { 0x7fff_ffff_ffff_ffff }
+    radix != 0 && ev_digits(s, at + 2, radix) && ev_radix_fits(s, at + 2, radix, limit)
+}
+
+priv fn ev_run(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { i += 1 }
+    i
+}
+
+priv fn ev_float(s: str) -> bool {
+    let at: u64 = if s.starts_with("-") || s.starts_with("+") { 1 } else { 0 }
+    let end = ev_run(s, at)
+    let count = end - at
+    if end < s.len() && s.byte(end) == '.' {
+        let tail = ev_run(s, end + 1)
+        count += tail - end - 1
+        end = tail
+    }
+    if count == 0 { return false }
+    if end < s.len() && (s.byte(end) == 'e' || s.byte(end) == 'E') {
+        end += 1
+        if end < s.len() && (s.byte(end) == '-' || s.byte(end) == '+') { end += 1 }
+        if ev_run(s, end) == end { return false }
+        end = ev_run(s, end)
+    }
+    if end != s.len() { return false }
+    let x = std.num.parse_f64(strip_prefix(s, "+")) catch { std.Malformed { .. } => return false }
+    x - x == 0.0
+}
+
+priv fn ev_base60(s: str) -> bool {
+    let parts = s.split(":")
+    if parts.len() < 2 { return false }
+    let head = if s.starts_with("-") || s.starts_with("+") { parts[0][1..parts[0].len()].clone() } else { parts[0].clone() }
+    if head.is_empty() || head.starts_with("_") || !ev_digits(head.replace("_", "0"), 0, 10) { return false }
+    for i in 1..parts.len() {
+        let p = parts[i].clone()
+        if i + 1 == parts.len() { if cut(p, ".") is .Some(kv) {
+            if !kv.1.is_empty() && !ev_digits(kv.1.replace("_", "0"), 0, 10) { return false }
+            p = kv.0.clone()
+        } }
+        if p.len() > 2 || !ev_digits(p, 0, 10) || (p.len() == 2 && p.byte(0) > '5') { return false }
+    }
+    true
+}
+
+priv fn ev_number_parts(s: str, sep: str, count: u64) -> Option<Vec<u64>> {
+    let got: Vec<u64> = []
+    for p in s.split(sep) {
+        if p.len() == 0 || p.len() > 2 || !ev_digits(p, 0, 10) { return .None }
+        got.push(num(p))
+    }
+    if got.len() == count { .Some(got) } else { .None }
+}
+
+priv fn ev_date(s: str) -> bool {
+    if s.len() < 8 || !ev_digits(s[0..4].clone(), 0, 10) || s.byte(4) != '-' { return false }
+    let .Some(md) = ev_number_parts(s[5..s.len()].clone(), "-", 2) else { return false }
+    let year = num(s[0..4].clone())
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    let m = md[0]
+    let days: u64 = if m == 2 { if leap { 29 } else { 28 } } else if m == 4 || m == 6 || m == 9 || m == 11 { 30 } else { 31 }
+    m >= 1 && m <= 12 && md[1] >= 1 && md[1] <= days
+}
+
+priv fn ev_clock(s: str) -> bool {
+    let whole = s.clone()
+    if cut(s, ".") is .Some(kv) {
+        if !ev_digits(kv.1, 0, 10) { return false }
+        whole = kv.0.clone()
+    }
+    let .Some(t) = ev_number_parts(whole, ":", 3) else { return false }
+    t[0] < 24 && t[1] < 60 && t[2] < 60
+}
+
+priv fn ev_zone(s: str) -> bool {
+    if s.len() != 6 || (s.byte(0) != '+' && s.byte(0) != '-') || s.byte(3) != ':' { return false }
+    let .Some(hm) = ev_number_parts(s[1..6].clone(), ":", 2) else { return false }
+    hm[0] <= 24 && hm[1] < 60
+}
+
+priv fn ev_timestamp(s: str) -> bool {
+    if ev_date(s) { return true }
+    if cut(s, " ") is .Some(kv) { return ev_date(kv.0) && ev_clock(kv.1) }
+    let .Some(dt) = cut(s.replace("t", "T"), "T") else { return false }
+    if !ev_date(dt.0) { return false }
+    if dt.1.ends_with("Z") { return ev_clock(strip_suffix(dt.1, "Z")) }
+    if dt.1.len() < 7 { return false }
+    let at = dt.1.len() - 6
+    ev_zone(dt.1[at..dt.1.len()].clone()) && ev_clock(dt.1[0..at].clone())
+}
+
+const EV_WORDS: [str; 40] = [
+    "", "~", "null", "Null", "NULL", "true", "True", "TRUE", "false", "False", "FALSE", "<<"
+    ".nan", ".NaN", ".NAN", ".inf", ".Inf", ".INF", "+.inf", "+.Inf", "+.INF", "-.inf", "-.Inf", "-.INF"
+    "y", "Y", "yes", "Yes", "YES", "on", "On", "ON", "n", "N", "no", "No", "NO", "off", "Off", "OFF"
+]
+
+priv fn ev_ambiguous(s: str) -> bool {
+    for i in 0..EV_WORDS.len() { if EV_WORDS[i] == s { return true } }
+    let b = s.byte(0)
+    if b == '.' { return ev_float(s) }
+    if !std.text.is_ascii_digit(b) && b != '-' && b != '+' { return false }
+    let bare = s.replace("_", "")
+    ev_radix_number(bare) || ev_float(bare) || ev_base60(s) || ev_timestamp(s)
+}
+
+priv fn ev_hex(mut o: str, c: u32, width: u64) { std.text.push_hex_u64_upper(mut o, c.to_u64(), width) }
+
+priv fn ev_escape(c: u32) -> str {
+    match c {
+        0 => "0"
+        7 => "a"
+        8 => "b"
+        9 => "t"
+        10 => "n"
+        11 => "v"
+        12 => "f"
+        13 => "r"
+        27 => "e"
+        34 => "\""
+        92 => "\\"
+        0x85 => "N"
+        0xa0 => "_"
+        0x2028 => "L"
+        0x2029 => "P"
+        _ => {
+            let o = if c <= 0xff { "x" } else if c <= 0xffff { "u" } else { "U" }
+            ev_hex(mut o, c, if c <= 0xff { 2 } else if c <= 0xffff { 4 } else { 8 })
+            o
+        }
+    }
+}
+
+priv fn ev_double(s: str) -> str {
+    let o = "\""
+    let marked = s.starts_with("\u{feff}")
+    for c in s.chars() {
+        if !marked && ev_printable(c) && !ev_break(c) && c != 34 && c != 92 { std.text.push_scalar(mut o, c); continue }
+        o.push("\\")
+        o.push(ev_escape(c))
+    }
+    o.push("\"")
+    o
+}
+
+priv fn ev_pad(mut o: str, col: u64) { for _ in 0..col { o.push(" ") } }
+
+priv fn ev_literal(s: str, col: u64) -> str {
+    let o = "|"
+    if s.starts_with(" ") || s.starts_with("\n") { o.push("2") }
+    if !s.ends_with("\n") { o.push("-") } else if s == "\n" || s.ends_with("\n\n") { o.push("+") }
+    if !s.starts_with("\n") { o.push("\n") }
+    let lines = s.split("\n")
+    for i in 0..lines.len() {
+        if !lines[i].is_empty() {
+            ev_pad(mut o, col)
+            o.push(lines[i])
+        }
+        if i + 1 < lines.len() { o.push("\n") }
+    }
+    o
+}
+
+priv fn ev_text(s: str, col: u64) -> str {
+    let shape = ev_shape(s)
+    if s.contains("\n") {
+        let kept = strip_prefix(s, "\n")
+        return if !shape.block { ev_double(s) } else if kept.is_empty() { "\"\"" } else { ev_literal(kept, col) }
+    }
+    if s == "<<" { return "!!merge <<" }
+    if ev_ambiguous(s) { return ev_double(s) }
+    if shape.plain { return s.clone() }
+    if shape.single { "'${s.replace("'", "''")}'" } else { ev_double(s) }
+}
+
+priv fn ev_go_float(x: f64) -> str {
+    let short = ""
+    std.text.push_f64_shortest_compact(mut short, x)
+    let sign = if short.starts_with("-") { "-" } else { "" }
+    let body = strip_prefix(short, "-")
+    let parts = cut(body, "e") ?? (body.clone(), "0")
+    let mant = cut(parts.0, ".") ?? (parts.0.clone(), "")
+    let shift = std.text.parse_i64(parts.1) catch { std.Malformed { .. } => 0, std.Overflow => 0 }
+    let raw = "${mant.0}${mant.1}"
+    let digits = trim_start_byte(raw, '0')
+    let point = mant.0.len().to_i64() + shift - (raw.len() - digits.len()).to_i64()
+    digits = trim_end_byte(digits, '0')
+    if digits.is_empty() { return "${sign}0" }
+    let e = point - 1
+    if e < -4 || e >= 6 {
+        let frac = if digits.len() > 1 { ".${digits[1..digits.len()]}" } else { "" }
+        let mag = if e < 0 { 0 - e } else { e }
+        return "$sign${digits[0..1]}${frac}e${if e < 0 { "-" } else { "+" }}${if mag < 10 { "0" } else { "" }}$mag"
+    }
+    if point <= 0 { return "${sign}0.${"0000"[0..(0 - point).to_u64()]}$digits" }
+    let at = point.to_u64()
+    while digits.len() < at { digits.push("0") }
+    if digits.len() == at { "$sign$digits" } else { "$sign${digits[0..at]}.${digits[at..digits.len()]}" }
+}
+
+priv fn ev_number(text: str) -> str {
+    if !text.contains(".") && !text.contains("e") && !text.contains("E") { return text.clone() }
+    let x = std.num.parse_f64(text) catch { std.Malformed { .. } => return text.clone() }
+    ev_go_float(x)
+}
+
+priv fn ev_scalar(v: std.json.Value, col: u64) -> str {
+    match v {
+        .Null => "null"
+        .Bool { value } => if value { "true" } else { "false" }
+        .Number { value } => ev_number(value.text)
+        .Str { value } => ev_text(value, col)
+        .List { .. } => "[]"
+        .Object { .. } => "{}"
+    }
+}
+
+priv fn ev_letter(c: u32) -> bool {
+    if std.text.Char.check(c) is .Some(ch) { std.text.is_alphabetic(ch) } else { false }
+}
+
+priv fn ev_digit(c: u32) -> bool { c >= '0' && c <= '9' }
+
+priv fn ev_natural(cs: Vec<u32>, from: u64, zeros: bool) -> (u64, u64) {
+    let n: u64 = 0
+    let j = from
+    if zeros {
+        while j > 0 && ev_digit(cs[j - 1]) {
+            j -= 1
+            if cs[j] != '0' { n = 1; break }
+        }
+    }
+    let i = from
+    while i < cs.len() && ev_digit(cs[i]) {
+        n = n.wrapping_mul(10).wrapping_add((cs[i] - '0').to_u64())
+        i += 1
+    }
+    (n, i)
+}
+
+priv fn ev_key_cmp(a: str, b: str) -> Ordering {
+    let x = ev_chars(a)
+    let y = ev_chars(b)
+    let i: u64 = 0
+    while i < x.len() && i < y.len() && x[i] == y[i] { i += 1 }
+    if i == x.len() || i == y.len() { return x.len().cmp(y.len()) }
+    let digits = i > 0 && ev_digit(x[i - 1])
+    let al = ev_letter(x[i])
+    let bl = ev_letter(y[i])
+    if al && bl { return x[i].cmp(y[i]) }
+    if al || bl { return if digits == al { .Less } else { .Greater } }
+    let zeros = x[i] == '0' || y[i] == '0'
+    let p = ev_natural(x, i, zeros)
+    let q = ev_natural(y, i, zeros)
+    if p.0 != q.0 { return p.0.cmp(q.0) }
+    if p.1 != q.1 { return p.1.cmp(q.1) }
+    x[i].cmp(y[i])
+}
+
+priv fn ev_child(mut o: str, v: std.json.Value, col: u64, inline: bool) {
+    if v.len() == 0 || v.as_str().is_some() {
+        o.push(" ")
+        o.push(ev_scalar(v, col + 2))
+        if !o.ends_with("\n") { o.push("\n") }
+        return
+    }
+    o.push(if inline { " " } else { "\n" })
+    ev_block(mut o, v, col + 2, inline)
+}
+
+priv fn ev_pair(mut o: str, key: str, v: std.json.Value, col: u64) {
+    let kept = if ev_shape(key).block { strip_prefix(key, "\n") } else { key.clone() }
+    let explicit = kept.len() > 128 || ev_shape(kept).broken
+    if explicit {
+        o.push("? ${ev_text(key, col + 2)}")
+        if !o.ends_with("\n") { o.push("\n") }
+        ev_pad(mut o, col)
+    } else { o.push(if key.contains("\n") { ev_double(kept) } else { ev_text(key, col + 2) }) }
+    o.push(":")
+    ev_child(mut o, v, col, explicit)
+}
+
+priv fn ev_block(mut o: str, v: std.json.Value, col: u64, inline: bool) {
+    let keys = json_keys(v)
+    keys.sort_by { a, b => ev_key_cmp(a, b) }
+    for i in 0..v.len() {
+        if i > 0 || !inline { ev_pad(mut o, col) }
+        if !keys.is_empty() {
+            if v.get_view(keys[i]) is .Some(item) { ev_pair(mut o, keys[i], item, col) }
+        } else if v.at_view(i) is .Some(item) {
+            o.push("-")
+            ev_child(mut o, item, col, true)
+        }
+    }
+}
+
+priv fn ev_wanted(key: str, v: std.json.Value) -> bool {
+    match v {
+        .Null => false
+        .Str { .. } => key != "metadata"
+        .Number { .. } => key == "version" || key == "compatibility"
+        .Object { .. } => key == "metadata" || key == "compatibility"
+        _ => key == "compatibility"
+    }
+}
+
+priv fn ev_hinted(s: str) -> bool {
+    s.contains("\n") && (s.starts_with(" ") || s.starts_with("\n")) && !trim_start_byte(s, '\n').is_empty() && ev_shape(s).block
+}
+
+priv fn ev_rereads(v: std.json.Value, at: u64) -> bool {
+    match v {
+        .List { items } => {
+            for i in 0..items.len() { if !ev_child_rereads(items[i], at + 2, false) { return false } }
+        }
+        .Object { keys, values } => {
+            let aligned = at % 4 == 0
+            for i in 0..keys.len() {
+                if !aligned && ev_hinted(keys[i]) { return false }
+                if !ev_child_rereads(values[i], (at / 4 + 1) * 4, aligned) { return false }
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
+priv fn ev_child_rereads(v: std.json.Value, at: u64, aligned: bool) -> bool {
+    if v is .Str { value } { aligned || !ev_hinted(value) } else { ev_rereads(v, at) }
+}
+
+priv fn eve_header(data: std.json.Value) -> str {
+    let o = ""
+    for key in ["name", "description", "license", "compatibility", "version", "metadata"] {
+        if data.get_view(key) is .Some(v) { if ev_wanted(key, v) && ev_rereads(v, 0) { ev_pair(mut o, key, v, 0) } }
+    }
+    o
+}
+
+priv fn eve_markdown(raw: str) -> str {
+    let (data, content) = parse_frontmatter(raw) catch { Fault { .. } => return raw.clone() }
+    let body = strip_prefix(strip_prefix(content, "\r\n"), "\n")
+    let head = eve_header(data)
+    if head.is_empty() { return body }
+    let end = head.len()
+    while end > 0 && std.text.is_ascii_space(head.byte(end - 1)) { end -= 1 }
+    "---\n${head[0..end]}\n---\n$body"
+}
+
+priv fn valid_text_prefix(raw: [u8]) -> (str, u64) {
+    let at = raw.len()
+    std.bytes.validate_utf8(raw) catch { std.Malformed { at: bad } => at = bad }
+    (std.text.from_utf8_lossy(raw[0..at]), at)
+}
+
+priv fn eve_skill_bytes(raw: Vec<u8>) -> Vec<u8> {
+    let (text, at) = valid_text_prefix(raw)
+    let kept = std.bytes.of_str(eve_markdown(text))
+    for i in at..raw.len() { kept.push(raw[i]) }
+    kept
+}

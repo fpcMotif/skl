@@ -1,11 +1,91 @@
 namespace skl
 
-pub fn parse_skills_sh_paths(content: str) -> Vec<str> { [] }
+priv struct CfDirs { global: str = "", project: str = "" }
 
-pub fn skills_sh_search_dirs(base_path: str) -> Vec<str> needs { World } { [] }
+pub fn parse_skills_sh_paths(content: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let .Some(root) = json_parse(content) else { return found }
+    let .Some(paths) = root.get_view("paths") else { return found }
+    if !root.is_object() || !paths.is_array() { return found }
+    for entry in json_strs(paths) {
+        if !entry.starts_with("./") || entry.contains("\\") { continue }
+        let path = clean(entry)
+        if path == "." || path == ".." || path.starts_with("../") || found.contains(path) { continue }
+        found.push(path)
+    }
+    found
+}
 
-pub fn canonical_skills_dir(global: bool, cwd: str) -> str needs { App } { "" }
+pub fn skills_sh_search_dirs(base_path: str) -> Vec<str> needs { World } {
+    let .Some(text) = read_opt(join(base_path, "skills.sh.json")) else { return [] }
+    let dirs: Vec<str> = []
+    for path in parse_skills_sh_paths(text) { dirs.push(join(base_path, path)) }
+    dirs
+}
 
-pub fn set_config_key(key: str, value: str) needs { World } fails { Fault } { fail plain("unported") }
+priv fn cf_path() -> str needs { App } {
+    let given = App.env("XDG_CONFIG_HOME")
+    join3(if given.is_empty() { join(home_dir(), ".config") } else { given }, "skills", "config.json")
+}
 
-pub fn get_config_key(key: str) -> str needs { World } fails { Fault } { fail plain("unported") }
+priv fn cf_dirs_of(root: std.json.Value) -> Option<CfDirs> {
+    let d = CfDirs {}
+    let .Object { keys, values } = root else { return .None }
+    for i in 0..keys.len() {
+        if !std.text.eq_fold(keys[i], "canonicalDir") || values[i].is_null() { continue }
+        let .Object { keys: names, values: dirs } = values[i] else { return .None }
+        for k in 0..names.len() {
+            let global = std.text.eq_fold(names[k], "global")
+            if dirs[k].is_null() || (!global && !std.text.eq_fold(names[k], "project")) { continue }
+            let .Some(dir) = dirs[k].as_str() else { return .None }
+            if global { d.global = dir } else { d.project = dir }
+        }
+    }
+    .Some(d)
+}
+
+priv fn cf_load() -> CfDirs needs { App, std.sys.Fs } fails { Fault } {
+    let bytes = std.sys.Fs.read(cf_path()) catch { e => {
+        if e.kind is .NotFound { return CfDirs {} }
+        fail fault_of(if e.kind is .IsDir { "read" } else { "open" }, e)
+    } }
+    let .Some(root) = json_parse(std.text.from_utf8_lossy(bytes)) else { return CfDirs {} }
+    cf_dirs_of(root) ?? CfDirs {}
+}
+
+priv fn cf_save(d: CfDirs) needs { World } fails { Fault } {
+    let path = cf_path()
+    in_make_dir(dir_name(path))?
+    let dirs = JsonObj {}
+    dirs.set_opt("global", d.global)
+    dirs.set_opt("project", d.project)
+    let root = JsonObj {}
+    root.set("canonicalDir", dirs.value())
+    write_text_file(path, json_pretty(root.value(), .Go))?
+}
+
+priv fn cf_unknown_key(key: str) -> Fault { plain("unknown config key ${go_quote(key)}") }
+
+pub fn canonical_skills_dir(global: bool, cwd: str) -> str needs { App, std.sys.Fs } {
+    let base = if cwd.is_empty() { App.cwd() } else { cwd.clone() }
+    let dirs = cf_load() catch { Fault { .. } => CfDirs {} }
+    let given = if global { dirs.global.clone() } else { dirs.project.clone() }
+    if !given.is_empty() { return resolve_path(given, base) }
+    let home = home_dir()
+    join3(if global && !home.is_empty() { home } else { base }, ".agents", "skills")
+}
+
+pub fn set_config_key(key: str, value: str) needs { World } fails { Fault } {
+    let dirs = cf_load() catch { Fault { .. } => CfDirs {} }
+    if key == "canonicalDir.global" { dirs.global = value.clone() }
+    else if key == "canonicalDir.project" { dirs.project = value.clone() }
+    else { fail cf_unknown_key(key) }
+    cf_save(dirs)?
+}
+
+pub fn get_config_key(key: str) -> str needs { World } fails { Fault } {
+    let dirs = cf_load()?
+    if key == "canonicalDir.global" { return dirs.global.clone() }
+    if key == "canonicalDir.project" { return dirs.project.clone() }
+    fail cf_unknown_key(key)
+}

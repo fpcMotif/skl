@@ -1,3 +1,44 @@
 namespace skl
 
-pub fn init_skill(name: str, cwd: str) -> str needs { World } fails { Fault } { fail plain("unported") }
+priv const IN_TEMPLATE_BODY: str = """
+
+    Instructions for the agent to follow when this skill is activated.
+
+    ## When to use
+
+    Describe when this skill should be used.
+
+    ## Instructions
+
+    1. First step
+    2. Second step
+    3. Additional steps as needed
+
+    """
+
+priv fn in_frontmatter(name: str) -> str {
+    let s = "name: ${in_yaml_scalar(name)}"
+    if !s.ends_with("\n") && !s.ends_with("\u{2028}") && !s.ends_with("\u{2029}") { s.push("\n") }
+    s.push("description: A brief description of what this skill does")
+    s
+}
+
+priv fn in_blocker(dir: str) -> str needs { std.sys.Fs } { if path_exists(dir) || dir == dir_name(dir) { dir.clone() } else { in_blocker(dir_name(dir)) } }
+
+priv fn in_make_dir(dir: str) needs { std.sys.Fs } fails { Fault } {
+    mkdir_all(dir) catch { e => {
+        let blocker = in_blocker(dir)
+        fail if e.tag == .Exist && !is_dir(blocker) { plain("mkdir $blocker: not a directory") } else { e }
+    } }
+}
+
+pub fn init_skill(name: str, cwd: str) -> str needs { World } fails { Fault } {
+    let base = if cwd.is_empty() { App.cwd() } else { cwd.clone() }
+    let skill = if name.is_empty() { base_name(base) } else { name.clone() }
+    let dir = join(base, name)
+    let file = join(dir, "SKILL.md")
+    if path_exists(file) { fail Fault { why: "skill already exists at ${join(name, "SKILL.md")}: skill already exists", tag: .SkillExists } }
+    if !name.is_empty() { in_make_dir(dir) catch { e => fail plain("create skill directory: ${e.text()}") } }
+    write_text_file(file, "---\n${in_frontmatter(skill)}\n---\n\n# $skill\n$IN_TEMPLATE_BODY") catch { e => fail plain("write skill template: ${e.text()}") }
+    file
+}

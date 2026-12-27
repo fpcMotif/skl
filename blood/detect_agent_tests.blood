@@ -1,0 +1,52 @@
+namespace skl
+
+priv fn dat_detect(vars: Vec<(str, str)>, devin_path: str) -> str needs { std.sys.Fs } {
+    provide { App.Live(Boot { vars: vars.clone() }) } { da_detect(devin_path) }
+}
+
+test "each agent signal is detected" {
+    provide { std.sys.Host } {
+        let rows: Vec<(str, str, str)> = [
+            ("AI_AGENT", " custom ", "custom")
+            ("AI_AGENT", "github-copilot-cli", "github-copilot")
+            ("AI_AGENT", "cursor", "")
+            ("CURSOR_TRACE_ID", "1", "")
+            ("CURSOR_AGENT", "1", "cursor-cli")
+            ("CURSOR_AGENT", " ", "")
+            ("CURSOR_EXTENSION_HOST_ROLE", "agent-exec", "cursor-cli")
+            ("CURSOR_EXTENSION_HOST_ROLE", "user", "")
+            ("GEMINI_CLI", "1", "gemini")
+            ("CODEX_SANDBOX", "1", "codex")
+            ("CODEX_CI", "1", "codex")
+            ("CODEX_THREAD_ID", "1", "codex")
+            ("ANTIGRAVITY_AGENT", "1", "antigravity")
+            ("AUGMENT_AGENT", "1", "augment-cli")
+            ("OPENCODE_CLIENT", "1", "opencode")
+            ("CLAUDECODE", "1", "claude")
+            ("CLAUDE_CODE", "1", "claude")
+            ("REPL_ID", "1", "replit")
+            ("COPILOT_MODEL", "1", "github-copilot")
+            ("COPILOT_ALLOW_ALL", "1", "github-copilot")
+            ("COPILOT_GITHUB_TOKEN", "1", "github-copilot")
+            ("HOME", "/x", "")
+        ]
+        for r in rows { assert "${r.0}=${r.1} > ${dat_detect([(r.0.clone(), r.1.clone())], "/nonexistent")}" == "${r.0}=${r.1} > ${r.2}" }
+        assert dat_detect([], "/") == "devin"
+        assert dat_detect([("CLAUDECODE", "1"), ("CLAUDE_CODE_IS_COWORK", "1")], "/nonexistent") == "cowork"
+        assert dat_detect([("CURSOR_TRACE_ID", "1"), ("CLAUDECODE", "1")], "/nonexistent") == ""
+        assert dat_detect([("GEMINI_CLI", "1"), ("CLAUDECODE", "1")], "/nonexistent") == "gemini"
+    }
+}
+
+test "agent names map to installer keys" {
+    let rows = [("cursor-cli", "cursor"), ("claude", "claude-code"), ("claude_code_cli", "claude-code"), ("cowork", "claude-code"), ("devin", "universal"), ("gemini", "gemini-cli"), ("augment-cli", "augment"), ("codex", "codex"), ("github-copilot", "github-copilot")]
+    for r in rows { assert (agent_type_for(r.0) ?? "") == r.1 }
+    for name in ["", "foo", "_claude", "foo_claude"] { assert agent_type_for(name).is_none() }
+}
+
+test "is_ci reads the usual variables" {
+    for name in ["CI", "GITHUB_ACTIONS", "GITLAB_CI", "CIRCLECI", "TRAVIS", "BUILDKITE", "JENKINS_URL", "TEAMCITY_VERSION"] {
+        provide { App.Live(Boot { vars: [(name.clone(), "1")] }) } { assert is_ci() }
+    }
+    provide { App.Live(Boot { vars: [("CI", ""), ("HOME", "/x")] }) } { assert !is_ci() }
+}

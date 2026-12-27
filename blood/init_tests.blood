@@ -1,0 +1,77 @@
+namespace skl
+
+priv const INT_NAMES: [(str, str); 47] = [
+    ("my-skill", "my-skill")
+    ("a: b", "'a: b'")
+    ("a:b", "a:b")
+    ("- a", "'- a'")
+    ("#x", "'#x'")
+    ("a #b", "'a #b'")
+    ("it's", "it's")
+    ("it's: x", "'it''s: x'")
+    ("yes", "\"yes\"")
+    ("n", "\"n\"")
+    ("true", "\"true\"")
+    ("null", "\"null\"")
+    ("~", "\"~\"")
+    ("123", "\"123\"")
+    ("-1", "\"-1\"")
+    ("1_000", "\"1_000\"")
+    ("0x1f", "\"0x1f\"")
+    ("0o8", "0o8")
+    ("1.5", "\"1.5\"")
+    ("1e400", "1e400")
+    (".5_0", "\".5_0\"")
+    ("._5", "._5")
+    (".inf", "\".inf\"")
+    ("12:30:45", "\"12:30:45\"")
+    ("1:60", "1:60")
+    ("2020-01-01", "\"2020-01-01\"")
+    ("2020-02-30", "2020-02-30")
+    ("2020-01-01T10:00:00+24:61", "2020-01-01T10:00:00+24:61")
+    (" a", "' a'")
+    ("a ", "'a '")
+    ("a\tb", "\"a\\tb\"")
+    ("a\nb", "|-\n  a\n  b")
+    ("a\nb\n", "|\n  a\n  b")
+    ("\na", "|2-\n  a")
+    ("a \nb", "\"a \\nb\"")
+    ("é", "é")
+    ("a😀", "\"a\\U0001F600\"")
+    ("\u{7}\"\\", "\"\\a\\\"\\\\\"")
+    ("<<", "<<")
+    ("=", "=")
+    ("[a]", "'[a]'")
+    ("a, b", "a, b")
+    ("? a", "'? a'")
+    ("?a", "?a")
+    ("---", "'---'")
+    ("18446744073709551616", "\"18446744073709551616\"")
+    ("9223372036854775808", "\"9223372036854775808\"")
+]
+
+test "frontmatter names follow yaml.v3" {
+    for i in 0..INT_NAMES.len() {
+        assert "${INT_NAMES[i].0} > ${in_frontmatter(INT_NAMES[i].0)}" == "${INT_NAMES[i].0} > name: ${INT_NAMES[i].1}\ndescription: A brief description of what this skill does"
+    }
+}
+
+test "init_skill writes the template once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("init")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]) } {
+            let path = init_skill("my-skill", "")?
+            assert path == "$root/work/my-skill/SKILL.md"
+            assert read_text(path)? == "---\nname: my-skill\ndescription: A brief description of what this skill does\n---\n\n# my-skill\n\nInstructions for the agent to follow when this skill is activated.\n\n## When to use\n\nDescribe when this skill should be used.\n\n## Instructions\n\n1. First step\n2. Second step\n3. Additional steps as needed\n"
+            let again = try init_skill("my-skill", "")
+            assert again is .Err(e) && e.tag == .SkillExists && e.text() == "skill already exists at my-skill/SKILL.md: skill already exists"
+            mkdir_all("$root/work/here")?
+            assert init_skill("", "$root/work/here")? == "$root/work/here/SKILL.md"
+            assert read_text("$root/work/here/SKILL.md")?.contains("name: here\n")
+            write_text_file("$root/work/file", "x")?
+            let blocked = try init_skill("file/a/b", "")
+            assert blocked is .Err(e) && e.text() == "create skill directory: mkdir $root/work/file: not a directory"
+        }
+        remove_all(root)?
+    }
+}

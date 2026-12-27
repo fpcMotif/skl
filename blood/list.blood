@@ -1,17 +1,490 @@
 namespace skl
 
-pub fn split_agent_list(token: str) -> Vec<str> { [] }
+priv struct LsEntry {
+    name: str
+    link: bool = false
+    there: bool = true
+    real: str = ""
+    slot: Option<u64> = .None
+}
 
-pub fn invalid_agent_names(requested: Vec<str>) -> Vec<str> { [] }
+priv struct LsDir {
+    path: str
+    agent: str = ""
+    exists: bool = false
+    ascii: bool = true
+    entries: Vec<LsEntry> = []
+    by_name: Map<str, u64> = Map.new()
+    folded: Set<str> = Set.new()
+    skill_names: Set<str> = Set.new()
+}
 
-pub fn is_dir_or_symlink_to_dir(e: std.sys.DirEntry, full_path: str) -> bool needs { std.sys.Fs } { false }
+priv struct LsScan {
+    dirs: Vec<LsDir> = []
+    slots: Map<str, str> = Map.new()
+    skills: Vec<Option<Skill>> = []
+}
 
-pub fn has_skill_md(dir: str) -> bool needs { std.sys.Fs } { false }
+priv struct LsBase { agent: str, dir: Option<u64> = .None, canonical: bool = false }
 
-pub fn list_installed_skills(opts: ListOptions) -> Vec<InstalledSkill> needs { World } fails { Fault } { fail plain("unported") }
+priv struct LsAgents { filter: Vec<str> = [], check: Vec<str> = [] }
 
-pub fn shorten_path(full_path: str, cwd: str) -> str needs { World } { "" }
+priv struct LsPending { dir: u64, entry: u64, path: str }
 
-pub fn agent_display_names(agents: Vec<str>) -> Vec<str> { [] }
+priv struct LsLock {
+    source: str = ""
+    source_url: str = ""
+    source_type: str = ""
+    skill_name: str = ""
+    plugin_name: str = ""
+    computed_hash: str = ""
+}
 
-pub fn run_list(args: Vec<str>, cwd: str) -> u8 needs { World } { 0 }
+priv struct LsLocks { by_key: Map<str, LsLock> = Map.new(), keys: Vec<str> = [], by_folder: Map<str, str> = Map.new() }
+
+priv struct LsRow { skill: InstalledSkill, lock: Option<LsLock> = .None, status: str = "untracked" }
+
+pub fn split_agent_list(token: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for part in token.split(",") {
+        let p = trim_space(part)
+        if !p.is_empty() { found.push(p) }
+    }
+    found
+}
+
+pub fn invalid_agent_names(requested: Vec<str>) -> Vec<str> {
+    let invalid: Vec<str> = []
+    for a in requested { if !is_agent(a) { invalid.push(a.clone()) } }
+    invalid
+}
+
+pub fn is_dir_or_symlink_to_dir(e: std.sys.DirEntry, full_path: str) -> bool needs { std.sys.Fs } {
+    e.kind == .Dir || (e.kind == .Symlink && is_dir(full_path))
+}
+
+pub fn has_skill_md(dir: str) -> bool needs { std.sys.Fs } {
+    if follow_stat(join(dir, "SKILL.md")) is .Some(st) { st.kind != .Dir } else { false }
+}
+
+priv fn ls_legacy_name(name: str) -> str {
+    let kept = ""
+    let gap = false
+    for c in std.text.lower(name).chars() {
+        let space = c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12
+        if space && !gap { kept.push("-") }
+        gap = space
+        if !space && c != '/' && c != '\\' && c != ':' && c != 0 { std.text.push_scalar(mut kept, c) }
+    }
+    kept
+}
+
+priv fn ls_ascii(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) >= 0x80 { return false } }
+    true
+}
+
+priv fn ls_scan_dir(path: str, agent: str) -> LsDir needs { std.sys.Fs } {
+    let d = LsDir { path: path.clone(), agent: agent.clone() }
+    let listed = try std.sys.Fs.list(path)
+    let .Ok(found) = listed else { return d }
+    d.exists = true
+    let base = in_real(path) ?? path
+    for e in found {
+        d.ascii = d.ascii && ls_ascii(e.name)
+        let _ = d.folded.insert(std.text.ascii_lower_str(e.name))
+        d.by_name.insert(e.name.clone(), d.entries.len())
+        let entry = LsEntry { name: e.name.clone(), link: e.kind == .Symlink }
+        if e.kind == .Dir { entry.real = join(base, e.name) }
+        if entry.link {
+            let to = read_symlink(join(path, e.name)) ?? ""
+            entry.real = if is_abs(to) { clean(to) } else { join(base, to) }
+        }
+        d.entries.push(entry)
+    }
+    d
+}
+
+priv fn ls_link_slots(mut s: LsScan) needs { World } {
+    let pending: Vec<LsPending> = []
+    for i in 0..s.dirs.len() {
+        for j in 0..s.dirs[i].entries.len() {
+            if !s.dirs[i].entries[j].link { continue }
+            s.dirs[i].entries[j].slot = s.slots.index_of_opt(s.dirs[i].entries[j].real)
+            if s.dirs[i].entries[j].slot.is_none() {
+                pending.push(LsPending { dir: i, entry: j, path: join(s.dirs[i].path, s.dirs[i].entries[j].name) })
+            }
+        }
+    }
+    let targets = std.tasks.par_map_dynamic(pending, 8) { p => ls_link_target(p.path) }
+    for k in 0..pending.len() {
+        let p = pending[k].clone()
+        s.dirs[p.dir].entries[p.entry].there = targets[k].0
+        if targets[k].1.is_empty() { continue }
+        s.dirs[p.dir].entries[p.entry].slot = .Some(s.slots.ensure(targets[k].1.clone(), join(p.path, "SKILL.md")))
+    }
+}
+
+priv fn ls_link_target(path: str) -> (bool, str) needs { std.sys.Fs } {
+    let .Some(real) = in_real(path) else { return (false, "") }
+    (true, if is_dir(real) { real } else { "" })
+}
+
+priv fn ls_parse(path: str) -> Option<Skill> needs { World } {
+    let got = parse_skill_md_metadata_only(path, false) catch { Fault { .. } => return .None }
+    let .Some(s) = got else { return .None }
+    if s.name.is_empty() || s.description.is_empty() { .None } else { .Some(s) }
+}
+
+priv fn ls_scan(scopes: Vec<(str, str)>) -> LsScan needs { World } {
+    let s = LsScan { dirs: std.tasks.par_map_dynamic(scopes, 1) { at => ls_scan_dir(at.0, at.1) } }
+    for i in 0..s.dirs.len() {
+        for j in 0..s.dirs[i].entries.len() {
+            let e = s.dirs[i].entries[j].clone()
+            if e.link || e.real.is_empty() { continue }
+            s.dirs[i].entries[j].slot = .Some(s.slots.ensure(e.real, join3(s.dirs[i].path, e.name, "SKILL.md")))
+        }
+    }
+    ls_link_slots(mut s)
+    s.skills = std.tasks.par_map_dynamic(s.slots.values_view(), 4) { path => ls_parse(path) }
+    for i in 0..s.dirs.len() {
+        for j in 0..s.dirs[i].entries.len() {
+            if s.dirs[i].entries[j].slot is .Some(k) { if s.skills[k] is .Some(skill) { let _ = s.dirs[i].skill_names.insert(skill.name.clone()) } }
+        }
+    }
+    s
+}
+
+priv fn ls_folds_case() -> bool { std.os.target() is .MacOs | .Windows }
+
+priv fn ls_entry_exists(d: LsDir, name: str) -> bool needs { std.sys.Fs } {
+    if name.is_empty() { return false }
+    if d.by_name.get_view(name) is .Some(i) { return d.entries[i.to_owned()].there }
+    if !ls_folds_case() { return false }
+    if name != "." && d.ascii && ls_ascii(name) && !d.folded.contains(std.text.ascii_lower_str(name)) { return false }
+    let at = join(d.path, name)
+    is_within(d.path, at) && path_exists(at)
+}
+
+priv fn ls_has_skill(d: LsDir, folder: str, name: str) -> bool needs { std.sys.Fs } {
+    d.exists && (d.skill_names.contains(name) || ls_entry_exists(d, folder) || ls_entry_exists(d, sanitize_name(name)) || ls_entry_exists(d, ls_legacy_name(name)))
+}
+
+priv fn ls_agents(requested: Vec<str>, cwd: str) -> LsAgents needs { World } {
+    let detected = detect_installed_agents(cwd)
+    if requested.is_empty() { return LsAgents { check: detected } }
+    let picked = LsAgents {}
+    for a in requested { if is_agent(a) { picked.filter.push(a.clone()) } }
+    for a in detected { if picked.filter.contains(a) { picked.check.push(a.clone()) } }
+    for a in picked.filter {
+        if is_universal_agent(a) && a != "universal" && !picked.check.contains(a) { picked.check.push(a.clone()) }
+    }
+    picked
+}
+
+priv fn ls_add_scope(mut scopes: Vec<(str, str)>, mut seen: Map<str, u64>, dir: str, agent: str) {
+    if seen.contains(dir) { return }
+    seen.insert(dir.clone(), scopes.len())
+    scopes.push((dir.clone(), agent.clone()))
+}
+
+priv fn ls_native_dir(agent: str, global: bool, cwd: str) -> str needs { World } {
+    if global { resolve_path(agent_global_dir(agent), cwd) } else { join(cwd, agent_dir(agent)) }
+}
+
+priv fn ls_scopes(a: LsAgents, global: bool, cwd: str, canonical: str, mut seen: Map<str, u64>) -> Vec<(str, str)> needs { World } {
+    let scopes: Vec<(str, str)> = []
+    ls_add_scope(mut scopes, mut seen, canonical, "")
+    for agent in a.check {
+        if global && !agent_has_global(agent) { continue }
+        ls_add_scope(mut scopes, mut seen, ls_native_dir(agent, global, cwd), agent)
+        if agent != "eve" || global { continue }
+        for sub in eve_subagents(cwd) { ls_add_scope(mut scopes, mut seen, eve_subagent_skills_dir(sub, cwd), agent) }
+    }
+    for agent in sorted_agent_keys() {
+        if agent == "universal" || a.check.contains(agent) || (global && !agent_has_global(agent)) { continue }
+        if !a.filter.is_empty() && !a.filter.contains(agent) { continue }
+        let dir = ls_native_dir(agent, global, cwd)
+        if !seen.contains(dir) && is_dir(dir) { ls_add_scope(mut scopes, mut seen, dir, agent) }
+    }
+    scopes
+}
+
+priv fn ls_bases(check: Vec<str>, global: bool, cwd: str, canonical: str, seen: Map<str, u64>) -> Vec<LsBase> needs { World } {
+    let bases: Vec<LsBase> = []
+    for agent in check {
+        if global && !agent_has_global(agent) { continue }
+        let base = agent_base_dir_with_canonical(agent, global, cwd, "", canonical)
+        bases.push(LsBase { agent: agent.clone(), dir: seen.index_of_opt(base), canonical: base == canonical })
+    }
+    bases
+}
+
+priv fn ls_owners(s: LsScan, bases: Vec<LsBase>, folder: str, name: str) -> Vec<str> needs { World } {
+    let owners: Vec<str> = []
+    for b in bases {
+        let has = if b.canonical { true } else if b.dir is .Some(i) { ls_has_skill(s.dirs[i], folder, name) } else { false }
+        if has { owners.push(b.agent.clone()) }
+    }
+    owners
+}
+
+pub fn list_installed_skills(opts: ListOptions) -> Vec<InstalledSkill> needs { World } fails { Fault } {
+    let cwd = install_cwd(opts.cwd)
+    let agents = ls_agents(opts.agents, cwd)
+    let found: Vec<InstalledSkill> = []
+    if agents.filter.is_empty() && !opts.agents.is_empty() { return found }
+    let canonical = canonical_skills_dir(opts.global, cwd)
+    let seen: Map<str, u64> = Map.new()
+    let scan = ls_scan(ls_scopes(agents, opts.global, cwd, canonical, mut seen))
+    let bases = ls_bases(agents.check, opts.global, cwd, canonical, seen)
+    let at: Map<str, u64> = Map.new()
+    for d in scan.dirs {
+        for e in d.entries {
+            let .Some(slot) = e.slot else { continue }
+            let .Some(skill) = scan.skills[slot] else { continue }
+            let owners: Vec<str> = [d.agent.clone()]
+            if d.agent.is_empty() { owners = ls_owners(scan, bases, e.name, skill.name) }
+            let i = at.ensure(skill.name.clone(), found.len())
+            if i == found.len() {
+                let dir = join(d.path, e.name)
+                found.push(InstalledSkill {
+                    name: skill.name.clone(), description: skill.description.clone(), path: dir.clone(), canonical_path: dir
+                    scope: if opts.global { "global" } else { "project" }
+                })
+            }
+            for a in owners { if !found[i].agents.contains(a) { found[i].agents.push(a.clone()) } }
+        }
+    }
+    found
+}
+
+pub fn shorten_path(full_path: str, cwd: str) -> str needs { World } {
+    let home = home_dir()
+    if !home.is_empty() && (full_path == home || full_path.starts_with("$home/")) { return "~${full_path[home.len()..full_path.len()]}" }
+    if !cwd.is_empty() && (full_path == cwd || full_path.starts_with("$cwd/")) { return ".${full_path[cwd.len()..full_path.len()]}" }
+    full_path.clone()
+}
+
+pub fn agent_display_names(agents: Vec<str>) -> Vec<str> {
+    let names: Vec<str> = []
+    for a in agents { if a != "universal" { names.push(agent_display(a)) } }
+    names
+}
+
+priv fn ls_name_list(names: Vec<str>) -> str {
+    if names.len() <= 5 { return std.text.join(names, ", ") }
+    "${std.text.join(names.slice(0, 5), ", ")} +${names.len() - 5} more"
+}
+
+priv fn ls_pad(s: str, width: u64) -> str {
+    let padded = s.clone()
+    for _ in std.num.min(std.text.char_count(s), width)..width { padded.push(" ") }
+    padded
+}
+
+priv fn ls_title(s: str) -> str {
+    let words: Vec<str> = []
+    for part in s.split("-") {
+        let word = ""
+        for c in part.chars() { if word.is_empty() { std.text.push_char(mut word, std.text.upper_char(c)) } else { std.text.push_scalar(mut word, c) } }
+        words.push(word)
+    }
+    std.text.join(words, " ")
+}
+
+priv fn ls_options(args: Vec<str>, cwd: str) -> (ListOptions, Vec<Fault>) {
+    let cli = parse_cli_args(args, [
+        CliOpt { name: "global", short: "g" }
+        CliOpt { name: "project", short: "p" }
+        CliOpt { name: "json" }
+        CliOpt { name: "agent", kind: .List, short: "a", value: "an agent name" }
+    ])
+    let opts = ListOptions { cwd: cwd.clone(), json: cli.flag("json") }
+    for flag in cli.flag_order {
+        if flag == "global" { opts.global = true }
+        if flag == "project" { opts.global = false }
+    }
+    for token in cli.values("agent") { for a in split_agent_list(token) { opts.agents.push(a.clone()) } }
+    (opts, cli.errors.clone())
+}
+
+priv fn ls_entries(global: bool, cwd: str) -> Map<str, LsLock> needs { World } fails { Fault } {
+    let entries: Map<str, LsLock> = Map.new()
+    if !global {
+        read_local_lock(cwd)?.skills.for_each { k, e => {
+            entries.insert(k.clone(), LsLock {
+                source: e.source.clone(), source_url: e.source_url.clone(), source_type: e.source_type.clone()
+                skill_name: e.skill_name.clone(), computed_hash: e.computed_hash.clone()
+            })
+        } }
+        return entries
+    }
+    read_skill_lock()?.skills.for_each { k, e => {
+        entries.insert(k.clone(), LsLock {
+            source: e.source.clone(), source_url: e.source_url.clone(), source_type: e.source_type.clone()
+            skill_name: e.skill_name.clone(), plugin_name: e.plugin_name.clone()
+        })
+    } }
+    entries
+}
+
+priv fn ls_locks(global: bool, cwd: str) -> LsLocks needs { World } fails { Fault } {
+    let entries = ls_entries(global, cwd) catch { e => {
+        let known = if global { e.is_code("INVALID_GLOBAL_LOCK") } else { e.tag == .InvalidLocalLock }
+        if !known { fail e }
+        let c = ansi()
+        errln("${c.yellow}Warning: ${e.format()}${c.reset}")
+        Map.new()
+    } }
+    let locks = LsLocks { keys: entries.keys(), by_key: entries }
+    locks.keys.sort()
+    for k in locks.keys { locks.by_folder.insert(sanitize_name(k), k.clone()) }
+    locks
+}
+
+priv fn ls_find_lock(l: LsLocks, name: str) -> Option<LsLock> {
+    if l.by_key.get_view(name) is .Some(e) { return .Some(e.to_owned()) }
+    let .Some(key) = l.by_folder.get_view(sanitize_name(name)) else { return .None }
+    l.by_key.get_cloned(key)
+}
+
+priv fn ls_status(r: LsRow, global: bool, cwd: str) -> str needs { World } {
+    let .Some(lock) = r.lock else { return "untracked" }
+    if global { return "tracked" }
+    let entry = LocalLockEntry { source: lock.source.clone(), source_type: lock.source_type.clone(), computed_hash: lock.computed_hash.clone() }
+    if locked_skill_state(r.skill.name, entry, cwd, r.skill.canonical_path) == "modified" { "modified" } else { "tracked" }
+}
+
+priv fn ls_rows(skills: Vec<InstalledSkill>, locks: LsLocks, global: bool, cwd: str) -> Vec<LsRow> needs { World } {
+    let rows: Vec<LsRow> = []
+    for s in skills { rows.push(LsRow { skill: s.clone(), lock: ls_find_lock(locks, s.name) }) }
+    let states = std.tasks.par_map_dynamic(rows, 1) { r => ls_status(r, global, cwd) }
+    for i in 0..rows.len() { rows[i].status = states[i].clone() }
+    rows
+}
+
+priv fn ls_missing(rows: Vec<LsRow>, locks: LsLocks) -> Vec<str> {
+    let here: Set<str> = []
+    for r in rows { let _ = here.insert(sanitize_name(r.skill.name)) }
+    let missing: Vec<str> = []
+    for k in locks.keys { if !here.contains(sanitize_name(k)) { missing.push(k.clone()) } }
+    missing
+}
+
+priv fn ls_or_null(s: str) -> std.json.Value { if s.is_empty() { .Null } else { jstr(s) } }
+
+priv fn ls_json_entry(skill: InstalledSkill, lock: Option<LsLock>, status: str) -> std.json.Value {
+    let o = JsonObj {}
+    o.set_str("name", skill.name)
+    o.set("path", ls_or_null(skill.canonical_path))
+    o.set_str("scope", skill.scope)
+    o.set("agents", jstrs(agent_display_names(skill.agents)))
+    if lock is .Some(e) {
+        o.set_str("source", e.source)
+        o.set("sourceUrl", ls_or_null(e.source_url))
+        o.set_str("sourceType", e.source_type)
+        o.set("renamedFrom", ls_or_null(e.skill_name))
+    } else { for key in ["source", "sourceUrl", "sourceType", "renamedFrom"] { o.set(key, .Null) } }
+    o.set_str("status", status)
+    o.value()
+}
+
+priv fn ls_json(rows: Vec<LsRow>, missing: Vec<str>, locks: LsLocks, scope: str) -> str {
+    let items: Vec<std.json.Value> = []
+    for r in rows { items.push(ls_json_entry(r.skill, r.lock, r.status)) }
+    for k in missing { items.push(ls_json_entry(InstalledSkill { name: k.clone(), scope: scope.clone() }, locks.by_key.get_cloned(k), "missing")) }
+    json_pretty(jlist(items), .Go)
+}
+
+priv fn ls_source(e: LsLock, c: Ansi) -> str {
+    let shown = sanitize_metadata(e.source)
+    if !e.skill_name.is_empty() { shown.push(" ${c.dim}(renamed from ${sanitize_metadata(e.skill_name)})${c.reset}") }
+    shown
+}
+
+priv fn ls_group(rows: Vec<LsRow>, prefix: str, cwd: str) -> str needs { World } {
+    let c = ansi()
+    let names: Vec<str> = []
+    let paths: Vec<str> = []
+    let name_width: u64 = 0
+    let path_width: u64 = 0
+    for r in rows {
+        names.push(sanitize_metadata(r.skill.name))
+        paths.push(shorten_path(r.skill.canonical_path, cwd))
+        name_width = std.num.max(name_width, std.text.char_count(names[names.len() - 1]))
+        path_width = std.num.max(path_width, std.text.char_count(paths[paths.len() - 1]))
+    }
+    let s = ""
+    for i in 0..rows.len() {
+        let agents = agent_display_names(rows[i].skill.agents)
+        let linked = if agents.is_empty() { "${c.yellow}not linked${c.reset}" } else { ls_name_list(agents) }
+        let lock = rows[i].lock.clone() ?? LsLock {}
+        let source = if lock.source.is_empty() { "${c.yellow}untracked${c.reset}" } else { ls_source(lock, c) }
+        let state = if rows[i].status == "modified" { "  ${c.yellow}modified${c.reset} ${c.dim}(differs from the lock)${c.reset}" } else { "" }
+        s.push("$prefix${c.cyan}${ls_pad(names[i], name_width)}${c.reset} ${c.dim}${ls_pad(paths[i], path_width)}${c.reset}\n")
+        s.push("$prefix  ${c.dim}Agents:${c.reset} $linked  ${c.dim}Source:${c.reset} $source$state\n")
+    }
+    s.push("\n")
+    s
+}
+
+priv fn ls_installed_text(rows: Vec<LsRow>, cwd: str) -> str needs { World } {
+    let c = ansi()
+    let groups: Map<str, Vec<LsRow>> = Map.new()
+    let loose: Vec<LsRow> = []
+    for r in rows {
+        let plugin = (r.lock.clone() ?? LsLock {}).plugin_name
+        if plugin.is_empty() { loose.push(r.clone()) } else { let _ = groups.push_entry(plugin, r.clone()) }
+    }
+    if groups.is_empty() { return if rows.is_empty() { "" } else { ls_group(rows, "", cwd) } }
+    let names = groups.keys()
+    names.sort()
+    let s = ""
+    for g in names { s.push("${c.bold}${ls_title(g)}${c.reset}\n${ls_group(groups.get_cloned(g) ?? [], "  ", cwd)}") }
+    if !loose.is_empty() { s.push("${c.bold}General${c.reset}\n${ls_group(loose, "  ", cwd)}") }
+    s
+}
+
+priv fn ls_text(rows: Vec<LsRow>, missing: Vec<str>, locks: LsLocks, global: bool, cwd: str) -> str needs { World } {
+    let c = ansi()
+    if rows.is_empty() && missing.is_empty() {
+        let hint = if global { "Try listing project skills without -g" } else { "Try listing global skills with -g" }
+        return "${c.dim}No ${if global { "global" } else { "project" }} skills found.${c.reset}\n${c.dim}$hint${c.reset}\n"
+    }
+    let s = "${c.bold}${if global { "Global" } else { "Project" }} Skills${c.reset}\n\n${ls_installed_text(rows, cwd)}"
+    if missing.is_empty() { return s }
+    s.push("${c.bold}Missing${c.reset} ${c.dim}(in the lock file, not on disk)${c.reset}\n")
+    for k in missing {
+        let e = locks.by_key.get_cloned(k) ?? LsLock {}
+        s.push("  ${c.cyan}${sanitize_metadata(k)}${c.reset}  ${c.dim}Source:${c.reset} ${ls_source(e, c)}\n")
+    }
+    s.push("\n")
+    s
+}
+
+priv fn ls_run(opts: ListOptions) needs { World } fails { Fault } {
+    let skills = list_installed_skills(opts)?
+    let locks = ls_locks(opts.global, opts.cwd)?
+    let rows = ls_rows(skills, locks, opts.global, opts.cwd)
+    let missing = if opts.agents.is_empty() { ls_missing(rows, locks) } else { [] }
+    if opts.json { outln(ls_json(rows, missing, locks, if opts.global { "global" } else { "project" })) }
+    else { out(ls_text(rows, missing, locks, opts.global, opts.cwd)) }
+}
+
+pub fn run_list(args: Vec<str>, cwd: str) -> u8 needs { World } {
+    let _ = refresh_colors(args)
+    let (opts, errors) = ls_options(args, install_cwd(cwd))
+    for e in errors { errln(e.format()) }
+    if !errors.is_empty() { return 1 }
+    let invalid = invalid_agent_names(opts.agents)
+    if !invalid.is_empty() {
+        outln(err_invalid_agents(invalid, sorted_agent_keys()).format())
+        return 1
+    }
+    ls_run(opts) catch { e => {
+        errln("Error: ${e.text()}")
+        return 1
+    } }
+    0
+}

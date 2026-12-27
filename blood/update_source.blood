@@ -1,23 +1,108 @@
 namespace skl
 
-pub fn update_source_from_local(e: LocalLockEntry) -> UpdateSourceEntry { UpdateSourceEntry {} }
+pub fn update_source_from_local(e: LocalLockEntry) -> UpdateSourceEntry {
+    UpdateSourceEntry { source: e.source.clone(), source_url: e.source_url.clone(), source_type: e.source_type.clone(), git_ref: e.git_ref.clone(), skill_path: e.skill_path.clone() }
+}
 
-pub fn update_source_from_global(e: SkillLockEntry) -> UpdateSourceEntry { UpdateSourceEntry {} }
+pub fn update_source_from_global(e: SkillLockEntry) -> UpdateSourceEntry {
+    UpdateSourceEntry { source: e.source.clone(), source_url: e.source_url.clone(), source_type: e.source_type.clone(), git_ref: e.git_ref.clone(), skill_path: e.skill_path.clone() }
+}
 
-pub fn format_source_input(source_url: str, git_ref: str) -> str { "" }
+pub fn format_source_input(source_url: str, git_ref: str) -> str { if git_ref.is_empty() { source_url.clone() } else { "$source_url#$git_ref" } }
 
-pub fn is_bare_shorthand(source: str) -> bool { false }
+priv fn up_skill_folder(skill_path: str) -> str {
+    let folder = if skill_path.ends_with("/SKILL.md") { strip_suffix(skill_path, "/SKILL.md") } else { strip_suffix(skill_path, "SKILL.md") }
+    strip_suffix(folder, "/")
+}
 
-pub fn build_local_clone_source(e: UpdateSourceEntry) -> str { "" }
+priv fn up_appends_subpath(source: str) -> bool {
+    if source.starts_with("git@") || source.starts_with("ssh://") || source.ends_with(".git") { return false }
+    if !is_http_url(source) { return true }
+    let host = url_host(source) ?? ""
+    host == "github.com" || host == "gitlab.com"
+}
 
-pub fn build_github_compare_url(clone_source: str, installed: str, upstream: str) -> str needs { World } { "" }
+pub fn is_bare_shorthand(source: str) -> bool { !source.contains(":") && !source.starts_with(".") && !source.starts_with("/") }
 
-pub fn should_use_full_depth_for_update(e: UpdateSourceEntry) -> bool { false }
+priv fn up_local_source(e: UpdateSourceEntry) -> str {
+    if !e.source_url.is_empty() { return e.source_url.clone() }
+    if (e.source_type == "git" || e.source_type == "gitlab") && is_bare_shorthand(e.source) { "" } else { e.source.clone() }
+}
 
-pub fn build_update_install_source(e: UpdateSourceEntry) -> str needs { World } { "" }
+pub fn build_local_clone_source(e: UpdateSourceEntry) -> str {
+    let source = up_local_source(e)
+    if source.is_empty() || e.source_type != "github" || !is_bare_shorthand(source) { return source }
+    "https://github.com/${strip_suffix(source, ".git")}.git"
+}
 
-pub fn build_local_update_source(e: UpdateSourceEntry) -> str needs { World } { "" }
+pub fn build_github_compare_url(clone_source: str, installed: str, upstream: str) -> str needs { World } {
+    if installed == upstream || !is_commit_sha(installed) || !is_commit_sha(upstream) { return "" }
+    if !clone_source.starts_with("https://github.com/") { return "" }
+    let repo = strip_suffix(strip_prefix(clone_source, "https://github.com/"), ".git")
+    if sp_is_full_name(repo) { "https://github.com/$repo/compare/$installed..$upstream" } else { "" }
+}
 
-pub fn normalize_reloc_path(p: str) -> str { "" }
+priv fn up_is_other_host(e: UpdateSourceEntry) -> bool { !e.source_type.is_empty() && e.source_type != "github" }
 
-pub fn resolve_skill_locations(locked_names: Vec<str>, locked_paths: Map<str, str>, locked_source_names: Map<str, str>, discovered: Vec<DiscoveredSkillLocation>, exact_path_disambiguates: bool) -> SkillLocationResolution { SkillLocationResolution {} }
+priv fn up_install_base(e: UpdateSourceEntry) -> str { if up_is_other_host(e) { up_local_source(e) } else { e.source.clone() } }
+
+pub fn should_use_full_depth_for_update(e: UpdateSourceEntry) -> bool {
+    if e.skill_path.is_empty() { return false }
+    let source = up_install_base(e)
+    !source.is_empty() && !up_appends_subpath(source)
+}
+
+priv fn up_with_folder(source: str, skill_path: str, git_ref: str) -> str {
+    let folder = up_skill_folder(skill_path)
+    if source.is_empty() { return "" }
+    if folder.is_empty() || !up_appends_subpath(source) { return format_source_input(source, git_ref) }
+    format_source_input("$source/$folder", git_ref)
+}
+
+pub fn build_update_install_source(e: UpdateSourceEntry) -> str needs { World } {
+    let whole = e.skill_path.is_empty() && !up_is_other_host(e)
+    let source = if whole { non_empty(e.source_url, e.source) } else { up_install_base(e) }
+    up_with_folder(source, e.skill_path, e.git_ref)
+}
+
+pub fn build_local_update_source(e: UpdateSourceEntry) -> str needs { World } { up_with_folder(up_local_source(e), e.skill_path, e.git_ref) }
+
+priv fn up_squeeze(s: str, joint: u8, is_joint: u8 -> bool) -> str {
+    let kept = std.bytes.Bytes.with_capacity(s.len())
+    let inside = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !is_joint(c) { kept.push_byte(c) } else if !inside { kept.push_byte(joint) }
+        inside = is_joint(c)
+    }
+    std.bytes.Bytes.into_str_lossy(move kept)
+}
+
+priv fn up_name_key(name: str) -> str { up_squeeze(std.text.lower(name), '-', { c => c == ' ' || c == '_' || c == '\t' || c == '\n' || c == '\r' || c == 12 }) }
+
+pub fn normalize_reloc_path(p: str) -> str { up_squeeze(p, '/', { c => c == '/' || c == '\\' }) }
+
+pub fn resolve_skill_locations(locked_names: Vec<str>, locked_paths: Map<str, str>, locked_source_names: Map<str, str>, discovered: Vec<DiscoveredSkillLocation>, exact_path_disambiguates: bool) -> SkillLocationResolution {
+    let found: Set<str> = Set.new()
+    let by_name: Map<str, Vec<str>> = Map.new()
+    for d in discovered {
+        let p = normalize_reloc_path(d.skill_path)
+        let at = by_name.ensure(up_name_key(d.name), [])
+        if !by_name.values_view()[at].contains(p) { by_name.push_at(at, p.clone()) }
+        found.insert(p)
+    }
+    let res = SkillLocationResolution {}
+    for name in locked_names {
+        let locked = locked_paths.get_cloned(name) ?? ""
+        if locked.is_empty() { continue }
+        let path = normalize_reloc_path(locked)
+        let source_name = non_empty(locked_source_names.get_cloned(name) ?? "", name)
+        let candidates = by_name.get_cloned(up_name_key(source_name)) ?? []
+        let exists = found.contains(path)
+        if exists && (exact_path_disambiguates || candidates.len() <= 1) { res.resolved_paths.insert(name.clone(), path) }
+        else if candidates.len() > 1 { res.ambiguous_skills.push(name.clone()) }
+        else if candidates.len() == 1 { res.resolved_paths.insert(name.clone(), candidates[0].clone()) }
+        else { res.deleted_skills.push(name.clone()) }
+    }
+    res
+}

@@ -1,13 +1,255 @@
 namespace skl
 
-pub fn fetch_concurrency() -> u64 needs { App } { 0 }
+priv struct FsrcJob { dir: str = "", files: Vec<SkillFile> = [] }
 
-pub fn load_well_known(mut s: FetchedSkill) needs { World } fails { Fault } { fail plain("unported") }
+priv struct FsrcPlan { parsed: ParsedSource = ParsedSource {}, requested: Vec<str> = [], opts: DiscoverOptions = DiscoverOptions {}, retry: bool = false }
 
-pub fn cleanup_source(mut f: FetchedSource) needs { World } {}
+pub fn fetch_concurrency() -> u64 needs { App } {
+    let n = std.text.parse_u64(strip_prefix(App.env("SKILLS_CLONE_CONCURRENCY"), "+")) catch { std.Malformed { .. } | std.Overflow => 0 }
+    if n == 0 || n > 9223372036854775807 { 4 } else { n }
+}
 
-pub fn skill_list(f: FetchedSource) -> Vec<Skill> { [] }
+priv fn fsrc_write_files(job: FsrcJob) -> Option<Fault> needs { World } {
+    match try fsrc_write_one(job) {
+        .Ok(()) => .None
+        .Err(e) => .Some(e)
+    }
+}
 
-pub fn lock_source(parsed_url: str, owner_repo: str) -> str { "" }
+priv fn fsrc_write_one(job: FsrcJob) needs { World } fails { Fault } {
+    mkdir_all(job.dir)?
+    let made: Vec<str> = [clean(job.dir)]
+    for f in job.files {
+        let target = join(job.dir, f.path)
+        if !is_strictly_within(job.dir, target) { continue }
+        let parent = dir_name(target)
+        if !made.contains(parent) {
+            mkdir_all(parent)?
+            made.push(parent)
+        }
+        write_file(target, f.content, 420)?
+    }
+}
 
-pub fn fetch_source(req: SourceRequest) -> FetchedSource needs { World } fails { Fault } { fail plain("unported") }
+priv fn fsrc_write_all(jobs: Vec<FsrcJob>) needs { World } fails { Fault } {
+    let dirs: Set<str> = Set.new()
+    for j in jobs { dirs.insert(j.dir.clone()) }
+    if jobs.len() < 4 || dirs.len() < jobs.len() {
+        for j in jobs { fsrc_write_one(j)? }
+        return
+    }
+    let faults = std.tasks.par_map_dynamic(jobs, 1) { j => fsrc_write_files(j) }
+    for got in faults { if got is .Some(e) { fail e.clone() } }
+}
+
+pub fn load_well_known(mut s: FetchedSkill) needs { World } fails { Fault } {
+    let .Some(entry) = s.pending.clone() else { return }
+    s.pending = .None
+    let loaded = wkn_load_others(entry, read_bytes(join(s.skill.path, "SKILL.md"))?)?
+    fsrc_write_one(FsrcJob { dir: s.skill.path.clone(), files: loaded.files.clone() })?
+    s.well_known_digest = well_known_skill_digest(loaded)
+}
+
+pub fn cleanup_source(mut f: FetchedSource) needs { World } {
+    if f.temp_dir.is_empty() { return }
+    if (try cleanup_temp_dir(f.temp_dir)) is .Ok(_) { f.temp_dir = "" }
+}
+
+pub fn skill_list(f: FetchedSource) -> Vec<Skill> {
+    let out: Vec<Skill> = []
+    for s in f.skills { out.push(s.skill.clone()) }
+    out
+}
+
+pub fn lock_source(parsed_url: str, owner_repo: str) -> str {
+    if parsed_url.starts_with("git@") || parsed_url.starts_with("ssh://") { return parsed_url.clone() }
+    if is_http_url(parsed_url) && wkn_url(parsed_url) is .Some(u) { if u.hostname() != "github.com" { return parsed_url.clone() } }
+    owner_repo.clone()
+}
+
+priv fn fsrc_requested(req: SourceRequest, parsed: ParsedSource) -> Vec<str> {
+    let out = req.skills.clone()
+    if !parsed.skill_filter.is_empty() { out.push(parsed.skill_filter.clone()) }
+    out
+}
+
+priv fn fsrc_new(req: SourceRequest, parsed: ParsedSource) -> FetchedSource {
+    FetchedSource {
+        input: non_empty(req.source, parsed.url), parsed: parsed.clone(), source_type: parsed.kind.clone()
+        source_url: parsed.url.clone(), git_ref: parsed.git_ref.clone()
+        source: non_empty(lock_source(parsed.url, owner_repo_of(parsed)), parsed.url)
+    }
+}
+
+priv fn fsrc_rel_skill(root: str, dir: str) -> str {
+    let rel = rel_path(root, dir) ?? "."
+    if rel == "." { "SKILL.md" } else if rel == ".." || rel.starts_with("../") { "" } else { "$rel/SKILL.md" }
+}
+
+priv fn fsrc_with_paths(root: str, skills: Vec<Skill>) -> Vec<FetchedSkill> {
+    let out: Vec<FetchedSkill> = []
+    for s in skills { out.push(FetchedSkill { skill: s.clone(), skill_path: fsrc_rel_skill(root, s.path) }) }
+    out
+}
+
+priv fn fsrc_discover(plan: FsrcPlan, root: str) -> Vec<Skill> needs { World } fails { Fault } {
+    let found = discover_skills(root, plan.parsed.subpath, plan.opts)?
+    if !plan.retry || !missing_requested_skill(found, plan.requested) { return found }
+    discover_skills(root, plan.parsed.subpath, DiscoverOptions { full_depth: true, ..plan.opts })?
+}
+
+priv fn fsrc_fill(mut out: FetchedSource, plan: FsrcPlan) needs { World } fails { Fault } {
+    let skills = fsrc_discover(plan, out.root_dir) catch { e => {
+        cleanup_source(mut out)
+        fail e
+    } }
+    out.skills = fsrc_with_paths(out.root_dir, skills)
+}
+
+priv fn fsrc_local(req: SourceRequest, plan: FsrcPlan) -> FetchedSource needs { World } fails { Fault } {
+    let out = fsrc_new(req, plan.parsed)
+    let dir = plan.parsed.local_path.clone()
+    if !is_dir(dir) {
+        if !path_exists(dir) || !std.text.eq_ignore_ascii_case(base_name(dir), "SKILL.md") { fail err_local_path_not_found(dir) }
+        dir = dir_name(dir)
+        out.parsed.local_path = dir.clone()
+    }
+    out.via = "local"
+    out.root_dir = dir.clone()
+    out.source = dir.clone()
+    out.source_url = dir.clone()
+    for s in fsrc_discover(plan, dir)? { out.skills.push(FetchedSkill { skill: s.clone() }) }
+    out
+}
+
+priv fn fsrc_well_known(req: SourceRequest, parsed: ParsedSource, found: Vec<WknFound>) -> FetchedSource needs { World } fails { Fault } {
+    let tmp = mkdtemp("skills-wellknown-")?
+    let out = fsrc_new(req, parsed)
+    out.temp_dir = tmp.clone()
+    out.root_dir = tmp.clone()
+    out.via = "well-known"
+    out.source = well_known_source_identifier(parsed.url)
+    let pack = is_skills_sh_pack_url(parsed.url)
+    let defer_load = req.defer_well_known_load
+    let jobs: Vec<FsrcJob> = []
+    for f in found {
+        let s = f.skill
+        let dir = join(tmp, sanitize_name(s.install_name))
+        jobs.push(FsrcJob { dir: dir.clone(), files: s.files.clone() })
+        out.skills.push(FetchedSkill {
+            skill: Skill { name: s.install_name.clone(), description: s.description.clone(), path: dir, raw_content: s.content.clone(), metadata: s.metadata.clone() }
+            well_known_digest: if defer_load { s.digest.clone() } else { well_known_skill_digest(s) }
+            install_name: s.install_name.clone(), source_url: s.source_url.clone()
+            pack_pointer: if pack { pack_skill_pointer(s) } else { .None }
+            well_known_file_paths: if defer_load { f.paths.clone() } else { [] }
+            pending: if defer_load && s.version == "0.1.0" { .Some(f.entry.clone()) } else { .None }
+        })
+    }
+    fsrc_write_all(jobs) catch { e => {
+        cleanup_source(mut out)
+        fail e
+    } }
+    out
+}
+
+priv fn fsrc_download(req: SourceRequest, plan: FsrcPlan) -> FetchedSource needs { World } fails { Fault } {
+    let url = plan.parsed.url
+    let got = if plan.parsed.kind == "download" { download_notion_url(url)? } else { DownloadedSource {} }
+    if got.root_dir.is_empty() { got = download_source(url, DownloadLimits {})? }
+    let out = fsrc_new(req, plan.parsed)
+    out.source = if is_notion_pack_url(url) { "notion" } else { url.clone() }
+    out.temp_dir = got.temp_dir.clone()
+    out.root_dir = got.root_dir.clone()
+    out.via = "download"
+    out.source_type = "download"
+    fsrc_fill(mut out, plan)?
+    out
+}
+
+priv fn fsrc_zip(url: str, git_ref: str, yes: bool) -> DownloadedSource needs { World } fails { Fault } {
+    let repo: Option<GitHubRepoInfo> = if is_github_https_clone_url(url) { parse_github_repo_url(url) } else { .None }
+    let .Some(r) = repo else { fail diag("GIT_CLONE_FAILED", "Failed to clone $url: git is not installed or not on PATH") }
+    if !yes {
+        fail diag("GIT_CLONE_FAILED", "Failed to clone $url: git is not installed. Re-run with --yes to download a public ZIP archive of the repository instead (default branch or the given ref only; private repositories are not supported).")
+    }
+    errln("Git is not installed; downloading a public ZIP archive of the repository instead.")
+    let name = wkn_escape(non_empty(git_ref, "HEAD"), .Segment)
+    let limits = DownloadLimits { download_max_bytes: 209715200, extract_max_bytes: 524288000, extract_max_files: 50000 }
+    download_source("https://${r.host}/${r.owner}/${r.repo}/archive/$name.zip", limits) catch { e => fail diag("GIT_CLONE_FAILED", "Failed to clone $url: ${e.text()}") }
+}
+
+priv fn fsrc_tarball(url: str, git_ref: str) -> Option<DownloadedSource> needs { World } {
+    if !is_github_https_clone_url(url) { return .None }
+    let repo = parse_github_repo_url(url)?
+    if !std.text.eq_ignore_ascii_case(repo.host, "github.com") { return .None }
+    download_repo_tarball(repo.slug, git_ref, github_token())
+}
+
+priv fn fsrc_checkout(parsed: ParsedSource, yes: bool) -> DownloadedSource needs { World } fails { Fault } {
+    if !is_git_installed() { return fsrc_zip(parsed.url, parsed.git_ref, yes)? }
+    if fsrc_tarball(parsed.url, parsed.git_ref) is .Some(got) { return got }
+    let dir = clone_repo(parsed.url, parsed.git_ref)?
+    DownloadedSource { root_dir: dir.clone(), temp_dir: dir }
+}
+
+priv fn fsrc_real_within(real_root: str, target: str) -> bool needs { World } {
+    if eval_symlinks(target) is .Some(real) { is_within(real_root, real) } else { false }
+}
+
+priv fn fsrc_locked_skill(root: str, real_root: str, rel: str, include_internal: bool) -> Option<Skill> needs { World } {
+    if rel.is_empty() || !is_subpath_safe(root, rel) { return .None }
+    let md = join(root, rel)
+    if !fsrc_real_within(real_root, dir_name(md)) || !fsrc_real_within(real_root, md) { return .None }
+    parse_skill_md(md, include_internal) catch { Fault { .. } => .None }
+}
+
+priv fn fsrc_locked(root: str, rels: Vec<str>, include_internal: bool) -> Option<Vec<FetchedSkill>> needs { World } {
+    let real_root = eval_symlinks(root)?
+    let skills: Vec<Skill> = []
+    for rel in rels { skills.push(fsrc_locked_skill(root, real_root, rel, include_internal)?) }
+    if skills.is_empty() { .None } else { .Some(fsrc_with_paths(root, skills)) }
+}
+
+priv fn fsrc_repo(req: SourceRequest, plan: FsrcPlan) -> FetchedSource needs { World } fails { Fault } {
+    let parsed = plan.parsed
+    let owner_repo = owner_repo_of(parsed)
+    let out = fsrc_new(req, parsed)
+    if parsed.kind == "github" && !req.full_depth && !req.no_blob && ght_eligible(owner_repo) {
+        let scoped = SourceRequest { include_internal: plan.opts.include_internal, ..req.clone() }
+        if fetch_github_blob_skills(scoped, parsed, owner_repo)? is .Some(blob) {
+            if blob.via == "blob" { return blob }
+            out.blob_fallback = blob.blob_fallback.clone()
+        }
+        if req.warn_blob_fallback && !out.blob_fallback.is_empty() { warn_rate_limit_fallback(out.blob_fallback) }
+    }
+    let got = fsrc_checkout(parsed, req.yes)?
+    out.temp_dir = got.temp_dir.clone()
+    out.root_dir = got.root_dir.clone()
+    out.via = "clone"
+    out.commit = head_commit(out.root_dir)
+    if parsed.subpath.is_empty() && fsrc_locked(out.root_dir, req.locked_skill_paths, plan.opts.include_internal) is .Some(locked) {
+        out.skills = locked
+        return out
+    }
+    fsrc_fill(mut out, plan)?
+    out
+}
+
+pub fn fetch_source(req: SourceRequest) -> FetchedSource needs { World } fails { Fault } {
+    let parsed = if req.parsed is .Some(p) { p.clone() } else { parse_source(req.source, req.github_host, req.cwd)? }
+    let input = non_empty(req.source, parsed.url)
+    if is_notion_source(input) { return fsrc_notion_packs(req, parsed)? }
+    let page = parse_notion_skill_url(input)
+    if !page.is_empty() { return fsrc_notion_page(req, parsed, page)? }
+    let requested = fsrc_requested(req, parsed)
+    let include_internal = req.include_internal || (!requested.is_empty() && !requested.contains("*"))
+    let opts = DiscoverOptions { include_internal, full_depth: req.full_depth, include_duplicate_names: req.include_duplicate_names }
+    let plan = FsrcPlan { parsed: parsed.clone(), requested, opts, retry: !req.full_depth && !req.no_full_depth_retry }
+    if parsed.kind == "local" { return fsrc_local(req, plan)? }
+    if parsed.kind == "well-known" {
+        let found = wkn_discover(parsed.url, include_internal, !req.defer_well_known_load)?
+        if !found.is_empty() { return fsrc_well_known(req, parsed, found)? }
+    }
+    if parsed.kind == "well-known" || parsed.kind == "download" { return fsrc_download(req, plan)? }
+    fsrc_repo(req, plan)?
+}

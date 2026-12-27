@@ -1,3 +1,92 @@
 namespace skl
 
-pub fn parse_skills_field(entries: Vec<std.json.Value>, declarer: str) -> ParsedSkillsField needs { World } { ParsedSkillsField {} }
+priv struct SfEntry { source: str, skills: Vec<str> = [], git_ref: Option<str> = .None }
+
+priv fn sf_member(raw: std.json.Value, key: str) -> std.json.Value {
+    if raw.get_view(key) is .Some(v) { v.to_owned() } else { .Null }
+}
+
+priv fn sf_entry(raw: std.json.Value) -> Option<SfEntry> {
+    if raw.as_str() is .Some(source) { return .Some(SfEntry { source }) }
+    if !raw.is_object() { return .None }
+    let .Some(source) = sf_member(raw, "source").as_str() else { return .None }
+    let list = sf_member(raw, "skills")
+    let skills = json_strs(list)
+    if !list.is_null() && (!list.is_array() || skills.len() != list.len()) { return .None }
+    let given = sf_member(raw, "ref")
+    if !given.is_null() && !given.is_str() { return .None }
+    .Some(SfEntry { source, skills, git_ref: given.as_str() })
+}
+
+priv fn sf_number(text: str) -> str {
+    let n = std.num.parse_f64(text) catch { std.Malformed { .. } => return text.clone() }
+    let short = ""
+    std.text.push_f64_shortest(mut short, n)
+    let sign = if short.starts_with("-") { "-" } else { "" }
+    let (mantissa, exponent) = cut(strip_prefix(short, "-"), "e") ?? (strip_prefix(short, "-"), "0")
+    let (whole, part) = cut(mantissa, ".") ?? (mantissa.clone(), "")
+    let shift = std.text.parse_i64(exponent) catch { std.Malformed { .. } => 0, std.Overflow => 0 }
+    let digits = trim_start_byte("$whole$part", '0')
+    let point = whole.len().to_i64() + shift - ("$whole$part".len() - digits.len()).to_i64()
+    digits = trim_end_byte(digits, '0')
+    if digits.is_empty() { return "${sign}0" }
+    if point < -5 || point > 21 {
+        let tail = if digits.len() > 1 { ".${digits[1..digits.len()]}" } else { "" }
+        return "$sign${digits[0..1]}${tail}e${if point > 0 { "+" } else { "" }}${point - 1}"
+    }
+    if point <= 0 { return "${sign}0.${"0".repeat((0 - point).to_u64())}$digits" }
+    let at = point.to_u64()
+    if at >= digits.len() { return "$sign$digits${"0".repeat(at - digits.len())}" }
+    "$sign${digits[0..at]}.${digits[at..digits.len()]}"
+}
+
+priv fn sf_go_value(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Number { value } => .Number { value: std.json.Number { text: sf_number(value.text) } }
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(sf_go_value(items[i])) }
+            jlist(out)
+        }
+        .Object { keys, .. } => {
+            let names: Vec<str> = []
+            for i in 0..keys.len() { if !names.contains(keys[i]) { names.push(keys[i].clone()) } }
+            names.sort()
+            let out = JsonObj {}
+            for name in names { out.set(name, sf_go_value(sf_member(v, name))) }
+            out.value()
+        }
+        _ => v.clone()
+    }
+}
+
+priv fn sf_remote(e: SfEntry, declarer: str) -> RemoteSkillsRequest needs { World } fails { Fault } {
+    let parsed = parse_source(e.source, "", "") catch { Fault { .. } => ParsedSource {} }
+    if parsed.kind != "github" && parsed.kind != "gitlab" && parsed.kind != "git" { fail err_package_skills_not_git_source(declarer, e.source) }
+    if e.git_ref is .Some(git_ref) {
+        if !parsed.git_ref.is_empty() { fail err_package_skills_duplicate_ref(declarer, e.source) }
+        parsed.git_ref = git_ref.clone()
+    }
+    let skills = e.skills.clone()
+    if !parsed.skill_filter.is_empty() { skills.push(parsed.skill_filter.clone()) }
+    RemoteSkillsRequest { parsed, skills }
+}
+
+pub fn parse_skills_field(entries: Vec<std.json.Value>, declarer: str) -> ParsedSkillsField needs { World } {
+    let out = ParsedSkillsField {}
+    for raw in entries {
+        let .Some(e) = sf_entry(raw) else {
+            out.errors.push(err_package_skills_invalid_entry(declarer, json_compact(sf_go_value(raw), .Go)))
+            continue
+        }
+        if !e.source.starts_with("npm:") {
+            match try sf_remote(e, declarer) {
+                .Ok(request) => out.remote.push(request)
+                .Err(f) => out.errors.push(f)
+            }
+        }
+        else if e.git_ref.is_some() { out.errors.push(err_package_skills_ref_not_allowed(declarer, e.source)) }
+        else { out.npm.push(NpmSkillsRequest { package: strip_prefix(e.source, "npm:"), skills: e.skills.clone() }) }
+    }
+    out
+}

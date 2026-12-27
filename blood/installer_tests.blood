@@ -1,0 +1,313 @@
+namespace skl
+
+priv fn int_skill(root: str, name: str) -> Skill needs { std.sys.Fs } fails { Fault } {
+    let dir = join3(root, "src", name)
+    mkdir_all(dir)?
+    write_text_file(join(dir, "SKILL.md"), "---\nname: $name\ndescription: d\n---\n# $name\n")?
+    Skill { name: name.clone(), path: dir }
+}
+
+priv fn int_batch(root: str, global: bool) -> InstallBatch needs { World } {
+    let base = if global { home_dir() } else { join(root, "work") }
+    new_install_batch(global, join(root, "work"), join(base, ".agents/skills"), Map.new())
+}
+
+priv fn int_run(root: str, name: str, agent: str, opts: InstallOptions) -> InstallResult needs { World } fails { Fault } {
+    let batch = int_batch(root, opts.global)
+    install_skill_with_batch(int_skill(root, name)?, agent, opts, mut batch)
+}
+
+test "a global copy goes to the agent dir and a global link points at the canonical dir" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("inst")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]), std.sys.Stdio.Capture } {
+            let gemini = join(root, "home/.gemini/config/skills/agy")
+            let canonical = join(root, "home/.agents/skills/agy")
+            let copied = int_run(root, "agy", "antigravity", InstallOptions { global: true, mode: .Copy })?
+            assert copied.success && copied.path == gemini && copied.canonical_path.is_empty()
+            assert is_dir(gemini) && !is_symlink(gemini) && !link_exists(canonical)
+            remove_all(gemini)?
+            let linked = int_run(root, "agy", "antigravity", InstallOptions { global: true, mode: .Symlink })?
+            assert linked.success && linked.path == gemini && linked.canonical_path == canonical
+            assert read_symlink(gemini) == .Some("../../../.agents/skills/agy")
+        }
+        remove_all(root)?
+    }
+}
+
+test "a global reader of the canonical dir gets no extra link" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("inst")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]), std.sys.Stdio.Capture } {
+            let r = int_run(root, "cur", "cursor", InstallOptions { global: true })?
+            let canonical = join(root, "home/.agents/skills/cur")
+            assert r.success && r.mode == .Symlink && r.path == canonical && r.canonical_path == canonical
+            assert !link_exists(join(root, "home/.cursor"))
+        }
+        remove_all(root)?
+    }
+}
+
+test "missing project roots are skipped unless they are requested" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("inst")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]), std.sys.Stdio.Capture } {
+            let work = join(root, "work")
+            let skipped = int_run(root, "proj", "windsurf", InstallOptions {})?
+            assert skipped.success && skipped.skipped && skipped.skip_reason == "missing-agent-project-directory"
+            assert skipped.path == join(work, ".agents/skills/proj") && !link_exists(join(work, ".windsurf"))
+            let copy = int_run(root, "proj", "augment", InstallOptions { mode: .Copy })?
+            assert copy.skipped && copy.path == join(work, ".augment/skills/proj") && !link_exists(join(work, ".augment"))
+            let made = int_run(root, "proj", "windsurf", InstallOptions { create_missing_agent_root: true })?
+            assert made.success && !made.skipped && is_symlink(join(work, ".windsurf/skills/proj"))
+            let claude = int_run(root, "proj", "claude-code", InstallOptions {})?
+            assert claude.success && !claude.skipped
+            assert read_symlink(join(work, ".claude/skills/proj")) == .Some("../../.agents/skills/proj")
+        }
+        remove_all(root)?
+    }
+}
+
+test "eve is installed once its root was created in the same batch" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("inst")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]), std.sys.Stdio.Capture } {
+            let skill = int_skill(root, "multi")?
+            let batch = int_batch(root, false)
+            let copy = InstallOptions { mode: .Copy }
+            assert install_skill_with_batch(skill, "eve", copy, mut batch).skipped
+            let made = install_skill_with_batch(skill, "eve", InstallOptions {}, mut batch)
+            assert made.success && !made.skipped && made.path == join(root, "work/agent/skills/multi") && made.canonical_path == made.path
+            assert !install_skill_with_batch(skill, "eve", copy, mut batch).skipped
+            let sub = install_skill_with_batch(skill, "eve", InstallOptions { eve_subagent: "Research" }, mut batch)
+            assert sub.success && sub.path == join(root, "work/agent/subagents/research/skills/multi")
+        }
+        remove_all(root)?
+    }
+}
+
+test "an agent dir that aliases the canonical dir keeps the canonical copy" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("inst")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]), std.sys.Stdio.Capture } {
+            let work = join(root, "work")
+            for d in [".agents/skills", ".claude"] { mkdir_all(join(work, d))? }
+            make_symlink("../.agents/skills", join(work, ".claude/skills"))?
+            assert int_run(root, "parent", "claude-code", InstallOptions {})?.success
+            let canonical = join(work, ".agents/skills/parent")
+            assert path_exists(join(canonical, "SKILL.md")) && !is_symlink(canonical)
+        }
+        remove_all(root)?
+    }
+}
+
+test "links stay right when the agent dir itself is a link elsewhere" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("inst")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]), std.sys.Stdio.Capture } {
+            let work = join(root, "work")
+            let real = join(root, "dotfiles/config/claude/skills")
+            mkdir_all(real)?
+            mkdir_all(join(work, ".claude"))?
+            make_symlink(real, join(work, ".claude/skills"))?
+            let link = join(work, ".claude/skills/deep")
+            let canonical = join(work, ".agents/skills/deep")
+            make_symlink("../../.agents/skills/deep", link)?
+            let r = int_run(root, "deep", "claude-code", InstallOptions {})?
+            assert r.success && !r.symlink_failed
+            assert read_symlink(link) == .Some("../../../../work/.agents/skills/deep") && in_real(link) == .Some(canonical.clone())
+            remove_path(link)?
+            make_symlink(canonical, link)?
+            assert int_run(root, "deep", "claude-code", InstallOptions {})?.success
+            assert read_symlink(link) == .Some(canonical)
+        }
+        remove_all(root)?
+    }
+}
+
+test "a source reached through an aliased skills dir survives" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("inst")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]), std.sys.Stdio.Capture } {
+            let work = join(root, "work")
+            let real = join(root, "dotfiles")
+            let source = join(real, "mine")
+            mkdir_all(source)?
+            write_text_file(join(source, "SKILL.md"), "keep me")?
+            for d in [".agents", ".claude"] {
+                mkdir_all(join(work, d))?
+                make_symlink(real, join3(work, d, "skills"))?
+            }
+            for mode in [InstallMode.Symlink, InstallMode.Copy, InstallMode.Link] {
+                let batch = int_batch(root, false)
+                assert install_skill_with_batch(Skill { name: "mine", path: source.clone() }, "claude-code", InstallOptions { mode }, mut batch).success
+                assert read_text(join(source, "SKILL.md"))? == "keep me"
+            }
+        }
+        remove_all(root)?
+    }
+}
+
+test "a source that overlaps the target is left alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("inst")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]), std.sys.Stdio.Capture } {
+            let source = join(root, "work/.claude/skills/own")
+            mkdir_all(source)?
+            write_text_file(join(source, "SKILL.md"), "x")?
+            let batch = int_batch(root, false)
+            let r = install_skill_with_batch(Skill { name: "own", path: source.clone() }, "claude-code", InstallOptions { mode: .Copy }, mut batch)
+            assert r.success && r.skipped && r.skip_reason.is_empty() && r.path == source
+            assert paths_overlap(source, join(source, "docs")) && paths_overlap(join(source, "docs"), source)
+            make_symlink("work/.claude", join(root, "alias"))?
+            assert paths_overlap(join(root, "alias/skills/own"), source)
+            assert !paths_overlap(join(root, "alias/skills/other"), source)
+        }
+        remove_all(root)?
+    }
+}
+
+test "link mode links the canonical dir to the source and the agent to the canonical dir" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("inst")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]), std.sys.Stdio.Capture } {
+            let r = int_run(root, "live", "claude-code", InstallOptions { mode: .Link })?
+            assert r.success && r.mode == .Link
+            assert in_real(join(root, "work/.agents/skills/live")) == .Some(join(root, "src/live"))
+            assert read_symlink(join(root, "work/.claude/skills/live")) == .Some("../../.agents/skills/live")
+        }
+        remove_all(root)?
+    }
+}
+
+test "a category dir stops the install before anything is written" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("inst")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]), std.sys.Stdio.Capture } {
+            let nested = join(root, "work/.claude/skills/tools/one")
+            mkdir_all(nested)?
+            write_text_file(join(nested, "SKILL.md"), "x")?
+            let r = int_run(root, "tools", "claude-code", InstallOptions {})?
+            assert !r.success && r.error == err_category_dir_conflict(dir_name(nested), ["one"]).text()
+            assert !link_exists(join(root, "work/.agents")) && path_exists(join(nested, "SKILL.md"))
+        }
+        remove_all(root)?
+    }
+}
+
+test "unsupported agents and unusable paths are reported" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("inst")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]), std.sys.Stdio.Capture } {
+            assert int_run(root, "a", "nope", InstallOptions {})?.error == "unknown agent type: nope"
+            let r = int_run(root, "a", "promptscript", InstallOptions { global: true })?
+            assert !r.success && r.error == "PromptScript does not support global skill installation"
+            write_text_file(join(root, "work/.claude"), "file")?
+            let blocked = int_run(root, "a", "claude-code", InstallOptions { mode: .Copy })?
+            assert !blocked.success && blocked.error == "mkdir $root/work/.claude: not a directory"
+        }
+        remove_all(root)?
+    }
+}
+
+test "verbose symlink installs announce the fallback copy" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("inst")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]), std.sys.Stdio.Capture } {
+            mkdir_all(join(root, "work/.claude"))?
+            write_text_file(join(root, "work/.claude/skills"), "file")?
+            let r = int_run(root, "v", "claude-code", InstallOptions { verbose: true })?
+            assert !r.success
+            assert std.sys.Stdio.Capture.stdout_text()?.ends_with("⚠️  Symlink failed, falling back to copy: $root/work/.claude/skills/v\n")
+        }
+        remove_all(root)?
+    }
+}
+
+test "base dirs follow the scope, the agent and the subagent" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("inst")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]), std.sys.Stdio.Capture } {
+            let work = join(root, "work")
+            let home = join(root, "home")
+            for c in [
+                ("antigravity", false, "$work/.agents/skills")
+                ("antigravity", true, "$home/.gemini/config/skills")
+                ("cursor", true, "$home/.agents/skills")
+                ("claude-code", false, "$work/.claude/skills")
+                ("claude-code", true, "$home/.claude/skills")
+                ("universal", true, "$home/.agents/skills")
+                ("nope", false, "")
+            ] {
+                let canonical = if c.1 { "$home/.agents/skills" } else { "$work/.agents/skills" }
+                assert agent_base_dir_with_canonical(c.0, c.1, work, "", canonical) == c.2
+            }
+            assert agent_base_dir("eve", false, work, "research") == "$work/agent/subagents/research/skills"
+            assert install_path("My Skill", "claude-code", false, work) == "$work/.claude/skills/my-skill"
+            mkdir_all(join(work, ".claude/skills/here"))?
+            assert is_skill_installed("here", "claude-code", false, work, "") && !is_skill_installed("nope", "claude-code", false, work, "")
+            assert !is_skill_installed("here", "promptscript", true, work, "") && !is_skill_installed("here", "nope", false, work, "")
+        }
+        remove_all(root)?
+    }
+}
+
+test "renaming leaves links and missing files alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("inst")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]), std.sys.Stdio.Capture } {
+            write_text_file(join(root, "real.md"), "---\nname: a\n---\n")?
+            make_symlink("real.md", join(root, "link.md"))?
+            set_installed_skill_name(join(root, "link.md"), "b")?
+            set_installed_skill_name(join(root, "none"), "b")?
+            assert read_text(join(root, "real.md"))? == "---\nname: a\n---\n"
+        }
+        remove_all(root)?
+    }
+}
+
+test "project roots are probed once for agents that need them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("inst")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]), std.sys.Stdio.Capture } {
+            mkdir_all(join(root, "work/.windsurf"))?
+            let targets = build_install_targets(["windsurf", "augment", "codex", "claude-code", "nope"], [])
+            let roots = probe_project_agent_roots(targets, false, join(root, "work"))
+            assert roots.len() == 2 && roots.get_cloned(".windsurf") == .Some(true) && roots.get_cloned(".augment") == .Some(false)
+            assert probe_project_agent_roots(targets, true, join(root, "work")).is_empty()
+        }
+        remove_all(root)?
+    }
+}
+
+test "agents without a global dir are dropped with a notice" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("inst")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]), std.sys.Stdio.Capture } {
+            let targets: Vec<str> = ["claude-code", "promptscript", "eve", "cursor"]
+            assert skip_agents_without_global_dir(targets, true, false, .Stderr) == ["claude-code", "cursor"]
+            assert std.sys.Stdio.Capture.stderr_text()? == "Skipping PromptScript, Eve: no global skills directory\n"
+            assert skip_agents_without_global_dir(targets, true, true, .Null) == targets
+            assert skip_agents_without_global_dir(targets, false, false, .Null) == targets
+            assert skip_agents_without_global_dir(["promptscript"], true, false, .Null) == ["promptscript"]
+        }
+        remove_all(root)?
+    }
+}
+
+test "install mode and targets follow the distinct skills dirs" {
+    assert default_install_mode(build_install_targets(["antigravity"], [])) == .Copy
+    assert default_install_mode(build_install_targets(["antigravity", "codex"], [])) == .Copy
+    assert default_install_mode(build_install_targets(["antigravity", "claude-code"], [])) == .Symlink
+    assert default_install_mode(build_install_targets(["eve"], ["root", "research"])) == .Copy
+    let targets = build_install_targets(["eve", "codex"], ["root", "research"])
+    assert targets.len() == 3 && targets[0].eve_subagent == "" && targets[1].eve_subagent == "research" && targets[2].agent == "codex"
+    assert split_agents_by_type(["antigravity", "cursor", "claude-code"], true) == (["cursor"], ["antigravity", "claude-code"])
+    assert split_agents_by_type(["antigravity", "cursor", "claude-code"], false) == (["antigravity", "cursor"], ["claude-code"])
+}
+
+test "safe paths stay inside the base" {
+    assert is_path_safe("/a/b", "/a/b/c") && is_path_safe("/a/b", "/a/b")
+    assert !is_path_safe("/a/b", "/a/bc") && !is_path_safe("/a/b", "/a/b/../c")
+    assert agent_root_segment(".claude/skills") == ".claude" && agent_root_segment("skills") == "skills"
+}

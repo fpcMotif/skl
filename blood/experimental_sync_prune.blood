@@ -1,0 +1,152 @@
+namespace skl
+
+priv struct SyPlaces {
+    canonical: str = ""
+    bases: Vec<str> = []
+}
+
+priv struct SyItem {
+    name: str = ""
+    package: str = ""
+    agent: str = ""
+    reason: str = ""
+}
+
+priv fn sy_places(agents: Vec<str>, canonical: str, cwd: str) -> SyPlaces needs { World } {
+    let bases = [canonical.clone()].to_vec()
+    for a in agents {
+        let base = agent_base_dir_with_canonical(a, false, cwd, "", canonical)
+        if !bases.contains(base) { bases.push(base) }
+    }
+    SyPlaces { canonical: canonical.clone(), bases }
+}
+
+priv fn sy_shipped(e: LocalLockEntry) -> bool { e.source_type == "node_modules" || e.source_type == "npm" }
+
+priv fn sy_owned(e: LocalLockEntry) -> bool { sy_shipped(e) || !e.via.is_empty() }
+
+priv fn sy_under_modules(p: str) -> bool { p.split("/").contains("node_modules") }
+
+priv fn sy_link_target(p: str) -> str needs { std.sys.Fs } {
+    let link = read_symlink(p) ?? ""
+    if is_abs(link) { link } else { join(dir_name(p), link) }
+}
+
+priv fn sy_foreign(dest: str, kind: std.sys.FileKind, canonical_dir: str, owned: bool, cwd: str) -> str needs { World } {
+    if kind is .Symlink {
+        let target = clean(sy_link_target(dest))
+        if sy_under_modules(target) || target == clean(canonical_dir) { return "" }
+        return "${shorten_path(dest, cwd)} is a symlink to ${shorten_path(target, cwd)}"
+    }
+    if owned { "" } else { "${shorten_path(dest, cwd)} already exists and was not installed by sync" }
+}
+
+priv fn sy_lock_key(lock: LocalLockFile, name: str) -> Option<str> {
+    if lock.skills.contains(name) { return .Some(name.clone()) }
+    let wanted = sanitize_name(name)
+    for k in sy_lock_names(lock) { if sanitize_name(k) == wanted { return .Some(k.clone()) } }
+    .None
+}
+
+priv fn sy_blocked(name: str, places: SyPlaces, lock: LocalLockFile, cwd: str, force: bool) -> str needs { World } {
+    let owned = false
+    if sy_lock_key(lock, name) is .Some(key) {
+        if lock.skills.get_view(key) is .Some(e) {
+            if !sy_owned(e) { return "installed with `skl add` from ${e.source}" }
+            owned = true
+        }
+    }
+    if force { return "" }
+    let leaf = sanitize_name(name)
+    let canonical_dir = join(places.canonical, leaf)
+    for base in places.bases {
+        let dest = join(base, leaf)
+        let .Some(st) = link_stat(dest) else { continue }
+        let reason = sy_foreign(dest, st.kind, canonical_dir, owned, cwd)
+        if !reason.is_empty() { return reason }
+    }
+    ""
+}
+
+priv fn sy_keeps_remote(name: str, e: LocalLockEntry, remote: Vec<FieldRemote>, o: SyncOptions) -> bool {
+    if o.no_remote { return true }
+    for r in remote { if sy_requests(r, name, e) && sy_remote_allows(r, name, o) { return true } }
+    false
+}
+
+priv fn sy_linked_names(canonical: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    for e in list_dir(canonical) {
+        if e.kind is .Symlink { if sy_under_modules(sy_link_target(join(canonical, e.name))) { names.push(e.name.clone()) } }
+    }
+    names
+}
+
+priv fn sy_stale(canonical: str, keep: Vec<str>, remote: Vec<FieldRemote>, o: SyncOptions, lock: LocalLockFile) -> (Vec<str>, Map<str, str>) needs { std.sys.Fs } {
+    let owned: Map<str, str> = Map.new()
+    let settled = keep.clone()
+    for k in sy_lock_names(lock) {
+        let .Some(e) = lock.skills.get_view(k) else { continue }
+        if sy_owned(e) && (sy_shipped(e) || !sy_keeps_remote(k, e, remote, o)) { let _ = owned.put(sanitize_name(k), k.clone()) } else { settled.push(sanitize_name(k)) }
+    }
+    let stale = owned.keys()
+    stale.append_move(sy_linked_names(canonical))
+    stale.retain { name => !settled.contains(name) }
+    stale.sort()
+    stale.dedup()
+    (stale, owned)
+}
+
+priv fn sy_remove_from(dir: str, leaf: str, canonical_dir: str, owned: bool, cwd: str) needs { World } {
+    let dest = join(dir, leaf)
+    let .Some(st) = link_stat(dest) else { return }
+    if sy_foreign(dest, st.kind, canonical_dir, owned, cwd).is_empty() { let _ = try remove_skill_dir(dir, leaf) }
+}
+
+priv fn sy_prune(stale: Vec<str>, owned: Map<str, str>, canonical: str, cwd: str, mut lock: LocalLockFile) needs { World } fails { Fault } {
+    if stale.is_empty() { return }
+    let places = sy_places(sorted_agent_keys(), canonical, cwd)
+    let keys: Vec<str> = []
+    for name in stale {
+        let key = owned.get_cloned(name)
+        let canonical_dir = join(canonical, name)
+        sy_remove_from(canonical, name, canonical_dir, key.is_some(), cwd)
+        for base in places.bases { sy_remove_from(base, sanitize_name(name), canonical_dir, key.is_some(), cwd) }
+        if key is .Some(k) {
+            let _ = lock.skills.shift_remove(k)
+            keys.push(k)
+        }
+    }
+    if !keys.is_empty() { let _ = remove_skills_from_local_lock(keys, cwd)? }
+}
+
+priv fn sy_settle_name(name: str, all: Vec<SySkill>, mut install: Vec<SySkill>, mut skipped: Vec<SyItem>) {
+    let nearest = all[0].depth
+    for s in all { if s.depth < nearest { nearest = s.depth } }
+    let close = all.filter { s => s.depth == nearest }
+    for s in all { if s.depth != nearest { skipped.push(sy_skip(s, "${close[0].package} is closer to the project")) } }
+    if close.len() == 1 {
+        install.push(close[0].clone())
+        return
+    }
+    let packages = std.text.join(close.map { s => s.package.clone() }, ", ")
+    for s in close { skipped.push(sy_skip(s, "shipped by $packages; drop this one with --exclude ${s.package}#$name")) }
+}
+
+priv fn sy_resolve_conflicts(skills: Vec<SySkill>, places: SyPlaces, lock: LocalLockFile, cwd: str, force: bool) -> (Vec<SySkill>, Vec<SyItem>) needs { World } {
+    let by_name: Map<str, Vec<SySkill>> = Map.new()
+    for s in skills { by_name.push_entry(sanitize_name(s.skill.name), s.clone()) }
+    let install: Vec<SySkill> = []
+    let skipped: Vec<SyItem> = []
+    for name in by_name.keys() {
+        let close: Vec<SySkill> = []
+        if by_name.get_view(name) is .Some(all) { sy_settle_name(name, all, mut close, mut skipped) }
+        for s in close {
+            let reason = sy_blocked(name, places, lock, cwd, force)
+            if reason.is_empty() { install.push(s.clone()) } else { skipped.push(sy_skip(s, reason)) }
+        }
+    }
+    (install, skipped)
+}
+
+priv fn sy_skip(s: SySkill, reason: str) -> SyItem { SyItem { name: s.skill.name.clone(), package: s.package.clone(), reason: reason.clone() } }

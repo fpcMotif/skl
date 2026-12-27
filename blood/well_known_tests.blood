@@ -1,0 +1,236 @@
+namespace skl
+
+priv const RT_V2_DIR: str = "https://h.test/.well-known/agent-skills"
+
+priv const RT_V1_DIR: str = "https://h.test/.well-known/skills"
+
+priv fn rt_v2_index(entries: Vec<str>) -> HttpResp {
+    page(200, "{\"$$schema\":\"https://schemas.agentskills.io/discovery/0.2.0/schema.json\",\"skills\":[${std.text.join(entries, ",")}]}")
+}
+
+priv fn rt_v1_index(entries: Vec<str>) -> HttpResp { page(200, "{\"skills\":[${std.text.join(entries, ",")}]}") }
+
+priv fn rt_v2_item(name: str, kind: str, url: str, digest: str) -> str {
+    "{\"name\":\"$name\",\"description\":\"D\",\"type\":\"$kind\",\"url\":\"$url\",\"digest\":\"$digest\",\"source\":{\"repo\":\"o/r\"}}"
+}
+
+priv fn rt_v1_item(name: str, files: Vec<str>) -> str { "{\"name\":\"$name\",\"description\":\"D\",\"files\":${json_compact(jstrs(files), .Js)}}" }
+
+priv fn rt_sha(text: str) -> str { wkn_digest(std.bytes.of_str(text)) }
+
+priv fn rt_file_text(s: WellKnownSkill, path: str) -> str {
+    for f in s.files { if f.path == path { return std.text.from_utf8_lossy(f.content) } }
+    "missing"
+}
+
+priv fn rt_discovered(url: str, internal: bool) -> str needs { World } {
+    match try wkn_discover(url, internal, true) {
+        .Err(e) => e.code.clone()
+        .Ok(found) => {
+            let names: Vec<str> = []
+            for f in found { names.push(f.skill.name.clone()) }
+            std.text.join(names, " ")
+        }
+    }
+}
+
+priv fn rt_octal(n: u64, width: u64) -> str {
+    let s = ""
+    let left = n
+    while s.len() < width {
+        s = "${left % 8}$s"
+        left = left / 8
+    }
+    s
+}
+
+priv fn rt_tar_entry(name: str, kind: str, body: str) -> Vec<u8> {
+    let head = "${name}${"\0".repeat(100 - name.len())}0000644\x000000000\x000000000\x00${rt_octal(body.len(), 11)}\x0000000000000\x00"
+    let tail = "$kind${"\0".repeat(100)}ustar\x0000${"\0".repeat(247)}"
+    let sum: u64 = 256
+    for b in std.bytes.of_str("$head$tail") { sum += b.to_u64() }
+    let pad = (512 - body.len() % 512) % 512
+    std.bytes.of_str("$head${rt_octal(sum, 6)}\x00 $tail$body${"\0".repeat(pad)}")
+}
+
+priv fn rt_tar_of(entries: Vec<(str, str, str)>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for e in entries { out.append_move(rt_tar_entry(e.0, e.1, e.2)) }
+    out.append_move(std.bytes.of_str("\0".repeat(1024)))
+    out
+}
+
+test "urls parse, print and resolve like net/url" {
+    let same: Vec<str> = ["https://h.com/a%2Fb/c?x=1#f", "https://u:p%40@h.com:80/", "https://[::1]:80/p", "https:///x", "https:/x", "//cdn.x/y", "a/b", "?q", "https://h.com?x", "mailto:a@b"]
+    for raw in same { assert (wkn_url(raw) ?? WknUrl {}).text() == raw }
+    for bad in ["https://h.com/%zz", "https://h.com:port/", "https://h ost/", "https://h[.com/", "http://a:b:80/", "1a:b", ":x", "https://h.com/\x7f"] { assert wkn_url(bad).is_none() }
+    let u = wkn_url("HTTPS://EX.com:8080/a b/é?q") ?? WknUrl {}
+    assert u.scheme == "https" && u.host == "EX.com:8080" && u.hostname() == "EX.com" && u.path == "/a b/é" && u.esc == "/a%20b/%C3%A9"
+    let base = wkn_url("https://h.com/x/y/index.json") ?? WknUrl {}
+    let cases: Vec<(str, str)> = [("foo/SKILL.md", "https://h.com/x/y/foo/SKILL.md"), ("../up.md", "https://h.com/x/up.md"), ("/abs", "https://h.com/abs"), ("//c.io/z?q", "https://c.io/z?q"), ("http://o.io/a/../b", "http://o.io/b"), ("a b.zip", "https://h.com/x/y/a%20b.zip")]
+    for c in cases { assert base.resolve(wkn_url(c.0) ?? WknUrl {}).text() == c.1 }
+    assert wkn_request_url("https://h.com/a#b") == .Some("https://h.com/a")
+    assert wkn_request_url("ftp://h.com/a").is_none() && wkn_request_url("https:///a").is_none()
+    assert wkn_escape(std.bytes.of_str("feat/a b"), .Segment) == "feat%2Fa%20b"
+}
+
+test "url helpers name sources and packs" {
+    assert well_known_source_identifier("https://www.example.com/docs") == "example.com"
+    assert well_known_source_identifier("https://sub.example.com") == "sub.example.com"
+    assert well_known_source_identifier("not a url") == "unknown"
+    for yes in ["https://skills.sh/p/my-pack", "https://www.skills.sh/p/x/y"] { assert is_skills_sh_pack_url(yes) }
+    for no in ["https://skills.sh/p/", "https://skills.sh/owner/repo", "https://evil.com/p/x"] { assert !is_skills_sh_pack_url(no) }
+}
+
+test "digests sort files by utf-16 units" {
+    assert well_known_skill_digest(WellKnownSkill { digest: "sha256:abc", files: [SkillFile { path: "SKILL.md" }] }) == "sha256:abc"
+    let s = WellKnownSkill { files: [SkillFile { path: "b.md", content: std.bytes.of_str("B") }, SkillFile { path: "SKILL.md", content: std.bytes.of_str("S") }, SkillFile { path: "a.md", content: std.bytes.of_str("A") }] }
+    assert well_known_skill_digest(s) == rt_sha("SKILL.md\x00S\x00a.md\x00A\x00b.md\x00B\x00")
+    let wide = WellKnownSkill { files: [SkillFile { path: "\u{ff5e}", content: std.bytes.of_str("1") }, SkillFile { path: "\u{1F600}", content: std.bytes.of_str("2") }] }
+    assert well_known_skill_digest(wide) == rt_sha("\u{1F600}\x002\x00\u{ff5e}\x001\x00")
+}
+
+priv fn rt_pointer_of(source: str) -> Option<PackPointer> {
+    pack_skill_pointer(WellKnownSkill { index_entry: json_parse("{\"source\":$source}") ?? .Null })
+}
+
+test "pack pointers are strict" {
+    let hash = "a1".repeat(32)
+    let .Some(p) = rt_pointer_of("{\"repo\":\"owner/repo.js\",\"skill\":\"My_Skill.v2\",\"treeHash\":\"$hash\"}") else { fail plain("no pointer") }
+    assert p.repo == "owner/repo.js" && p.skill == "My_Skill.v2" && p.tree_hash == hash
+    for bad in ["null", "\"owner/repo\"", "{\"repo\":\"owner/repo\",\"skill\":\"s\"}", "{\"repo\":1,\"skill\":\"s\",\"treeHash\":\"$hash\"}", "{\"repo\":\"owner/repo\",\"skill\":\"s\",\"treeHash\":\"${hash[1..]}\"}", "{\"repo\":\"owner/repo\",\"skill\":\"s\",\"treeHash\":\"${std.text.upper(hash)}\"}"] { assert rt_pointer_of(bad).is_none() }
+    for bad in [("owner/../repo", "s"), ("owner/repo/extra", "s"), ("-owner/repo", "s"), ("owner/repo", "../s"), ("owner/repo", "a..b"), ("owner/repo", "s/x"), ("owner/repo", "")] {
+        assert rt_pointer_of("{\"repo\":\"${bad.0}\",\"skill\":\"${bad.1}\",\"treeHash\":\"$hash\"}").is_none()
+    }
+    assert pack_skill_pointer(WellKnownSkill {}).is_none()
+}
+
+test "tar archives keep safe files only" {
+    let .Some(files) = wkn_untar(rt_tar_of([("dir/", "5", ""), ("SKILL.md", "0", "one"), ("a//b.md", "0", "b"), ("SKILL.md", "0", "two")])) else { fail plain("no files") }
+    assert files.len() == 2 && rt_file_text(WellKnownSkill { files }, "SKILL.md") == "two"
+    let long = "d/".repeat(60)
+    let .Some(named) = wkn_untar(rt_tar_of([("././@LongLink", "L", "${long}x.md\x00"), ("short", "0", "deep")])) else { fail plain("no long name") }
+    assert named[0].path == "${long}x.md"
+    let .Some(pax) = wkn_untar(rt_tar_of([("PaxHeader", "x", "13 path=p.md\n"), ("short", "0", "p")])) else { fail plain("no pax name") }
+    assert pax[0].path == "p.md"
+    for bad in [("../x", "0"), ("./x", "0"), ("/abs", "0"), ("C:/x", "0"), ("l", "2"), ("l", "1")] { assert wkn_untar(rt_tar_of([(bad.0.clone(), bad.1.clone(), "")])).is_none() }
+    let broken = rt_tar_of([("SKILL.md", "0", "one")])
+    broken[0] = 'X'
+    assert wkn_untar(broken).is_none()
+    let many: Vec<(str, str, str)> = []
+    for _ in 0..1001 { many.push(("SKILL.md", "0", "")) }
+    assert wkn_untar(rt_tar_of(many)).is_none()
+}
+
+test "v2 indexes load files and archives and win over v1" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("wkv2")
+        let md = rt_skill_page("foo", "")
+        let packed: Vec<u8> = []
+        std.compress.gzip.compress_into(rt_tar_of([("SKILL.md", "0", rt_skill_page("tarred", "")), ("refs/guide.md", "0", "guide")]), mut packed)
+        let index = rt_v2_index([rt_v2_item("foo", "skill-md", "foo/SKILL.md", rt_sha(md)), rt_v2_item("tarred", "archive", "/t.tar.gz", wkn_digest(packed)), rt_v2_item("Bad_Name", "archive", "x.zip", rt_sha(md)), rt_v2_item("nodigest", "archive", "x.zip", "")])
+        let routes: Vec<(str, HttpResp)> = [("$RT_V2_DIR/index.json", index), ("$RT_V2_DIR/foo/SKILL.md", page(200, md)), ("https://h.test/t.tar.gz", HttpResp { status: 200, body: packed }), ("$RT_V1_DIR/index.json", rt_v1_index([rt_v1_item("old", ["SKILL.md"])])), ("$RT_V1_DIR/old/SKILL.md", page(200, rt_skill_page("old", "")))]
+        provide { App.Live(rt_remote_boot(root, [])), Http.Fake(routes) } {
+            if rt_remote_ready() {
+                let found = wkn_discover("https://h.test", false, true)?
+                assert found.len() == 2 && found[0].skill.name == "foo" && found[1].skill.name == "tarred"
+                let s = found[0].skill
+                assert s.version == "0.2.0" && s.digest == rt_sha(md) && s.install_name == "foo" && s.source_url == "$RT_V2_DIR/foo/SKILL.md" && rt_file_text(s, "SKILL.md") == md
+                assert s.index_entry.get_view("source").is_some() && well_known_skill_digest(s) == s.digest
+                assert rt_file_text(found[1].skill, "refs/guide.md") == "guide"
+            }
+        }
+        remove_all(root)?
+    }
+}
+
+test "a digest mismatch stops without a v1 fallback" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("wkbad")
+        let md = rt_skill_page("foo", "")
+        let routes: Vec<(str, HttpResp)> = [("$RT_V2_DIR/index.json", rt_v2_index([rt_v2_item("foo", "skill-md", "foo/SKILL.md", rt_sha("tampered"))])), ("$RT_V2_DIR/foo/SKILL.md", page(200, md)), ("$RT_V1_DIR/index.json", rt_v1_index([rt_v1_item("foo", ["SKILL.md"])])), ("$RT_V1_DIR/foo/SKILL.md", page(200, md))]
+        provide { App.Live(rt_remote_boot(root, [])), Http.Fake(routes) } {
+            let got = try wkn_discover("https://h.test", false, true)
+            let .Err(e) = got else { fail plain("no mismatch") }
+            assert e.text().contains("'foo'") && e.text().contains(rt_sha(md))
+        }
+        remove_all(root)?
+    }
+}
+
+test "v1 indexes load every listed file or fail" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("wkv1")
+        let md = rt_skill_page("foo", "")
+        let routes: Vec<(str, HttpResp)> = [("$RT_V1_DIR/index.json", rt_v1_index([rt_v1_item("foo", ["SKILL.md", "refs/ref.md"])])), ("$RT_V1_DIR/foo/SKILL.md", page(200, md)), ("$RT_V1_DIR/foo/refs/ref.md", page(200, "ref"))]
+        provide { App.Live(rt_remote_boot(root, [])), Http.Fake(routes.clone()) } {
+            if rt_remote_ready() {
+                let found = wkn_discover("https://h.test/", false, true)?
+                let s = found[0].skill
+                assert found.len() == 1 && s.version == "0.1.0" && s.digest == "" && s.files.len() == 2 && rt_file_text(s, "refs/ref.md") == "ref" && s.source_url == "$RT_V1_DIR/foo/SKILL.md"
+                let late = wkn_discover("https://h.test/", false, false)?
+                assert late[0].skill.files.len() == 1 && std.text.join(late[0].paths, " ") == "SKILL.md refs/ref.md"
+                assert fetch_well_known_entry(found[0].entry)?.files.len() == 2
+            }
+        }
+        routes[0].1 = rt_v1_index([rt_v1_item("foo", ["SKILL.md", "refs/ref.md", "gone.md"])])
+        provide { App.Live(rt_remote_boot(root, [])), Http.Fake(routes) } {
+            if rt_remote_ready() {
+                let got = try wkn_discover("https://h.test/", false, true)
+                assert got is .Err(_)
+                assert wkn_discover("https://h.test/", false, false)?.len() == 1
+            }
+        }
+        remove_all(root)?
+    }
+}
+
+test "invalid indexes give nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("wkinv")
+        let bad: Vec<HttpResp> = [
+            page(200, "{\"$$schema\":\"https://example.com/other.json\",\"skills\":[${rt_v1_item("foo", ["SKILL.md"])}]}")
+            rt_v1_index([rt_v1_item("foo", ["SKILL.md", "../secret"])]), rt_v1_index([rt_v1_item("foo", ["ref.md"])])
+            rt_v1_index([rt_v1_item("Foo--bar", ["SKILL.md"])]), page(200, "nope"), page(200, "[]"), page(500, "{}")
+        ]
+        for b in bad {
+            provide { App.Live(rt_remote_boot(root, [])), Http.Fake([("$RT_V2_DIR/index.json", b.clone()), ("$RT_V2_DIR/foo/SKILL.md", page(200, rt_skill_page("foo", "")))]) } {
+                assert rt_discovered("https://h.test", false) == ""
+            }
+        }
+        remove_all(root)?
+    }
+}
+
+test "a scoped url never widens to the root index" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("wkscope")
+        let routes: Vec<(str, HttpResp)> = [("$RT_V1_DIR/index.json", rt_v1_index([rt_v1_item("rootskill", ["SKILL.md"])])), ("$RT_V1_DIR/rootskill/SKILL.md", page(200, rt_skill_page("rootskill", "")))]
+        provide { App.Live(rt_remote_boot(root, [])), Http.Fake(routes.clone()) } {
+            let .Err(e) = try wkn_discover("https://h.test/docs", false, true) else { fail plain("scope widened") }
+            assert e.text().contains("'/docs'")
+        }
+        let docs = "https://h.test/docs/.well-known/skills"
+        routes.push(("$docs/index.json", rt_v1_index([rt_v1_item("docskill", ["SKILL.md"])])))
+        routes.push(("$docs/docskill/SKILL.md", page(200, rt_skill_page("docskill", ""))))
+        provide { App.Live(rt_remote_boot(root, [])), Http.Fake(routes) } {
+            if rt_remote_ready() { assert rt_discovered("https://h.test/docs/", false) == "docskill" }
+        }
+        provide { App.Live(rt_remote_boot(root, [])), Http.Fake([]) } { assert rt_discovered("https://h.test/docs", false) == "" && rt_discovered("https://h.test", false) == "" }
+        remove_all(root)?
+    }
+}
+
+test "internal skills need the flag or the variable" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("wkint")
+        let routes: Vec<(str, HttpResp)> = [("$RT_V1_DIR/index.json", rt_v1_index([rt_v1_item("pub", ["SKILL.md"]), rt_v1_item("secret", ["SKILL.md"])])), ("$RT_V1_DIR/pub/SKILL.md", page(200, rt_skill_page("pub", ""))), ("$RT_V1_DIR/secret/SKILL.md", page(200, rt_skill_page("secret", "metadata:\n  internal: true\n")))]
+        provide { App.Live(rt_remote_boot(root, [])), Http.Fake(routes.clone()) } {
+            if rt_remote_ready() { assert rt_discovered("https://h.test", true) == "pub secret" && rt_discovered("https://h.test", false) == "pub" }
+        }
+        provide { App.Live(rt_remote_boot(root, [("INSTALL_INTERNAL_SKILLS", "1")])), Http.Fake(routes) } {
+            if rt_remote_ready() && should_install_internal_skills() { assert rt_discovered("https://h.test", false) == "pub secret" }
+        }
+        remove_all(root)?
+    }
+}

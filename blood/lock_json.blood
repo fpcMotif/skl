@@ -1,0 +1,222 @@
+namespace skl
+
+@derive(Copy, Eq)
+priv enum LjSpot { Top, FirstKey, NextKey, Member, FirstItem, NextItem }
+
+@derive(Copy)
+priv struct LjScan { at: u64 = 0, tokens: bool = false }
+
+priv const LJ_VALUE: str = "looking for beginning of value"
+
+priv const LJ_NAME: str = "looking for beginning of object key string"
+
+priv const LJ_AFTER_NAME: str = "after object key"
+
+priv const LJ_AFTER_MEMBER: str = "after object key:value pair"
+
+priv const LJ_AFTER_ITEM: str = "after array element"
+
+priv fn lj_quoted_char(src: [u8], at: u64) -> str {
+    let got = std.bytes.decode_utf8_at(src, at) catch { std.Malformed { .. } => return "'\\x${std.enc.hex_str(src[at..at + 1])}'" }
+    if got.c == 34 { return "'\"'" }
+    if got.c == 39 { return "'\\''" }
+    let quoted = go_quote(std.text.from_scalar(got.c))
+    "'${quoted[1..quoted.len() - 1]}'"
+}
+
+priv fn lj_bad_char(src: [u8], at: u64, place: str) -> Fault { plain("invalid character ${lj_quoted_char(src, at)} $place") }
+
+priv fn lj_bad_escape(src: [u8], from: u64, to: u64) -> Fault {
+    let inner = ""
+    let escaped = false
+    let at = from
+    while at < to {
+        let got = std.bytes.decode_utf8_at(src[0..to], at) catch { std.Malformed { .. } => std.text.Decoded { c: std.text.Char(0xfffd), len: 0 } }
+        if got.len == 0 {
+            inner.push("\\x${std.enc.hex_str(src[at..at + 1])}")
+            escaped = true
+            at += 1
+            continue
+        }
+        let one = std.text.from_scalar(got.c)
+        let quoted = go_quote(one)
+        if got.c == '`' || is_space(got.c) || (quoted.len() != one.len() + 2 && got.c != 34 && got.c != 92) { escaped = true }
+        inner.push(quoted[1..quoted.len() - 1])
+        at += got.len
+    }
+    let what = if escaped { "\"$inner\"" } else { "`${std.text.from_utf8_lossy(src[from..to])}`" }
+    plain("invalid escape sequence $what in string")
+}
+
+priv fn lj_end(s: LjScan) -> Fault { plain(if s.tokens { "unexpected EOF" } else { "unexpected end of JSON input" }) }
+
+priv fn lj_space(src: [u8], mut s: LjScan) {
+    while s.at < src.len() && (src[s.at] == ' ' || src[s.at] == '\n' || src[s.at] == '\r' || src[s.at] == '\t') { s.at += 1 }
+}
+
+priv fn lj_literal(src: [u8], mut s: LjScan, word: str) fails { Fault } {
+    for i in 0..word.len() {
+        if s.at == src.len() { fail lj_end(s) }
+        if src[s.at] != word.byte(i) { fail lj_bad_char(src, s.at, "in literal $word (expecting '${word[i..i + 1]}')") }
+        s.at += 1
+    }
+}
+
+priv fn lj_digits(src: [u8], mut s: LjScan) fails { Fault } {
+    if s.at == src.len() { fail lj_end(s) }
+    if !std.text.is_ascii_digit(src[s.at]) { fail lj_bad_char(src, s.at, "in numeric literal") }
+    while s.at < src.len() && std.text.is_ascii_digit(src[s.at]) { s.at += 1 }
+}
+
+priv fn lj_number(src: [u8], mut s: LjScan) fails { Fault } {
+    if src[s.at] == '-' { s.at += 1 }
+    if s.at < src.len() && src[s.at] == '0' { s.at += 1 } else { lj_digits(src, mut s)? }
+    if s.at < src.len() && src[s.at] == '.' {
+        s.at += 1
+        lj_digits(src, mut s)?
+    }
+    if s.at < src.len() && (src[s.at] == 'e' || src[s.at] == 'E') {
+        s.at += 1
+        if s.at < src.len() && (src[s.at] == '+' || src[s.at] == '-') { s.at += 1 }
+        lj_digits(src, mut s)?
+    }
+}
+
+priv fn lj_escape(src: [u8], mut s: LjScan) fails { Fault } {
+    if s.at + 1 >= src.len() { fail lj_end(s) }
+    let c = src[s.at + 1]
+    if c != 'u' {
+        if !"\"\\/bfnrt".contains(std.text.from_scalar(c.to_u32())) || c >= 128 { fail lj_bad_escape(src, s.at, s.at + 2) }
+        s.at += 2
+        return
+    }
+    let to = if src.len() - s.at < 6 { src.len() } else { s.at + 6 }
+    for i in s.at + 2..to { if !std.text.is_ascii_hexdigit(src[i]) { fail lj_bad_escape(src, s.at, to) } }
+    if to - s.at < 6 { fail lj_end(s) }
+    s.at = to
+}
+
+priv fn lj_string(src: [u8], mut s: LjScan) fails { Fault } {
+    s.at += 1
+    loop {
+        if s.at == src.len() { fail lj_end(s) }
+        let c = src[s.at]
+        if c == '"' { break }
+        if c < 32 { fail lj_bad_char(src, s.at, "in string") }
+        if c == '\\' { lj_escape(src, mut s)? } else { s.at += 1 }
+    }
+    s.at += 1
+}
+
+priv fn lj_scalar(src: [u8], mut s: LjScan) fails { Fault } {
+    let c = src[s.at]
+    if c == '"' { lj_string(src, mut s)? }
+    else if c == 'n' { lj_literal(src, mut s, "null")? }
+    else if c == 't' { lj_literal(src, mut s, "true")? }
+    else if c == 'f' { lj_literal(src, mut s, "false")? }
+    else if c == '-' || std.text.is_ascii_digit(c) { lj_number(src, mut s)? }
+    else { fail lj_bad_char(src, s.at, LJ_VALUE) }
+}
+
+priv fn lj_next(src: [u8], mut s: LjScan) -> u8 fails { Fault } {
+    lj_space(src, mut s)
+    if s.at == src.len() { fail lj_end(s) }
+    src[s.at]
+}
+
+priv fn lj_value(src: [u8], mut s: LjScan) fails { Fault } {
+    let open = lj_next(src, mut s)?
+    if open != '{' && open != '[' { return lj_scalar(src, mut s)? }
+    let close: u8 = if open == '{' { '}' } else { ']' }
+    s.at += 1
+    if lj_next(src, mut s)? == close {
+        s.at += 1
+        return
+    }
+    loop {
+        if open == '{' {
+            if lj_next(src, mut s)? != '"' { fail lj_bad_char(src, s.at, LJ_NAME) }
+            lj_string(src, mut s)?
+            if lj_next(src, mut s)? != ':' { fail lj_bad_char(src, s.at, LJ_AFTER_NAME) }
+            s.at += 1
+        }
+        lj_value(src, mut s)?
+        let after = lj_next(src, mut s)?
+        if after != ',' && after != close { fail lj_bad_char(src, s.at, if open == '{' { LJ_AFTER_MEMBER } else { LJ_AFTER_ITEM }) }
+        s.at += 1
+        if after == close { return }
+    }
+}
+
+priv fn lj_separator(spot: LjSpot, next: u8) -> u8 {
+    match spot {
+        .Member => ':'
+        .NextKey | .NextItem => if next == '}' || next == ']' { 0 } else { ',' }
+        .Top | .FirstKey | .FirstItem => 0
+    }
+}
+
+priv fn lj_token(src: [u8], mut s: LjScan, spot: LjSpot) -> u8 fails { Fault } {
+    let end = if spot == .Top || spot == .Member { "EOF" } else { "unexpected end of JSON input" }
+    lj_space(src, mut s)
+    if s.at == src.len() { fail plain(end) }
+    let start = s.at
+    let given: u8 = if src[start] == ':' || src[start] == ',' { src[start] } else { 0 }
+    if given != 0 {
+        s.at += 1
+        lj_space(src, mut s)
+    }
+    let next: u8 = if s.at < src.len() { src[s.at] } else { '"' }
+    let wanted = lj_separator(spot, next)
+    if wanted != given {
+        fail lj_bad_char(src, start, if wanted == 0 { LJ_VALUE } else if wanted == ':' { LJ_AFTER_NAME } else if spot == .NextKey { LJ_AFTER_MEMBER } else { LJ_AFTER_ITEM })
+    }
+    if s.at == src.len() { fail plain(end) }
+    next
+}
+
+priv fn lj_token_object(src: [u8], mut s: LjScan) fails { Fault } {
+    let spot: LjSpot = .FirstKey
+    loop {
+        let c = lj_token(src, mut s, spot)?
+        if c == '}' { break }
+        if c == ']' { fail lj_bad_char(src, s.at, if spot == .FirstKey { LJ_VALUE } else { LJ_AFTER_MEMBER }) }
+        if c != '{' && c != '[' { lj_scalar(src, mut s)? }
+        if c != '"' { fail plain("object member name must be a string") }
+        let v = lj_token(src, mut s, .Member)?
+        if v == '}' { fail plain("missing value after object key") }
+        if v == ']' { fail lj_bad_char(src, s.at, LJ_AFTER_MEMBER) }
+        lj_token_value(src, mut s, v)?
+        spot = .NextKey
+    }
+    s.at += 1
+}
+
+priv fn lj_token_value(src: [u8], mut s: LjScan, open: u8) fails { Fault } {
+    if open != '{' && open != '[' { return lj_scalar(src, mut s)? }
+    s.at += 1
+    if open == '{' { return lj_token_object(src, mut s)? }
+    let spot: LjSpot = .FirstItem
+    loop {
+        let c = lj_token(src, mut s, spot)?
+        if c == ']' { break }
+        if c == '}' { fail lj_bad_char(src, s.at, if spot == .FirstItem { LJ_VALUE } else { LJ_AFTER_ITEM }) }
+        lj_token_value(src, mut s, c)?
+        spot = .NextItem
+    }
+    s.at += 1
+}
+
+priv fn lj_document(src: [u8], mut s: LjScan) fails { Fault } {
+    let open = lj_token(src, mut s, .Top)?
+    lj_token_value(src, mut s, open)?
+}
+
+priv fn lj_fault(src: [u8], tokens: bool) -> Fault {
+    let s = LjScan { tokens }
+    let read = if tokens { try lj_document(src, mut s) } else { try lj_value(src, mut s) }
+    if read is .Err(e) { return e.clone() }
+    lj_space(src, mut s)
+    if s.at == src.len() { return plain("exceeded max depth") }
+    if tokens { plain("invalid JSON: unexpected data after top-level value") } else { lj_bad_char(src, s.at, "after top-level value") }
+}

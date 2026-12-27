@@ -1,0 +1,88 @@
+namespace skl
+
+priv fn ust_urls(e: UpdateSourceEntry) -> str needs { World } { "${build_update_install_source(e)} | ${build_local_update_source(e)}" }
+
+priv fn ust_entry(source: str, source_url: str, source_type: str, git_ref: str, skill_path: str) -> UpdateSourceEntry {
+    UpdateSourceEntry { source: source.clone(), source_url: source_url.clone(), source_type: source_type.clone(), git_ref: git_ref.clone(), skill_path: skill_path.clone() }
+}
+
+test "update sources append the skill folder where the host allows it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { App.Live(test_boot("/t", [])), Http.Fake([]) } {
+            assert ust_urls(ust_entry("o/r", "", "github", "main", "skills/x/SKILL.md")) == "o/r/skills/x#main | o/r/skills/x#main"
+            assert ust_urls(ust_entry("o/r", "", "github", "", "SKILL.md")) == "o/r | o/r"
+            assert ust_urls(ust_entry("o/r", "https://github.com/o/r.git", "github", "v1", "")) == "https://github.com/o/r.git#v1 | https://github.com/o/r.git#v1"
+            assert ust_urls(ust_entry("o/r", "https://h.com/o/r.git", "git", "v1", "a/SKILL.md")) == "https://h.com/o/r.git#v1 | https://h.com/o/r.git#v1"
+            assert ust_urls(ust_entry("g/r", "https://gitlab.com/g/r", "gitlab", "", "a/SKILL.md")) == "https://gitlab.com/g/r/a | https://gitlab.com/g/r/a"
+            assert ust_urls(ust_entry("git@h:o/r", "", "git", "", "a/SKILL.md")) == "git@h:o/r | git@h:o/r"
+            assert ust_urls(ust_entry("g/r", "", "gitlab", "main", "a/SKILL.md")) == " | "
+        }
+    }
+}
+
+test "full depth is needed when the folder cannot be appended" {
+    assert should_use_full_depth_for_update(ust_entry("o/r", "https://h.com/o/r.git", "git", "", "a/SKILL.md"))
+    assert !should_use_full_depth_for_update(ust_entry("o/r", "https://h.com/o/r.git", "git", "", ""))
+    assert !should_use_full_depth_for_update(ust_entry("o/r", "", "github", "", "a/SKILL.md"))
+    assert !should_use_full_depth_for_update(ust_entry("g/r", "", "gitlab", "", "a/SKILL.md"))
+}
+
+test "clone sources expand only GitHub shorthand" {
+    assert build_local_clone_source(ust_entry("o/r", "", "github", "", "")) == "https://github.com/o/r.git"
+    assert build_local_clone_source(ust_entry("o/r.git", "", "github", "", "")) == "https://github.com/o/r.git"
+    assert build_local_clone_source(ust_entry("o/r", "git@h:o/r.git", "github", "", "")) == "git@h:o/r.git"
+    assert build_local_clone_source(ust_entry("o/r", "", "git", "", "")) == ""
+    assert build_local_clone_source(ust_entry("./x", "", "local", "", "")) == "./x"
+}
+
+test "lock entries convert to update entries" {
+    let local = update_source_from_local(LocalLockEntry { source: "o/r", source_url: "u", source_type: "git", git_ref: "v1", skill_path: "p" })
+    let global = update_source_from_global(SkillLockEntry { source: "o/r", source_url: "u", source_type: "git", git_ref: "v1", skill_path: "p" })
+    for e in [local, global] { assert e.source == "o/r" && e.source_url == "u" && e.source_type == "git" && e.git_ref == "v1" && e.skill_path == "p" }
+    assert format_source_input("u", "") == "u" && format_source_input("u", "v1") == "u#v1"
+}
+
+test "compare urls need two distinct full shas on github.com" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { App.Live(test_boot("/t", [])), Http.Fake([]) } {
+            let a = std.text.repeat("a", 40)
+            let b = std.text.repeat("b", 40)
+            assert build_github_compare_url("https://github.com/o/r.git", a, b) == "https://github.com/o/r/compare/$a..$b"
+            assert build_github_compare_url("https://github.com/o/r", a, b) == "https://github.com/o/r/compare/$a..$b"
+            assert build_github_compare_url("https://github.com/o/r.git", a, a) == ""
+            assert build_github_compare_url("https://github.com/o/r.git", "abc", b) == ""
+            for source in ["https://ghe.corp.com/o/r.git", "https://github.com/o/r/x", "https://github.com/o/..", "git@github.com:o/r.git", ""] {
+                assert build_github_compare_url(source, a, b) == ""
+            }
+        }
+    }
+}
+
+priv fn ust_found(name: str, skill_path: str) -> DiscoveredSkillLocation { DiscoveredSkillLocation { name: name.clone(), skill_path: skill_path.clone() } }
+
+test "skill locations resolve moved, deleted and ambiguous skills" {
+    let paths: Map<str, str> = Map.new()
+    paths.insert("same", "a\\same//SKILL.md")
+    paths.insert("moved", "old/moved/SKILL.md")
+    paths.insert("gone", "old/gone/SKILL.md")
+    paths.insert("two", "x/two/SKILL.md")
+    paths.insert("renamed", "old/orig/SKILL.md")
+    let sources: Map<str, str> = Map.new()
+    sources.insert("renamed", "My Skill")
+    let found: Vec<DiscoveredSkillLocation> = [
+        ust_found("same", "a/same/SKILL.md")
+        ust_found("Moved", "new/moved/SKILL.md")
+        ust_found("two", "x/two/SKILL.md")
+        ust_found("two", "y/two/SKILL.md")
+        ust_found("my_skill", "new/orig/SKILL.md")
+        ust_found("my-skill", "new//orig/SKILL.md")
+    ]
+    let names: Vec<str> = ["same", "moved", "gone", "two", "renamed", "unlocked"]
+    let loose = resolve_skill_locations(names, paths, sources, found, false)
+    assert loose.deleted_skills == ["gone"] && loose.ambiguous_skills == ["two"]
+    assert (loose.resolved_paths.get_cloned("same") ?? "") == "a/same/SKILL.md"
+    assert (loose.resolved_paths.get_cloned("moved") ?? "") == "new/moved/SKILL.md"
+    assert (loose.resolved_paths.get_cloned("renamed") ?? "") == "new/orig/SKILL.md"
+    let exact = resolve_skill_locations(names, paths, sources, found, true)
+    assert exact.ambiguous_skills.is_empty() && (exact.resolved_paths.get_cloned("two") ?? "") == "x/two/SKILL.md"
+}

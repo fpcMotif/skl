@@ -1,0 +1,269 @@
+namespace skl
+
+priv const SPT_GITHUB: [(str, str); 118] = [
+    ("/abs/../x/./y/", "local /x/y")
+    (".", "local /w/d")
+    ("../a", "local /w/a")
+    ("~/skills", "local /fake/home/skills")
+    ("owner/repo", "github https://github.com/owner/repo.git repo=owner/repo")
+    ("owner/repo/", "github https://github.com/owner/repo.git repo=owner/repo")
+    ("owner/repo/sub/dir/", "github https://github.com/owner/repo.git sub=sub/dir repo=owner/repo")
+    ("owner/repo/a/../b", "[SKILLS_UNSAFE_SUBPATH] Unsafe subpath: \"a/../b\" contains path traversal segments. Subpaths must not contain \"..\" components.")
+    ("owner/repo/a..b", "github https://github.com/owner/repo.git sub=a..b repo=owner/repo")
+    ("owner/repo#main@skill", "github https://github.com/owner/repo.git ref=main skill=skill repo=owner/repo")
+    ("owner/repo#ma%20in@sk%2Fill", "github https://github.com/owner/repo.git ref=ma in skill=sk/ill repo=owner/repo")
+    ("owner/repo#%zz@%zz", "github https://github.com/owner/repo.git ref=%zz skill=%zz repo=owner/repo")
+    ("owner/repo#", "github https://github.com/owner/repo#.git repo=owner/repo")
+    ("owner/repo@skill", "github https://github.com/owner/repo.git skill=skill repo=owner/repo")
+    ("owner/repo@1.2.3", "github https://github.com/owner/repo.git ref=1.2.3 repo=owner/repo")
+    ("owner/repo@v1", "github https://github.com/owner/repo.git skill=v1 repo=owner/repo")
+    ("owner/repo@v1.2.3-beta.1+build.5", "github https://github.com/owner/repo.git ref=v1.2.3-beta.1+build.5 repo=owner/repo")
+    ("owner/repo@0123456789abcdef0123456789ABCDEF01234567", "github https://github.com/owner/repo.git ref=0123456789abcdef0123456789ABCDEF01234567 repo=owner/repo")
+    ("owner/repo@1.2.3#main", "github https://github.com/owner/repo.git ref=main skill=1.2.3 repo=owner/repo")
+    ("owner/repo@skill#main@other", "github https://github.com/owner/repo.git ref=main skill=other repo=owner/repo")
+    ("owner/repo@1.2.3#@other", "github https://github.com/owner/repo.git skill=other repo=owner/repo")
+    ("owner/re@po/sub", "github https://github.com/owner/re.git skill=po/sub repo=owner/re")
+    ("@owner/repo@skill", "github https://github.com/@owner/repo.git skill=skill repo=@owner/repo")
+    ("coinbase/agentWallet#main", "github https://github.com/coinbase/agentic-wallet-skills.git ref=main repo=coinbase/agentic-wallet-skills")
+    ("vercel-labs/vercel-skills", "github https://github.com/vercel-labs/agent-skills.git repo=vercel-labs/agent-skills")
+    ("github:owner/repo/sub#v1@s", "github https://github.com/owner/repo.git ref=v1 sub=sub skill=s repo=owner/repo")
+    ("github:", "git github:")
+    ("github:gitlab:a/b", "gitlab https://gitlab.com/a/b.git repo=a/b")
+    ("gitlab:group/sub/repo#main@s", "gitlab https://gitlab.com/group/sub/repo.git ref=main skill=s repo=group/sub/repo")
+    ("gitlab:group", "git https://gitlab.com/group")
+    ("gitlab:group/repo#a%20b", "gitlab https://gitlab.com/group/repo.git ref=a b repo=group/repo")
+    ("skills.sh/owner/repo", "well-known https://skills.sh/owner/repo repo=owner/repo")
+    ("www.skills.sh/owner/repo", "well-known https://www.skills.sh/owner/repo repo=owner/repo")
+    ("SKILLS.SH/owner/repo", "well-known https://SKILLS.SH/owner/repo repo=owner/repo")
+    ("https://skills.sh/p/x#main@s", "well-known https://skills.sh/p/x#main@s repo=p/x")
+    ("https://github.com/owner/repo", "github https://github.com/owner/repo.git repo=owner/repo")
+    ("https://github.com/owner/repo.git/", "github https://github.com/owner/repo.git repo=owner/repo")
+    ("https://github.com/owner/repo.git#main@s", "github https://github.com/owner/repo.git ref=main skill=s repo=owner/repo")
+    ("https://github.com/owner/repo/tree/main/", "github https://github.com/owner/repo.git ref=main repo=owner/repo")
+    ("https://github.com/owner/repo/tree/main/skills/x/", "github https://github.com/owner/repo.git ref=main sub=skills/x repo=owner/repo")
+    ("https://github.com/owner/repo/tree/main/../x", "[SKILLS_UNSAFE_SUBPATH] Unsafe subpath: \"../x\" contains path traversal segments. Subpaths must not contain \"..\" components.")
+    ("https://github.com/owner/repo/tree/feat%2Fx/sub", "github https://github.com/owner/repo.git ref=feat%2Fx sub=sub repo=owner/repo")
+    ("https://github.com/owner/repo/tree/main#dev@s", "github https://github.com/owner/repo.git ref=main skill=s repo=owner/repo")
+    ("https://github.com/owner/repo/blob/main/SKILL.md#frag", "github https://github.com/owner/repo.git repo=owner/repo")
+    ("https://github.com/owner/repo?tab=readme#main", "github https://github.com/owner/repo.git ref=main repo=owner/repo")
+    ("https://github.com/owner", "git https://github.com/owner")
+    ("HTTPS://github.com/Owner/Repo", "github https://github.com/Owner/Repo.git repo=Owner/Repo")
+    ("https://user@www.github.com:443/owner/repo/tree/x/y", "github https://github.com/owner/repo.git ref=x sub=y repo=owner/repo")
+    ("https://github.com:44a/owner/repo", "git https://github.com:44a/owner/repo repo=owner/repo")
+    ("github.com/owner/repo#main", "github https://github.com/owner/repo.git ref=main repo=owner/repo")
+    ("www.github.com/owner/repo/tree/main/x", "github https://github.com/owner/repo.git ref=main sub=x repo=owner/repo")
+    ("https://github.com/owner/repo/archive/refs/tags/v1.tar.gz#x", "download https://github.com/owner/repo/archive/refs/tags/v1.tar.gz#x")
+    ("https://github.com/owner/repo/raw/main/x.zip", "download https://github.com/owner/repo/raw/main/x.zip")
+    ("https://github.com/owner/repo/releases/download/v1/x.zip", "download https://github.com/owner/repo/releases/download/v1/x.zip")
+    ("https://github.com/owner/repo/releases/latest/download/x.zip", "download https://github.com/owner/repo/releases/latest/download/x.zip")
+    ("https://github.com/owner/repo/releases/tag/v1", "github https://github.com/owner/repo.git repo=owner/repo")
+    ("https://raw.githubusercontent.com/o/r/main/SKILL.md", "download https://raw.githubusercontent.com/o/r/main/SKILL.md")
+    ("https://codeload.github.com/o/r/zip/main", "download https://codeload.github.com/o/r/zip/main")
+    ("https://gitlab.com/o/r/-/archive/main/r.zip", "download https://gitlab.com/o/r/-/archive/main/r.zip")
+    ("https://gitlab.com/group/sub/repo/", "gitlab https://gitlab.com/group/sub/repo.git repo=group/sub/repo")
+    ("https://gitlab.com/group/repo.git", "gitlab https://gitlab.com/group/repo.git repo=group/repo")
+    ("https://gitlab.com/group", "git https://gitlab.com/group")
+    ("https://gitlab.com/group/repo?x=1#main", "gitlab https://gitlab.com/group/repo.git ref=main repo=group/repo")
+    ("https://gitlab.com/group/repo/-/tree/main", "gitlab https://gitlab.com/group/repo.git ref=main repo=group/repo")
+    ("https://gitlab.com/group/sub/repo/-/tree/main/sub/", "gitlab https://gitlab.com/group/sub/repo.git ref=main sub=sub/ repo=group/sub/repo")
+    ("https://gitlab.com/group/repo/-/tree/main/../x", "[SKILLS_UNSAFE_SUBPATH] Unsafe subpath: \"../x\" contains path traversal segments. Subpaths must not contain \"..\" components.")
+    ("https://gitlab.com/group/repo/-/tree/main/x#dev@s", "gitlab https://gitlab.com/group/repo.git ref=main sub=x skill=s repo=group/repo")
+    ("https://gitlab.com/group/repo/-/blob/main/x", "gitlab https://gitlab.com/group/repo/-/blob/main/x.git repo=group/repo/-/blob/main/x")
+    ("gitlab.com/group/repo/-/tree/main/x", "gitlab https://gitlab.com/group/repo/-/tree/main/x.git repo=group/repo/-/tree/main/x")
+    ("https://gitlab.example.com/g/r.git/-/tree/main", "gitlab https://gitlab.example.com/g/r.git ref=main repo=g/r")
+    ("https://gitlab.example.com/g/r", "well-known https://gitlab.example.com/g/r repo=g/r")
+    ("https://gitlab.example.com/g/r.git#main@s", "git https://gitlab.example.com/g/r.git ref=main skill=s repo=g/r")
+    ("https://gitlab.example.com/g/r.git?x=1#main", "well-known https://gitlab.example.com/g/r.git?x=1 repo=g/r")
+    ("https://git.example.com:80:90/a/r.git#v1", "git https://git.example.com:80:90/a/r.git ref=v1 repo=a/r")
+    ("git@github.com:owner/repo.git#main@skill", "git git@github.com:owner/repo.git ref=main skill=skill repo=owner/repo")
+    ("git@github.com:owner/repo.git/tree/main/a/b/", "git git@github.com:owner/repo.git ref=main sub=a/b/ repo=owner/repo")
+    ("git@github.com:owner/repo/tree/main/a/../b", "[SKILLS_UNSAFE_SUBPATH] Unsafe subpath: \"a/../b\" contains path traversal segments. Subpaths must not contain \"..\" components.")
+    ("git@GitHub.com:owner/repo/tree/main/x#dev@s", "git git@GitHub.com:owner/repo.git ref=main sub=x skill=s repo=owner/repo")
+    ("git@gitlab.com:group/sub/repo.git", "git git@gitlab.com:group/sub/repo.git repo=group/sub/repo")
+    ("git@host", "git git@host")
+    ("ssh://git@github.com:22/owner/repo.git#main", "git ssh://git@github.com:22/owner/repo.git ref=main repo=owner/repo")
+    ("ssh://git@github.com/owner/repo#main", "git ssh://git@github.com/owner/repo#main repo=owner/repo")
+    ("file:///x/y.git", "git file:///x/y.git")
+    ("https://example.com/skills#frag", "well-known https://example.com/skills#frag")
+    ("https://user:pa%20ss@example.com/skills", "well-known https://user:pa%20ss@example.com/skills")
+    ("https://example.com/%zz", "git https://example.com/%zz")
+    ("https://[::1]:80/x.git#a", "git https://[::1]:80/x.git ref=a")
+    ("https://[1.2.3.4]/x", "git https://[1.2.3.4]/x")
+    ("https://@github.com/o/r", "github https://github.com/o/r.git repo=o/r")
+    ("https://example.com:abc/x", "git https://example.com:abc/x")
+    ("https://ex%41mple.com/x", "git https://ex%41mple.com/x")
+    ("https://exémple.com/é.git", "git https://exémple.com/é.git")
+    ("https://mirror.example.com/github.com/owner/repo#main@s", "git https://mirror.example.com/github.com/owner/repo.git ref=main skill=s repo=github.com/owner/repo")
+    ("https://mirror.example.com/https:/github.com/owner/repo", "git https://mirror.example.com/https:/github.com/owner/repo.git repo=https:/github.com/owner/repo")
+    ("https://mirror.example.com/http://www.github.com/owner/repo/tree/main/a/b/", "git https://mirror.example.com/http://www.github.com/owner/repo.git ref=main sub=a/b repo=http://www.github.com/owner/repo")
+    ("https://mirror.example.com/github.com/owner/repo/tree/feat%2Fx/a%20b", "git https://mirror.example.com/github.com/owner/repo.git ref=feat/x sub=a b repo=github.com/owner/repo")
+    ("https://mirror.example.com/github.com/owner/repo/tree/main/a/../b", "[SKILLS_UNSAFE_SUBPATH] Unsafe subpath: \"a/../b\" contains path traversal segments. Subpaths must not contain \"..\" components.")
+    ("https://mirror.example.com/github.com/owner/repo/blob/main", "well-known https://mirror.example.com/github.com/owner/repo/blob/main repo=github.com/owner/repo/blob/main")
+    ("https://mirror.example.com/xgithub.com/o/r", "well-known https://mirror.example.com/xgithub.com/o/r repo=xgithub.com/o/r")
+    ("https://mirror.example.com/gitlab.com/g/s/r.git/", "git https://mirror.example.com/gitlab.com/g/s/r.git repo=gitlab.com/g/s/r")
+    ("https://mirror.example.com/gitlab.com/g/s/r/-/tree/main/x/y", "git https://mirror.example.com/gitlab.com/g/s/r.git ref=main sub=x/y repo=gitlab.com/g/s/r")
+    ("https://us%40er:t%3Aok@mirror.example.com/github.com/o/r", "git https://us%40er:t%3Aok@mirror.example.com/github.com/o/r.git repo=github.com/o/r")
+    ("https://mirror.example.com/github.com/o/r?", "git https://mirror.example.com/github.com/o/r.git? repo=github.com/o/r")
+    ("https://mirror.example.com/github.com/o/r[x]", "git https://mirror.example.com/github.com/o/r%5Bx%5D.git repo=github.com/o/r[x]")
+    ("https://dev.azure.com/org/my%20proj/_git/repo", "git https://dev.azure.com/org/my%20proj/_git/repo repo=org/my proj/_git/repo")
+    ("https://dev.azure.com/org/proj/_git/repo?version=GBmain&path=/skills/x", "git https://dev.azure.com/org/proj/_git/repo ref=main sub=skills/x repo=org/proj/_git/repo")
+    ("https://dev.azure.com/org/proj/_git/repo?version=GTv1&path=%2Fskills%2Fx#main@s", "git https://dev.azure.com/org/proj/_git/repo ref=v1 sub=skills/x skill=s repo=org/proj/_git/repo")
+    ("https://dev.azure.com/org/proj/_git/repo?version=GCabc", "git https://dev.azure.com/org/proj/_git/repo repo=org/proj/_git/repo")
+    ("https://dev.azure.com/org/proj/_git/repo?path=/a/../b", "[SKILLS_UNSAFE_SUBPATH] Unsafe subpath: \"a/../b\" contains path traversal segments. Subpaths must not contain \"..\" components.")
+    ("https://dev.azure.com/org/proj/_git/repo?a;b=1&path=/ok", "git https://dev.azure.com/org/proj/_git/repo sub=ok repo=org/proj/_git/repo")
+    ("https://dev.azure.com/org/proj/_git/repo.git#v", "git https://dev.azure.com/org/proj/_git/repo ref=v repo=org/proj/_git/repo")
+    ("https://dev.azure.com/org/proj/_git/", "well-known https://dev.azure.com/org/proj/_git/ repo=org/proj/_git/")
+    ("a", "git a")
+    ("a/", "git a/")
+    ("npm:foo", "git npm:foo")
+    (".hidden/x", "git .hidden/x")
+    ("owner/repo#a@b@c", "github https://github.com/owner/repo.git ref=a skill=b@c repo=owner/repo")
+    ("owner/repo?x=1#main", "github https://github.com/owner/repo?x=1.git ref=main repo=owner/repo")
+]
+
+priv const SPT_ENTERPRISE: [(str, str); 12] = [
+    ("https://ghe.corp.com/o/r", "git https://ghe.corp.com/o/r.git repo=o/r")
+    ("https://ghe.corp.com/o/r.git#main@s", "git https://ghe.corp.com/o/r.git ref=main skill=s repo=o/r")
+    ("https://ghe.corp.com/o/r/tree/main/a/b/#x@y", "git https://ghe.corp.com/o/r.git ref=main sub=a/b skill=y repo=o/r")
+    ("https://ghe.corp.com/o/r/tree/main/a/../b", "[SKILLS_UNSAFE_SUBPATH] Unsafe subpath: \"a/../b\" contains path traversal segments. Subpaths must not contain \"..\" components.")
+    ("https://GHE.corp.com/o/r/tree/feat%2Fx", "git https://GHE.corp.com/o/r.git ref=feat sub=x repo=o/r")
+    ("https://ghe.corp.com/o", "well-known https://ghe.corp.com/o")
+    ("https://ghe.corp.com:8443/o/r", "well-known https://ghe.corp.com:8443/o/r repo=o/r")
+    ("git@ghe.corp.com:o/r/tree/main/x", "git git@ghe.corp.com:o/r.git ref=main sub=x repo=o/r")
+    ("owner/repo", "git https://ghe.corp.com/owner/repo.git repo=owner/repo")
+    ("owner/repo@1.2.3", "git https://ghe.corp.com/owner/repo.git ref=1.2.3 repo=owner/repo")
+    ("github:owner/repo", "git https://ghe.corp.com/owner/repo.git repo=owner/repo")
+    ("https://github.com/owner/repo", "github https://github.com/owner/repo.git repo=owner/repo")
+]
+
+priv const SPT_PINNED: [(str, str); 4] = [
+    ("owner/repo", "github https://github.com/owner/repo.git repo=owner/repo")
+    ("owner/repo@skill", "github https://github.com/owner/repo.git skill=skill repo=owner/repo")
+    ("github:owner/repo#v1", "github https://github.com/owner/repo.git ref=v1 repo=owner/repo")
+    ("https://github.com/o/r", "github https://github.com/o/r.git repo=o/r")
+]
+
+priv const SPT_HOSTS: [(str, str); 13] = [
+    ("", "github.com")
+    ("github.com", "github.com")
+    ("GHE.corp.com", "ghe.corp.com")
+    (" ghe.corp.com/ ", "ghe.corp.com")
+    ("https://ghe.corp.com", "github.com")
+    ("ghe.corp.com/x", "github.com")
+    ("ghe.corp.com:8443", "github.com")
+    ("u@ghe.corp.com", "github.com")
+    ("ghe.corp.com?x", "github.com")
+    ("ghe.corp.com#x", "github.com")
+    ("-x.com", "github.com")
+    ("[::1]", "github.com")
+    ("exa mple", "github.com")
+]
+
+priv const SPT_URL_HOSTS: [(str, str); 15] = [
+    ("https://User:p@Example.com:80/x", "Example.com")
+    ("http://[fe80::1%25en0]:80", "fe80::1%en0")
+    ("http://a:1b", "none")
+    ("ftp://a:b:1/x", "a:b")
+    ("http://a:b:1/x", "none")
+    ("mailto:x@y", "")
+    ("/x:y", "")
+    ("x:y/z", "")
+    ("http://a%zz", "none")
+    ("http://a|b", "none")
+    ("http://a b", "none")
+    ("http://[::1", "none")
+    ("x://a[b]", "none")
+    ("//host/x", "host")
+    ("http://%c3%a9.com", "é.com")
+]
+
+priv fn spt_part(label: str, value: str) -> str { if value.is_empty() { "" } else { " $label=$value" } }
+
+priv fn spt_show(input: str, pinned: str) -> str needs { World } {
+    let p = parse_source(input, pinned, "/w/d") catch { e => return e.format() }
+    "${p.kind} ${p.url}${spt_part("ref", p.git_ref)}${spt_part("sub", p.subpath)}${spt_part("skill", p.skill_filter)}${spt_part("repo", owner_repo_of(p))}"
+}
+
+priv fn spt_boot(gh_host: str) -> Boot { Boot { vars: [("HOME", "/fake/home"), ("GH_HOST", gh_host.clone())], cwd: "/w/d" } }
+
+test "parse_source matches the Go port on github.com" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { App.Live(spt_boot("")), Http.Fake([]) } {
+            for i in 0..SPT_GITHUB.len() { assert "${SPT_GITHUB[i].0} > ${spt_show(SPT_GITHUB[i].0, "")}" == "${SPT_GITHUB[i].0} > ${SPT_GITHUB[i].1}" }
+        }
+    }
+}
+
+test "parse_source follows GH_HOST and a pinned host" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { App.Live(spt_boot("ghe.corp.com")), Http.Fake([]) } {
+            for i in 0..SPT_ENTERPRISE.len() { assert "${SPT_ENTERPRISE[i].0} > ${spt_show(SPT_ENTERPRISE[i].0, "")}" == "${SPT_ENTERPRISE[i].0} > ${SPT_ENTERPRISE[i].1}" }
+            for i in 0..SPT_PINNED.len() { assert "${SPT_PINNED[i].0} > ${spt_show(SPT_PINNED[i].0, "github.com")}" == "${SPT_PINNED[i].0} > ${SPT_PINNED[i].1}" }
+        }
+    }
+}
+
+test "github_host accepts only a bare host" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for i in 0..SPT_HOSTS.len() {
+            provide { App.Live(spt_boot(SPT_HOSTS[i].0)), Http.Fake([]) } { assert "${SPT_HOSTS[i].0} > ${github_host()}" == "${SPT_HOSTS[i].0} > ${SPT_HOSTS[i].1}" }
+        }
+    }
+}
+
+test "url_host follows net/url" {
+    for i in 0..SPT_URL_HOSTS.len() { assert "${SPT_URL_HOSTS[i].0} > ${url_host(SPT_URL_HOSTS[i].0) ?? "none"}" == "${SPT_URL_HOSTS[i].0} > ${SPT_URL_HOSTS[i].1}" }
+}
+
+test "local sources resolve against cwd and home" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { App.Live(spt_boot("")), Http.Fake([]) } {
+            let p = parse_source("./skills/../a", "", "")?
+            assert p.kind == "local" && p.url == "/w/d/a" && p.local_path == "/w/d/a"
+            assert parse_source("~/x", "", "/other")?.local_path == "/fake/home/x"
+        }
+    }
+}
+
+test "encode_uri_component and is_commit_sha follow JavaScript and git" {
+    assert encode_uri_component("a b/c@é!*'()") == "a%20b%2Fc%40%C3%A9!*'()"
+    assert is_commit_sha("0123456789abcdef0123456789ABCDEF01234567")
+    assert !is_commit_sha("0123456789abcdef0123456789ABCDEF0123456g") && !is_commit_sha("0123456")
+}
+
+test "github_repo_metadata validates the answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { App.Live(spt_boot("")) } {
+            let api = provide { Http.Fake([]) } { "${github_api_base()}/repos" }
+            provide {
+                Http.Fake([
+                    ("$api/o/moved", page(200, "{\"private\":false,\"full_name\":\"new/name\"}"))
+                    ("$api/o/secret", page(200, "{\"private\":true}"))
+                    ("$api/o/odd", page(200, "{\"private\":false,\"full_name\":\"a/b/c\"}"))
+                    ("$api/o/dots", page(200, "{\"private\":false,\"full_name\":\"a/..\"}"))
+                    ("$api/o/typed", page(200, "{\"private\":false,\"full_name\":3}"))
+                    ("$api/o/none", page(200, "{\"full_name\":\"a/b\"}"))
+                    ("$api/o/bad", page(200, "nope"))
+                    ("$api/a%20b/c%2Cd", page(200, "{\"private\":true,\"full_name\":null}"))
+                ])
+            } {
+                let moved = github_repo_metadata("o/moved") ?? GitHubRepoMetadata {}
+                assert moved.full_name == "new/name" && !moved.is_private
+                assert (github_repo_metadata("o/secret") ?? GitHubRepoMetadata {}).is_private
+                assert (github_repo_metadata("a b/c,d") ?? GitHubRepoMetadata {}).is_private
+                for repo in ["o/odd", "o/dots"] { assert (github_repo_metadata(repo) ?? GitHubRepoMetadata { full_name: "x" }).full_name == "" }
+                for repo in ["o/typed", "o/none", "o/bad", "o/missing", "o", "o/", "/r", "a/b/c"] { assert github_repo_metadata(repo).is_none() }
+            }
+        }
+    }
+}
+
+test "with_canonical_github_repo only rewrites github sources" {
+    let p = ParsedSource { kind: "github", url: "https://github.com/old/name.git", git_ref: "v1" }
+    let moved = with_canonical_github_repo(p, "new/name")
+    assert moved.url == "https://github.com/new/name.git" && moved.git_ref == "v1"
+    assert with_canonical_github_repo(p, "").url == p.url
+    assert with_canonical_github_repo(p, "old/name").url == p.url
+    let other = ParsedSource { kind: "git", url: "https://ghe.corp.com/old/name.git" }
+    assert with_canonical_github_repo(other, "new/name").url == other.url
+}

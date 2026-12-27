@@ -1,0 +1,31 @@
+namespace skl
+
+test "collation compares letters before case and accents" {
+    for pair in [("a", "B"), ("a", "A"), ("A", "b"), ("ab", "Ac"), ("Ab", "ab-"), ("_", "-"), ("-", ","), ("z", "za"), ("9", "a"), ("$$", "0"), ("", "a"), ("`", "^")] {
+        assert collate_cmp(pair.0, pair.1) == .Less
+        assert collate_cmp(pair.1, pair.0) == .Greater
+    }
+    assert collate_cmp("SKILL.md", "SKILL.md") == .Equal
+    assert collate_cmp("references/x.md", "SKILL.md") == .Less
+}
+
+test "the first case difference decides only when letters are equal" {
+    assert collate_cmp("aB", "Ab") == .Less
+    assert collate_cmp("Ab", "aB") == .Greater
+    assert collate_cmp("aBc", "Abd") == .Less
+    assert collate_cmp("Abc", "aBd") == .Less
+}
+
+test "control bytes carry no weight" {
+    assert collate_cmp("a\u{1}b", "ab") == .Equal
+    assert collate_cmp("\u{7f}", "") == .Equal
+    assert collate_cmp("a\tb", "ab") == .Less
+}
+
+test "non-ASCII letters sort beside their base letters" {
+    assert collate_cmp("é", "f") == .Less && collate_cmp("é", "e") == .Greater
+    assert collate_cmp("é", "e\u{301}") == .Equal
+    assert collate_cmp("ß", "ss") == .Greater && collate_cmp("ß", "st") == .Less
+    assert collate_cmp("z", "\u{43a}") == .Less && collate_cmp("\u{ac00}", "\u{4e00}") == .Less
+    assert collate_cmp("\u{4e00}", "\u{4e01}") == .Less
+}

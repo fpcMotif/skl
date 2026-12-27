@@ -1,0 +1,230 @@
+namespace skl
+
+@derive(Copy, Eq)
+priv enum WknEsc { Path, Segment, User, Host, Fragment }
+
+pub struct WknUrl {
+    pub scheme: str = ""
+    pub opaque: str = ""
+    pub user: str = ""
+    pub host: str = ""
+    pub no_host: bool = false
+    pub path: str = ""
+    pub esc: str = ""
+    pub query: Option<str> = .None
+    pub fragment: str = ""
+}
+
+const WKN_VALID: str = "!$$&'()*+,;=:@[]%"
+
+const WKN_USER_CHARS: str = "-._:~!$$&'()*+,;=%@"
+
+priv fn wkn_in(b: u8, set: str) -> bool {
+    for i in 0..set.len() { if set.byte(i) == b { return true } }
+    false
+}
+
+priv fn wkn_kept_marks(how: WknEsc) -> str {
+    match how {
+        .Path => "$$&+,/:;=@"
+        .Segment => "$$&+:=@"
+        .User => "$$&+,;="
+        .Host => "!$$&'()*+,;=:[]<>\""
+        .Fragment => "$$&+,/:;=?@!()*"
+    }
+}
+
+priv fn wkn_keep(b: u8, how: WknEsc) -> bool {
+    std.text.is_ascii_alnum(b) || wkn_in(b, "-_.~") || wkn_in(b, wkn_kept_marks(how))
+}
+
+priv fn wkn_hex(b: u8) -> u8 { if b <= '9' { b - '0' } else { (b | 32) - 'a' + 10 } }
+
+priv fn wkn_escape_at(s: str, i: u64) -> bool {
+    i + 2 < s.len() && std.text.is_ascii_hexdigit(s.byte(i + 1)) && std.text.is_ascii_hexdigit(s.byte(i + 2))
+}
+
+priv fn wkn_unescape(s: str) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b != '%' {
+            out.push(b)
+            i += 1
+            continue
+        }
+        if !wkn_escape_at(s, i) { return .None }
+        out.push(wkn_hex(s.byte(i + 1)) * 16 + wkn_hex(s.byte(i + 2)))
+        i += 3
+    }
+    .Some(out)
+}
+
+priv fn wkn_escape(bytes: [u8], how: WknEsc) -> str {
+    let s = std.text.with_capacity(bytes.len())
+    for b in bytes {
+        if wkn_keep(b, how) {
+            std.text.push_byte(mut s, b & 127)
+            continue
+        }
+        s.push("%")
+        std.text.push_hex_u64_upper(mut s, b.to_u64(), 2)
+    }
+    s
+}
+
+priv fn wkn_component(raw: str, how: WknEsc) -> Option<str> {
+    let bytes = wkn_unescape(raw)?
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if !wkn_in(b, WKN_VALID) && !wkn_keep(b, how) { return .Some(wkn_escape(bytes, how)) }
+    }
+    .Some(raw.clone())
+}
+
+priv fn wkn_port_ok(s: str) -> bool {
+    if s.is_empty() { return true }
+    if s.byte(0) != ':' { return false }
+    for i in 1..s.len() { if !std.text.is_ascii_digit(s.byte(i)) { return false } }
+    true
+}
+
+priv fn wkn_host_byte_ok(raw: str, i: u64) -> bool {
+    let b = raw.byte(i)
+    if b != '%' { return b >= 128 || wkn_keep(b, .Host) }
+    wkn_escape_at(raw, i) && (wkn_hex(raw.byte(i + 1)) >= 8 || (raw.byte(i + 1) == '2' && raw.byte(i + 2) == '5'))
+}
+
+priv fn wkn_host(raw: str, scheme: str) -> Option<str> {
+    if (last_index_of(raw, "[") ?? 0) > 0 { return .None }
+    if !raw.starts_with("[") && (scheme == "http" || scheme == "https") && raw.split(":").len() > 2 { return .None }
+    let port = if last_index_of(raw, ":") is .Some(at) { raw[at..].clone() } else { "" }
+    if raw.starts_with("[") {
+        let close = last_index_of(raw, "]")?
+        port = raw[close + 1..].clone()
+    }
+    if !wkn_port_ok(port) { return .None }
+    for i in 0..raw.len() { if !wkn_host_byte_ok(raw, i) { return .None } }
+    let bytes = wkn_unescape(raw)?
+    .Some(std.text.from_utf8_lossy(bytes))
+}
+
+priv fn wkn_user_part(raw: str) -> Option<str> {
+    let bytes = wkn_unescape(raw)?
+    .Some(wkn_escape(bytes, .User))
+}
+
+priv fn wkn_user(raw: str) -> Option<str> {
+    for i in 0..raw.len() { if !std.text.is_ascii_alnum(raw.byte(i)) && !wkn_in(raw.byte(i), WKN_USER_CHARS) { return .None } }
+    if cut(raw, ":") is .Some(kv) { return .Some("${wkn_user_part(kv.0)?}:${wkn_user_part(kv.1)?}@") }
+    .Some("${wkn_user_part(raw)?}@")
+}
+
+priv fn wkn_scheme(raw: str) -> Option<(str, str)> {
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if std.text.is_ascii_alpha(b) { continue }
+        if b == ':' { return if i == 0 { .None } else { .Some((std.text.ascii_lower_str(raw[0..i].clone()), raw[i + 1..].clone())) } }
+        if i == 0 || !(std.text.is_ascii_digit(b) || wkn_in(b, "+-.")) { break }
+    }
+    .Some(("", raw.clone()))
+}
+
+priv fn wkn_authority(mut u: WknUrl, rest: str) -> Option<str> {
+    let authority = rest[2..].clone()
+    let tail = ""
+    if index_of(authority, "/") is .Some(at) {
+        tail = authority[at..].clone()
+        authority = authority[0..at].clone()
+    }
+    if cut_last(authority, "@") is .Some(kv) {
+        u.user = wkn_user(kv.0)?
+        authority = kv.1.clone()
+    }
+    u.host = wkn_host(authority, u.scheme)?
+    .Some(tail)
+}
+
+priv fn wkn_url(raw: str) -> Option<WknUrl> {
+    let u = WknUrl {}
+    let rest = raw.clone()
+    if cut(raw, "#") is .Some(kv) {
+        rest = kv.0.clone()
+        u.fragment = wkn_component(kv.1, .Fragment)?
+    }
+    for i in 0..rest.len() { if rest.byte(i) < 32 || rest.byte(i) == 127 { return .None } }
+    let head = wkn_scheme(rest)?
+    u.scheme = head.0.clone()
+    rest = head.1.clone()
+    if cut(rest, "?") is .Some(kv) {
+        rest = kv.0.clone()
+        u.query = .Some(kv.1.clone())
+    }
+    if !rest.starts_with("/") && !u.scheme.is_empty() {
+        u.opaque = rest
+        return .Some(u)
+    }
+    if !rest.starts_with("/") && rest.split("/")[0].contains(":") { return .None }
+    if rest.starts_with("//") && (!u.scheme.is_empty() || !rest.starts_with("///")) { rest = wkn_authority(mut u, rest)? }
+    else { u.no_host = true }
+    let bytes = wkn_unescape(rest)?
+    u.path = std.text.from_utf8_lossy(bytes)
+    u.esc = wkn_component(rest, .Path)?
+    .Some(u)
+}
+
+pub fn WknUrl.text(u: WknUrl) -> str {
+    let s = if u.scheme.is_empty() { "" } else { "${u.scheme}:" }
+    s.push(u.opaque)
+    if !u.user.is_empty() || !u.host.is_empty() || (!u.scheme.is_empty() && !u.esc.is_empty() && !u.no_host) { s.push("//${u.user}${wkn_escape(u.host, .Host)}") }
+    if !u.host.is_empty() && !u.esc.is_empty() && !u.esc.starts_with("/") { s.push("/") }
+    s.push(u.esc)
+    if u.query is .Some(q) { s.push("?$q") }
+    if !u.fragment.is_empty() { s.push("#${u.fragment}") }
+    s
+}
+
+pub fn WknUrl.hostname(u: WknUrl) -> str {
+    let h = u.host.clone()
+    if last_index_of(h, ":") is .Some(at) { if wkn_port_ok(h[at..].clone()) { h = h[0..at].clone() } }
+    if h.starts_with("[") && h.ends_with("]") { h[1..h.len() - 1].clone() } else { h }
+}
+
+priv fn wkn_merge(base: str, reference: str) -> str {
+    let full = base.clone()
+    if reference.starts_with("/") { full = reference.clone() }
+    else if !reference.is_empty() {
+        let keep = if last_index_of(base, "/") is .Some(at) { at + 1 } else { 0 }
+        full = "${base[0..keep]}$reference"
+    }
+    if full.is_empty() { return full }
+    let kept: Vec<str> = []
+    let parts = full.split("/")
+    for i in 0..parts.len() {
+        if parts[i] == ".." { if kept.len() > 0 { kept.truncate(kept.len() - 1) } }
+        else if parts[i] != "." && (i > 0 || !parts[i].is_empty()) { kept.push(parts[i].clone()) }
+    }
+    let dots = parts[parts.len() - 1] == "." || parts[parts.len() - 1] == ".."
+    "/${std.text.join(kept, "/")}${if dots && kept.len() > 0 { "/" } else { "" }}"
+}
+
+pub fn WknUrl.resolve(base: WknUrl, reference: WknUrl) -> WknUrl {
+    let u = reference.clone()
+    if reference.scheme.is_empty() { u.scheme = base.scheme.clone() }
+    if !reference.scheme.is_empty() || !reference.host.is_empty() || !reference.user.is_empty() {
+        u.esc = wkn_merge(reference.esc, "")
+        return u
+    }
+    u.host = base.host.clone()
+    u.user = base.user.clone()
+    u.esc = wkn_merge(base.esc, reference.esc)
+    u
+}
+
+priv fn wkn_request_url(raw: str) -> Option<str> {
+    let u = wkn_url(raw)?
+    if u.host.is_empty() || (u.scheme != "http" && u.scheme != "https") { return .None }
+    u.fragment = ""
+    .Some(u.text())
+}

@@ -1,0 +1,43 @@
+namespace skl
+
+priv fn sft_parse(text: str) -> ParsedSkillsField needs { World } { parse_skills_field(json_items(json_parse(text) ?? .Null), "package.json") }
+
+priv fn sft_errors(text: str) -> str needs { World } {
+    let lines: Vec<str> = []
+    for e in sft_parse(text).errors { lines.push(e.format()) }
+    std.text.join(lines, "\n")
+}
+
+test "skills field splits npm and git entries" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { App.Live(test_boot("/t", [])), Http.Fake([]) } {
+            let got = sft_parse("[\"npm:@s/pkg\",{\"source\":\"npm:x\",\"skills\":[\"a\"]},\"o/r@one#v1\",{\"source\":\"o/r\",\"ref\":\"v2\",\"skills\":[\"b\"]},{\"source\":\"o/r\",\"skills\":null,\"ref\":null}]")
+            assert got.errors.is_empty() && got.npm.len() == 2 && got.remote.len() == 3
+            assert got.npm[0].package == "@s/pkg" && got.npm[1].skills == ["a"]
+            assert got.remote[0].parsed.git_ref == "v1" && got.remote[0].skills == ["one"]
+            assert got.remote[1].parsed.git_ref == "v2" && got.remote[1].skills == ["b"]
+            assert got.remote[2].parsed.url == "https://github.com/o/r.git" && got.remote[2].skills.is_empty()
+        }
+    }
+}
+
+test "skills field reports each bad entry" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { App.Live(test_boot("/t", [])), Http.Fake([]) } {
+            let invalid = "[SKILLS_PACKAGE_SKILLS_INVALID_ENTRY] package.json: invalid \"skills\" entry"
+            assert sft_errors("[1.50]") == "$invalid 1.5"
+            assert sft_errors("[{\"b\":\"x\",\"a\":1e21}]") == "$invalid {\"a\":1e+21,\"b\":\"x\"}"
+            assert sft_errors("[{\"source\":\"o/r\",\"skills\":[1]}]") == "$invalid {\"skills\":[1],\"source\":\"o/r\"}"
+            assert sft_errors("[{\"source\":\"o/r\",\"ref\":2}]") == "$invalid {\"ref\":2,\"source\":\"o/r\"}"
+            assert sft_errors("[\"./local\"]") == "[SKILLS_PACKAGE_SKILLS_NOT_GIT_SOURCE] package.json: \"./local\" is not a git source"
+            assert sft_errors("[\"o/r/../x\"]") == "[SKILLS_PACKAGE_SKILLS_NOT_GIT_SOURCE] package.json: \"o/r/../x\" is not a git source"
+            assert sft_errors("[{\"source\":\"o/r#v1\",\"ref\":\"v2\"}]") == "[SKILLS_PACKAGE_SKILLS_DUPLICATE_REF] package.json: \"o/r#v1\" already has a ref; remove \"ref\""
+            assert sft_errors("[{\"source\":\"npm:x\",\"ref\":\"\"}]") == "[SKILLS_PACKAGE_SKILLS_REF_NOT_ALLOWED] package.json: \"ref\" cannot be used with \"npm:x\""
+        }
+    }
+}
+
+test "numbers print like encoding/json" {
+    let rows = [("0.1e1", "1"), ("-0.0", "-0"), ("1e20", "100000000000000000000"), ("1e21", "1e+21"), ("1.25e-7", "1.25e-7"), ("0.00000125", "0.00000125"), ("123456789012345678", "123456789012345680"), ("120.50", "120.5"), ("-1.5E3", "-1500")]
+    for r in rows { assert "${r.0} > ${sf_number(r.0)}" == "${r.0} > ${r.1}" }
+}

@@ -1,0 +1,147 @@
+namespace skl
+
+const WKN_TAR_BYTES: u64 = 52428800
+
+const WKN_TAR_FILES: u64 = 1000
+
+const WKN_TAR_STREAM: u64 = 55016448
+
+priv fn wkn_zero_block(d: [u8], at: u64) -> bool {
+    for i in at..at + 512 { if d[i] != 0 { return false } }
+    true
+}
+
+priv fn wkn_tar_text(field: [u8]) -> str {
+    let end = std.bytes.find_byte(field, 0, field.len(), 0)
+    std.text.from_utf8_lossy(field[0..end])
+}
+
+priv fn wkn_tar_num(field: [u8]) -> Option<u64> {
+    if (field[0] & 128) != 0 {
+        if (field[0] & 64) != 0 { return .None }
+        let n: u64 = (field[0] & 63).to_u64()
+        for i in 1..field.len() {
+            if n >= 36028797018963968 { return .None }
+            n = n * 256 + field[i].to_u64()
+        }
+        return .Some(n)
+    }
+    let from: u64 = 0
+    let to = field.len()
+    while from < to && (field[from] == ' ' || field[from] == 0) { from += 1 }
+    while to > from && (field[to - 1] == ' ' || field[to - 1] == 0) { to -= 1 }
+    let n: u64 = 0
+    for i in from..to {
+        if field[i] == 0 { break }
+        if field[i] < '0' || field[i] > '7' { return .None }
+        n = n * 8 + (field[i] - '0').to_u64()
+    }
+    .Some(n)
+}
+
+priv fn wkn_tar_sum_ok(h: [u8]) -> bool {
+    let sum: u64 = 256
+    let high: u64 = 0
+    for i in 0..h.len() {
+        if i >= 148 && i < 156 { continue }
+        sum += h[i].to_u64()
+        if h[i] >= 128 { high += 256 }
+    }
+    let .Some(want) = wkn_tar_num(h[148..156]) else { return false }
+    want == sum || want + high == sum
+}
+
+priv fn wkn_tar_name(h: [u8]) -> str {
+    let name = wkn_tar_text(h[0..100])
+    if wkn_tar_text(h[257..263]) != "ustar" || h[262] != 0 { return name }
+    let prefix = wkn_tar_text(h[345..500])
+    if prefix.is_empty() { name } else { "$prefix/$name" }
+}
+
+priv fn wkn_pax(d: [u8]) -> Option<Map<str, str>> {
+    let out: Map<str, str> = Map.new()
+    let at: u64 = 0
+    while at < d.len() {
+        let space = std.bytes.find_byte(d, at, d.len(), ' ')
+        let size = std.text.parse_u64(std.text.from_utf8_lossy(d[at..space])) catch { std.Malformed { .. } | std.Overflow => return .None }
+        if size < space - at + 3 || size > d.len() - at || d[at + size - 1] != '\n' { return .None }
+        let kv = cut(std.text.from_utf8_lossy(d[space + 1..at + size - 1]), "=")?
+        out.put(kv.0.clone(), kv.1.clone())
+        at += size
+    }
+    .Some(out)
+}
+
+priv fn wkn_archive_path(raw: str) -> Option<str> {
+    if raw.is_empty() || raw.starts_with("/") || raw.contains("\\") || raw.contains("\0") { return .None }
+    if raw.len() >= 2 && std.text.is_ascii_alpha(raw.byte(0)) && raw.byte(1) == ':' { return .None }
+    let parts: Vec<str> = []
+    for p in raw.split("/") {
+        if p == "." || p == ".." { return .None }
+        if !p.is_empty() { parts.push(p.clone()) }
+    }
+    if parts.is_empty() { .None } else { .Some(std.text.join(parts, "/")) }
+}
+
+priv fn wkn_put_file(mut files: Vec<SkillFile>, move f: SkillFile) {
+    if files.find_index({ x => x.path == f.path }) is .Some(i) { files[i] = f } else { files.push(f) }
+}
+
+priv struct WknTar { files: Vec<SkillFile> = [], pax: Map<str, str> = Map.new(), long: str = "", entries: u64 = 0, total: u64 = 0 }
+
+priv fn wkn_tar_size(t: WknTar, h: [u8]) -> Option<u64> {
+    let own = wkn_tar_num(h[124..136])?
+    let kind = h[156]
+    if kind >= '1' && kind <= '6' { return .Some(0) }
+    let given = if kind == 'x' || kind == 'g' || kind == 'L' || kind == 'K' { "" } else { t.pax.get_cloned("size") ?? "" }
+    if given.is_empty() { return .Some(own) }
+    let n = std.text.parse_u64(given) catch { std.Malformed { .. } | std.Overflow => return .None }
+    .Some(n)
+}
+
+priv fn wkn_tar_entry(mut t: WknTar, h: [u8], body: [u8]) -> Option<()> {
+    let kind = h[156]
+    if kind == 'x' { t.pax = wkn_pax(body)? }
+    if kind == 'L' { t.long = wkn_tar_text(body) }
+    if kind == 'x' || kind == 'L' || kind == 'K' { return .Some(()) }
+    let name = non_empty(t.long, non_empty(t.pax.get_cloned("path") ?? "", wkn_tar_name(h)))
+    t.long = ""
+    t.pax = Map.new()
+    t.entries += 1
+    if t.entries > WKN_TAR_FILES || kind == '1' || kind == '2' { return .None }
+    if (kind != '0' && kind != 0) || (kind == 0 && name.ends_with("/")) { return .Some(()) }
+    let path = wkn_archive_path(name)?
+    t.total += body.len()
+    if t.total > WKN_TAR_BYTES { return .None }
+    let content: Vec<u8> = []
+    content.push_bytes(body)
+    wkn_put_file(mut t.files, SkillFile { path, content })
+    .Some(())
+}
+
+priv fn wkn_untar(d: [u8]) -> Option<Vec<SkillFile>> {
+    let t = WknTar {}
+    let at: u64 = 0
+    while at < d.len() {
+        if at + 512 > d.len() { return .None }
+        if wkn_zero_block(d, at) {
+            if at + 512 < d.len() && (at + 1024 > d.len() || !wkn_zero_block(d, at + 512)) { return .None }
+            break
+        }
+        let h = d[at..at + 512]
+        at += 512
+        if !wkn_tar_sum_ok(h) { return .None }
+        let size = wkn_tar_size(t, h)?
+        if size > d.len() - at { return .None }
+        wkn_tar_entry(mut t, h, d[at..at + size])?
+        at = std.num.min(d.len(), at + (size + 511) / 512 * 512)
+    }
+    .Some(t.files)
+}
+
+priv fn wkn_untar_gz(data: [u8]) -> Option<Vec<SkillFile>> {
+    match try std.compress.gzip.decompress(data, WKN_TAR_STREAM) {
+        .Ok(raw) => wkn_untar(raw)
+        .Err(_) => .None
+    }
+}

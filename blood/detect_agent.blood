@@ -1,9 +1,75 @@
 namespace skl
 
-pub fn detect_agent() -> str needs { World } { "" }
+priv const DA_TYPES: [(str, str); 14] = [
+    ("cursor", "cursor")
+    ("cursor-cli", "cursor")
+    ("claude", "claude-code")
+    ("claude-code", "claude-code")
+    ("cowork", "claude-code")
+    ("devin", "universal")
+    ("replit", "replit")
+    ("gemini", "gemini-cli")
+    ("codex", "codex")
+    ("antigravity", "antigravity")
+    ("antigravity-cli", "antigravity-cli")
+    ("augment-cli", "augment")
+    ("opencode", "opencode")
+    ("github-copilot", "github-copilot")
+]
 
-pub fn is_running_in_agent() -> bool needs { World } { false }
+priv const DA_SIGNALS: [(str, str); 13] = [
+    ("GEMINI_CLI", "gemini")
+    ("CODEX_SANDBOX", "codex")
+    ("CODEX_CI", "codex")
+    ("CODEX_THREAD_ID", "codex")
+    ("ANTIGRAVITY_AGENT", "antigravity")
+    ("AUGMENT_AGENT", "augment-cli")
+    ("OPENCODE_CLIENT", "opencode")
+    ("CLAUDECODE", "claude")
+    ("CLAUDE_CODE", "claude")
+    ("REPL_ID", "replit")
+    ("COPILOT_MODEL", "github-copilot")
+    ("COPILOT_ALLOW_ALL", "github-copilot")
+    ("COPILOT_GITHUB_TOKEN", "github-copilot")
+]
 
-pub fn agent_type_for(agent_name: str) -> Option<str> { .None }
+priv fn da_has(name: str) -> bool needs { App } { !App.env(name).is_empty() }
 
-pub fn is_ci() -> bool needs { App } { false }
+priv fn da_raw(devin_path: str) -> str needs { App, std.sys.Fs } {
+    let given = trim_space(App.env("AI_AGENT"))
+    if !given.is_empty() { return if given == "github-copilot-cli" { "github-copilot" } else { given } }
+    if da_has("CURSOR_TRACE_ID") { return "cursor" }
+    if da_has("CURSOR_AGENT") || App.env("CURSOR_EXTENSION_HOST_ROLE") == "agent-exec" { return "cursor-cli" }
+    for i in 0..DA_SIGNALS.len() {
+        if !da_has(DA_SIGNALS[i].0) { continue }
+        return if DA_SIGNALS[i].1 == "claude" && da_has("CLAUDE_CODE_IS_COWORK") { "cowork" } else { DA_SIGNALS[i].1.clone() }
+    }
+    if path_exists(devin_path) { "devin" } else { "" }
+}
+
+priv fn da_detect(devin_path: str) -> str needs { App, std.sys.Fs } {
+    let name = da_raw(devin_path)
+    if name != "cursor" && name != "cursor-cli" { return name }
+    let strong = !trim_space(App.env("CURSOR_AGENT")).is_empty() || App.env("CURSOR_EXTENSION_HOST_ROLE") == "agent-exec"
+    if strong { "cursor-cli" } else { "" }
+}
+
+pub fn detect_agent() -> str needs { World } { da_detect("/opt/.devin") }
+
+pub fn is_running_in_agent() -> bool needs { World } { !detect_agent().is_empty() }
+
+priv fn da_type(name: str) -> Option<str> {
+    for i in 0..DA_TYPES.len() { if DA_TYPES[i].0 == name { return .Some(DA_TYPES[i].1.clone()) } }
+    .None
+}
+
+pub fn agent_type_for(agent_name: str) -> Option<str> {
+    if da_type(agent_name) is .Some(found) { return .Some(found) }
+    let .Some((head, _)) = cut(agent_name, "_") else { return .None }
+    da_type(head)
+}
+
+pub fn is_ci() -> bool needs { App } {
+    for name in ["CI", "GITHUB_ACTIONS", "GITLAB_CI", "CIRCLECI", "TRAVIS", "BUILDKITE", "JENKINS_URL", "TEAMCITY_VERSION"] { if da_has(name) { return true } }
+    false
+}
