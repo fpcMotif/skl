@@ -1,0 +1,206 @@
+namespace skl
+
+priv struct FindRun { code: u8 = 0, out: str = "", err: str = "" }
+
+priv struct FindSetup { args: Vec<str> = [], keys: Vec<str> = [], tty: bool = false, routes: Vec<(str, HttpResp)> = [] }
+
+priv fn ft_run(setup: FindSetup) -> FindRun needs { PromptHost } {
+    let boot = test_boot("/nonexistent", [("SKILLS_API_URL", "https://api.test/")])
+    boot.stdin_tty = setup.tty
+    let got = FindRun {}
+    provide { App.Live(boot), Http.Fake(setup.routes.clone()), std.sys.Stdio.Capture, PromptTty(80, 24) } {
+        provide { PromptKeyStdio(setup.keys.clone()) } { got.code = run_find(setup.args, "/nonexistent/work") }
+        got.out = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "malformed" }
+        got.err = std.sys.Stdio.Capture.stderr_text() catch { std.Malformed { .. } => "malformed" }
+    }
+    got
+}
+
+priv fn ft_hit(name: str, installs: u64) -> str { "{\"id\":\"o/r/$name\",\"name\":\"$name\",\"source\":\"o/r\",\"installs\":$installs}" }
+
+priv fn ft_route(query: str, hits: Vec<str>) -> (str, HttpResp) { ("https://api.test/api/search?$query", page(200, "{\"skills\":[${std.text.join(hits, ",")}]}")) }
+
+priv fn ft_skill(name: str, installs: i64) -> FoundSkill { FoundSkill { name: name.clone(), slug: name.clone(), installs } }
+
+test "find options" {
+    let o = fd_parse_options(["react", "native", "--owner", "Vercel"])
+    assert o.query == "react native" && o.owner == "vercel" && o.errors.is_empty()
+    let p = fd_parse_options(["--owner=vercel-labs", "next", "-l", "--json"])
+    assert p.query == "next" && p.owner == "vercel-labs" && p.local && p.json && p.errors.is_empty()
+    let missing: Vec<Vec<str>> = [["react", "--owner"], ["react", "--owner="], ["react", "--owner", "-bad"]]
+    for args in missing {
+        let errors = fd_parse_options(args).errors.clone()
+        assert errors.len() == 1 && errors[0].format().contains("--owner requires a GitHub owner")
+    }
+    assert fd_parse_options(["react", "--owner", "not/an/owner"]).errors[0].format().contains("--owner must be a valid GitHub owner")
+    assert find_json_requested(["x", "-lj"]) && find_json_requested(["--json"])
+    assert !find_json_requested(["json"]) && !find_json_requested(["--", "--json"])
+}
+
+test "find owner names" {
+    for ok in ["a", "a-b", "9x", std.text.repeat("a", 39)] { assert fd_valid_owner(ok) }
+    for bad in ["", "-a", "a/b", "a_b", "é", std.text.repeat("a", 40)] { assert !fd_valid_owner(bad) }
+}
+
+test "find request address" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { App.Live(test_boot("/nonexistent", [("SKILLS_API_URL", "https://api.test//")])) } {
+            assert fd_url("a b&c=é/+~*", "acme") == "https://api.test/api/search?owner=acme&q=a+b%26c%3D%C3%A9%2F%2B~%2A"
+        }
+        provide { App.Live(test_boot("/nonexistent", [])) } { assert fd_url("x", "") == "https://skills.sh/api/search?q=x" }
+    }
+}
+
+test "find reply decoding" {
+    let item = JsonObj {}
+    item.set_str("id", "s")
+    item.set_str("Name", "\u{1b}[31mred")
+    item.set("source", .Null)
+    item.set("installs", std.json.Value.from_i64(7))
+    let found = fd_decode("{\"SKILLS\":[${json_pretty(item.value(), .Go)},null]} trailing")?
+    assert found.len() == 2 && found[0].name == "red" && found[0].slug == "s" && found[0].source == "" && found[0].installs == 7 && found[1].name == ""
+    for empty in ["{}", "null", "{\"skills\":null}"] { assert fd_decode(empty)?.is_empty() }
+    for bad in ["", "[]", "nope", "{\"skills\":{}}", "{\"skills\":[1]}", "{\"skills\":[{\"name\":1}]}", "{\"skills\":[{\"installs\":1.5}]}", "{\"skills\":[{\"installs\":\"1\"}]}"] {
+        let got: Option<Vec<FoundSkill>> = try fd_decode(bad)
+        assert got.is_none()
+    }
+}
+
+test "find install counts" {
+    let cases: Vec<(i64, str)> = [(0, ""), (-1, ""), (1, "1 install"), (2, "2 installs"), (999, "999 installs"), (1000, "1K installs"), (1500, "1.5K installs"), (732200, "732.2K installs"), (999999, "1000K installs"), (2000000, "2M installs"), (1250000, "1.3M installs")]
+    for c in cases { assert fd_installs(c.0) == c.1 }
+}
+
+test "find prints matches in service order" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let routes: Vec<(str, HttpResp)> = [ft_route("owner=acme&q=go", [ft_hit("two", 5), ft_hit("one", 1500)])]
+        let got = ft_run(FindSetup { args: ["go", "--owner", "ACME"], routes: routes.clone() })
+        assert got.code == 0 && got.err == ""
+        assert got.out == "Install with skl add <owner/repo@skill>\n\no/r@two 5 installs\n└ https://skills.sh/o/r/two\n\no/r@one 1.5K installs\n└ https://skills.sh/o/r/one\n\n"
+        let json = ft_run(FindSetup { args: ["go", "--owner", "acme", "--json"], routes })
+        assert json.out.starts_with("[\n  {\n    \"name\": \"two\",\n    \"slug\": \"o/r/two\",\n    \"source\": \"o/r\",\n    \"scope\": \"remote\",\n    \"installs\": 5\n  },\n")
+    }
+}
+
+test "find reports no matches" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert ft_run(FindSetup { args: ["zz", "--owner", "acme"] }).out == "No skills found for \"zz\" from owner \"acme\"\n"
+        assert ft_run(FindSetup { args: ["zz", "--json"] }).out == "[]\n"
+        assert ft_run(FindSetup { args: ["--json"], tty: true }).out == "[]\n"
+        assert ft_run(FindSetup { args: ["zz", "--local"] }).out == "No installed skills found for \"zz\"\n"
+        assert ft_run(FindSetup { args: ["zz", "--local", "--json"] }).out == "[]\n"
+    }
+}
+
+test "find without a query prints the tip" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = ft_run(FindSetup {})
+        assert got.code == 0
+        assert got.out == "Tip: if running in a coding agent, follow these steps:\n  1) skl find [query] [--owner <owner>]\n  2) skl add <owner/repo@skill>\n\nUsage: skl find <query> [--owner <owner>]\n"
+    }
+}
+
+test "find refuses a bad owner" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = ft_run(FindSetup { args: ["react", "--owner", "not/valid"] })
+        assert got.code == 1 && got.out == ""
+        assert got.err.contains("SKILLS_INVALID_OPTION_VALUE") && got.err.ends_with("Usage: skl find <query> [--owner <owner>]\n")
+    }
+}
+
+test "find falls back to partial matches" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let routes: Vec<(str, HttpResp)> = [
+            ft_route("q=sveltekit", [ft_hit("sveltekit-a", 100), ft_hit("both-hit", 50)])
+            ft_route("q=tailwind", [ft_hit("both-hit", 50), ft_hit("tailwind-b", 500)])
+        ]
+        let got = ft_run(FindSetup { args: ["sveltekit", "tailwind"], routes: routes.clone() }).out
+        assert got.contains("\n\nNo skills matched every term in \"sveltekit tailwind\". Partial matches:\n\no/r@both-hit 50 installs\n")
+        assert got.contains("o/r/both-hit\n\no/r@sveltekit-a 100 installs\n└ https://skills.sh/o/r/sveltekit-a\n\no/r@tailwind-b 500 installs\n")
+        routes.push(ft_route("q=sveltekit+tailwind", [ft_hit("exact", 1)]))
+        let mixed = ft_run(FindSetup { args: ["sveltekit", "tailwind"], routes }).out
+        assert mixed.contains("o/r/exact\n\nPartial matches (some terms of \"sveltekit tailwind\"):\n\no/r@both-hit")
+    }
+}
+
+test "find merges partial matches by hits, rank and installs" {
+    assert fd_terms("  a b\ta  c ") == ["a", "b", "c"] && fd_without(["a", "b", "c"], 1) == "a c"
+    let lists: Vec<Vec<FoundSkill>> = [[ft_skill("x", 1), ft_skill("seen", 9), ft_skill("y", 2)], [ft_skill("z", 5), ft_skill("y", 2)]]
+    let names: Vec<str> = []
+    for c in fd_candidates([ft_skill("seen", 9)], lists) { names.push(c.skill.name.clone()) }
+    assert names == ["y", "z", "x"]
+}
+
+test "find search caps merged results" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let many: Vec<str> = []
+        for i in 0..40 { many.push(ft_hit("s$i", 1)) }
+        let ten: Vec<str> = []
+        for i in 0..10 { ten.push(ft_hit("t$i", 1)) }
+        provide { App.Live(test_boot("/nonexistent", [("SKILLS_API_URL", "https://api.test")])), Http.Fake([ft_route("q=a", many), ft_route("q=c+d", ten)]) } {
+            let got = fd_search("a b", "")
+            assert got.exact == 0 && got.skills.len() == 25
+            assert fd_search("a", "").skills.len() == 40
+            assert fd_search("c d", "").exact == 10
+        }
+    }
+}
+
+test "local find matches names and descriptions" {
+    let s = InstalledSkill { name: "FindMe", description: "This is a highly searchable skill" }
+    assert fd_mentions(s, "findme") && fd_mentions(s, "searchable") && fd_mentions(s, "") && !fd_mentions(s, "notexist")
+}
+
+test "interactive find picks a skill" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let hits: Vec<str> = [ft_hit("react-one", 1500), ft_hit("react-two", 0)]
+        let boot = test_boot("/nonexistent", [("SKILLS_API_URL", "https://api.test")])
+        provide { App.Live(boot), Http.Fake([ft_route("owner=acme&q=re", hits)]), std.sys.Stdio.Capture, PromptTty(80, 24) } {
+            let picked = ""
+            provide { PromptKeyStdio(["r", "e", "\u{1b}[B", "\r"]) } { if fd_prompt(new_term(true), "acme") is .Some(s) { picked = s.name.clone() } }
+            assert picked == "react-two"
+            let frames = pt_frames(std.sys.Stdio.Capture.stdout_text()?)
+            let foot = "\nup/down navigate | enter select | esc cancel\n"
+            assert frames[0] == "Search skills: _\n\nStart typing to search (min 2 chars)\n$foot"
+            assert frames[1] == "Search skills: r_\n\nStart typing to search (min 2 chars)\n$foot"
+            assert frames[2] == "Search skills: re_\n\nSearching…\n$foot"
+            assert frames[3] == "Search skills: re_\n\n  > react-one o/r 1.5K installs\n    react-two o/r\n$foot"
+            assert frames[4] == "Search skills: re_\n\n    react-one o/r 1.5K installs\n  > react-two o/r\n$foot"
+        }
+    }
+}
+
+test "interactive find installs the picked skill" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let route: (str, HttpResp) = ("https://api.test/api/search?q=lo", page(200, "{\"skills\":[{\"id\":\"a/b/x\",\"name\":\"x\",\"source\":\"/nonexistent/source\"}]}"))
+        let got = ft_run(FindSetup { keys: ["lo", "\r"], tty: true, routes: [route] })
+        assert got.out.contains("\u{1b}[?25h\nInstalling x from /nonexistent/source...\n\n")
+        assert got.out.ends_with("\nDiscover more skills at https://skills.sh\n\n")
+    }
+    assert fd_owner_repo("a/b") && !fd_owner_repo("a/b/c") && !fd_owner_repo("a@x/b") && !fd_owner_repo("/b") && !fd_owner_repo("a")
+}
+
+test "interactive find cancel runs no pending search" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let routes: Vec<(str, HttpResp)> = [ft_route("q=ab", [ft_hit("late", 1)]), ft_route("q=abc", [ft_hit("late", 1)])]
+        for keys in ["\u{1b}", "\u{3}", "xy\u{7f}\u{7f}\r", "", "ab\u{1b}", "abc\r", "ab\u{3}"] {
+            let got = ft_run(FindSetup { keys: [keys.clone()], tty: true, routes: routes.clone() })
+            assert got.code == 0 && got.out.ends_with("\u{1b}[?25hSearch cancelled\n\n") && !got.out.contains("late")
+        }
+    }
+}
+
+test "find prompt ignores stale replies and debounces" {
+    let p = FindPrompt {}
+    assert fd_press(mut p, .Rune('r')) == .Draw && fd_press(mut p, .Rune('e')) == .Search
+    let first = p.round
+    assert fd_press(mut p, .Space) == .Search && p.query == "re "
+    assert !fd_accept(mut p, first, [ft_skill("old", 1)]) && p.results.is_empty() && p.loading
+    assert fd_accept(mut p, p.round, [ft_skill("a", 1), ft_skill("b", 1)]) && !p.loading
+    assert fd_press(mut p, .Down) == .Draw && fd_press(mut p, .Down) == .Draw && p.selected == 1
+    assert fd_press(mut p, .Rune(0xe9)) == .Ignore && fd_press(mut p, .Tab) == .Ignore && p.query == "re "
+    assert fd_press(mut p, .Enter) == .Pick && fd_press(mut p, .Escape) == .Cancel
+    for _ in 0..3 { let _ = fd_press(mut p, .Backspace) }
+    assert p.query == "" && p.results.is_empty() && fd_press(mut p, .Backspace) == .Ignore && fd_press(mut p, .Enter) == .Cancel
+    assert fd_debounce_ns("ab") == 250_000_000 && fd_debounce_ns("abc") == 200_000_000 && fd_debounce_ns("abcdefgh") == 150_000_000
+}

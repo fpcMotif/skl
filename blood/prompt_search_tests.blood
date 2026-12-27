@@ -1,0 +1,127 @@
+namespace skl
+
+priv fn st_items(names: Vec<str>) -> Vec<SearchItem> {
+    let items: Vec<SearchItem> = []
+    for n in names { items.push(SearchItem { label: n.clone(), detail: "$n does things" }) }
+    items
+}
+
+priv fn st_ask(keys: Vec<str>, o: SearchMultiSelectOptions) -> PromptRun needs { PromptHost } {
+    let ask = o.clone()
+    if ask.items.is_empty() { ask.items = st_items(["alpha", "beta", "gamma"]) }
+    if ask.message.is_empty() { ask.message = "Select skills to install" }
+    pt_ask(keys, .Search(ask))
+}
+
+priv fn st_answer(keys: Vec<str>, o: SearchMultiSelectOptions) -> str needs { PromptHost } { st_ask(keys, o).answer }
+
+priv const ST_DOWN: str = "\u{1b}[B"
+priv const ST_UP: str = "\u{1b}[A"
+
+test "search select moves and toggles" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert st_answer(["\r"], SearchMultiSelectOptions { initial: [2] }) == "2"
+        assert st_answer([ST_DOWN, " ", "\r"], SearchMultiSelectOptions {}) == "1"
+        assert st_answer([ST_DOWN, ST_DOWN, " ", ST_UP, ST_UP, " ", "\r"], SearchMultiSelectOptions {}) == "2,0"
+        assert st_answer([ST_UP, ST_UP, " ", "\r"], SearchMultiSelectOptions {}) == "0"
+        assert st_answer([ST_DOWN, ST_DOWN, ST_DOWN, ST_DOWN, " ", "\r"], SearchMultiSelectOptions {}) == "2"
+        assert st_answer([" ", "\u{1b}"], SearchMultiSelectOptions {}) == "cancelled"
+        assert st_answer(["\u{3}"], SearchMultiSelectOptions {}) == "cancelled"
+        assert st_answer([], SearchMultiSelectOptions {}) == "cancelled"
+    }
+}
+
+test "search select filters" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert st_answer(["g", "a", " ", "\r"], SearchMultiSelectOptions {}) == "2"
+        assert st_answer(["B", "E", " ", "\r"], SearchMultiSelectOptions {}) == "1"
+        assert st_answer(["g", "x", "\u{7f}", " ", "\r"], SearchMultiSelectOptions {}) == "2"
+        assert st_answer(["g", " ", "\r"], SearchMultiSelectOptions { no_search: true }) == "0"
+        let agents: Vec<SearchItem> = [SearchItem { value: "claude-code", label: "Claude Code" }, SearchItem { value: "codex", label: "Codex" }]
+        assert st_answer(["claude-", " ", "\r"], SearchMultiSelectOptions { items: agents }) == "0"
+    }
+}
+
+test "search select all" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert st_answer(["\u{1}", "\r"], SearchMultiSelectOptions {}) == "0,1,2"
+        assert st_answer(["\u{1}", "\r"], SearchMultiSelectOptions { initial: [0, 1, 2] }) == ""
+        assert st_answer(["m", "\u{1}", "\r"], SearchMultiSelectOptions { initial: [0] }) == "0,2"
+        assert st_answer([" ", "\r"], SearchMultiSelectOptions { select_all: true }) == "0,1,2"
+        assert st_answer([" ", ST_DOWN, " ", "\r"], SearchMultiSelectOptions { select_all: true, initial: [0, 1, 2] }) == "0"
+    }
+}
+
+test "search select can require a choice" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert st_answer(["\r", " ", "\r"], SearchMultiSelectOptions { required: true }) == "0"
+        let locked = LockedSection { title: "U", items: [SearchItem { label: "L" }] }
+        assert st_answer(["\r"], SearchMultiSelectOptions { required: true, locked: .Some(locked) }) == ""
+    }
+}
+
+test "search select frames with a locked section" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let items: Vec<SearchItem> = [
+            SearchItem { value: "cursor", label: "Cursor", hint: ".cursor/skills" }
+            SearchItem { value: "windsurf", label: "Windsurf", hint: ".windsurf/skills" }
+        ]
+        let locked = LockedSection { title: "Universal (.agents/skills)", items: [SearchItem { value: "codex", label: "Codex" }], hidden_count: 2 }
+        let got = st_ask(["w", " ", "\r"], SearchMultiSelectOptions { message: "Which agents do you want to install to?", items: items.clone(), locked: .Some(locked), initial: [0] })
+        assert got.answer == "0,1"
+        let frames = pt_frames(got.text)
+        assert frames[0] == "◆  Which agents do you want to install to?\n│\n│  ── Universal (.agents/skills) ── always included ────────────\n│    • Codex\n│    …and 2 more\n│\n│  ── Additional agents ─────────────────────────────\n│  Search:  \n│  ↑↓ move, space select, ctrl+a select all, enter confirm\n│\n│ ❯ ● Cursor (.cursor/skills)\n│   ○ Windsurf (.windsurf/skills)\n│\n│  Selected: Codex, Cursor\n└\n"
+        assert frames[1].contains("│  Search: w \n") && !frames[1].contains("Cursor (") && frames[1].contains("│ ❯ ○ Windsurf")
+        assert frames[frames.len() - 1] == "◇  Which agents do you want to install to?\n│  Codex, Cursor, Windsurf\n"
+        let none = pt_frames(st_ask(["z", "\u{1b}"], SearchMultiSelectOptions { message: "m", items }).text)
+        assert none[1].contains("│  No matches found\n") && none[1].contains("Selected: (none)")
+        assert none[2] == "■  m\n│  Cancelled\n"
+    }
+}
+
+test "search select shows the select all row and details" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = SearchMultiSelectOptions { items: st_items(["alpha", "beta"]), required: true, select_all: true, show_detail: true, hide_selected_summary: true, max_visible: 20 }
+        let frames = pt_frames(st_ask([ST_DOWN, " ", "\r"], o).text)
+        assert frames[0].ends_with("│ ❯ ○ Select All (0/2)\n│   ────────────────────────────────────\n│   ○ alpha\n│   ○ beta\n│\n│  Description\n│  Select or clear all 2 skills.\n│  \n└\n")
+        assert frames[2].contains("│   ◐ Select All (1/2)") && frames[2].contains("│ ❯ ● alpha") && frames[2].contains("│  alpha does things\n")
+        assert !frames[2].contains("Selected:")
+    }
+}
+
+test "search select groups fold and select" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let items: Vec<SearchItem> = [
+            SearchItem { label: "a1", group: "Alpha", detail: "first" }
+            SearchItem { label: "a2", group: "Alpha" }
+            SearchItem { label: "lone" }
+            SearchItem { label: "b1", group: "Beta" }
+        ]
+        let keys: Vec<str> = [" ", ST_DOWN, "\u{1b}[D", ST_DOWN, ST_DOWN, " ", ST_UP, ST_UP, "\u{1b}[C", "q", "\r"]
+        let got = st_ask(keys, SearchMultiSelectOptions { items, no_search: true, select_groups: true, show_detail: true, hide_selected_summary: true })
+        assert got.answer == "0,1,3"
+        let frames = pt_frames(got.text)
+        assert frames[0].contains("│ ❯ ▾ ○ Alpha\n│   ├─ ○ a1\n│   └─ ○ a2\n│   ○ lone\n│   ▾ ○ Beta\n│   └─ ○ b1\n")
+        assert frames[0].contains("│  Select all 2 skills in Alpha.\n") && frames[0].contains("│  ↑↓ move, ←→ collapse/expand, space select, enter confirm\n")
+        assert !frames[0].contains("Search:")
+        assert frames[3].contains("│ ❯ ▸ ● Alpha\n│   ○ lone\n")
+        assert frames[frames.len() - 2].contains("│ ❯ ▾ ● Alpha\n│   ├─ ● a1\n")
+    }
+}
+
+test "search select fits short terminals" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let names: Vec<str> = []
+        for i in 0..30 { names.push("skill-$i") }
+        let o = SearchMultiSelectOptions { message: "m", items: st_items(names), max_visible: 20, show_detail: true }
+        let first = pt_frames(pt_run(PromptSetup { keys: ["\u{1b}"], rows: 10 }, .Search(o)).text)[0].clone()
+        assert first.split("\n").len() <= 10
+        assert first.contains("↓ ") && !first.contains("Description") && first.contains("Selected:")
+    }
+}
+
+test "details wrap and pad" {
+    assert ps_detail_lines("  one two\tthree   four five six ", 9, 2, "…") == ["one two", "three…"]
+    assert ps_detail_lines("", 10, 2, "…") == ["", ""]
+    assert ps_detail_lines("abcdefghij", 4, 2, "...") == ["abcd", "e..."]
+}

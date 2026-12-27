@@ -1,0 +1,250 @@
+namespace skl
+
+priv fn PromptOption.title(o: PromptOption) -> str { non_empty(o.label, o.value) }
+
+@derive(Copy, Eq)
+priv enum PromptMove { Stay, Back, Forward }
+
+priv fn pr_move_of(k: PromptKey) -> PromptMove {
+    match k {
+        .Up | .Left => .Back
+        .Down | .Right => .Forward
+        .Rune(c) => if c == 'k' || c == 'h' { .Back } else if c == 'j' || c == 'l' { .Forward } else { .Stay }
+        _ => .Stay
+    }
+}
+
+priv fn pr_is_letter(k: PromptKey, lower: u32) -> bool { if k is .Rune(c) { (c | 32) == lower } else { false } }
+
+priv fn pr_step_enabled(from: u64, way: PromptMove, options: Vec<PromptOption>) -> u64 {
+    let n = options.len()
+    let at = from
+    for _ in 0..n {
+        at = if way == .Forward { (at + 1) % n } else { (at + n - 1) % n }
+        if !options[at].disabled { return at }
+    }
+    from
+}
+
+priv fn pr_start_at(options: Vec<PromptOption>, value: str) -> u64 {
+    let at: u64 = 0
+    for i in 0..options.len() {
+        if options[i].value == value {
+            at = i
+            break
+        }
+    }
+    if at < options.len() && options[at].disabled { pr_step_enabled(at, .Forward, options) } else { at }
+}
+
+@derive(Copy)
+priv struct OptionWindow { from: u64 = 0, to: u64 = 0, above: bool = false, below: bool = false }
+
+priv fn pr_window(n: u64, cursor: u64, max_items: u64, used_rows: u64, rows: u64) -> OptionWindow {
+    let room = if rows == 0 { std.u64.MAX } else if rows > used_rows { rows - used_rows } else { 0 }
+    if max_items > 0 { room = std.num.min(room, max_items) }
+    room = std.num.max(room, 5)
+    if room >= n { return OptionWindow { to: n } }
+    let from = if cursor + 3 >= room { std.num.min(cursor + 3 - room, n - room) } else { 0 }
+    let above = from > 0
+    let below = from + room < n
+    OptionWindow { from: if above { from + 1 } else { from }, to: if below { from + room - 1 } else { from + room }, above, below }
+}
+
+priv fn pr_push_options(mut lines: Vec<str>, t: Term, bar: str, win: OptionWindow, row: u64 -> str) {
+    let more = "$bar${t.paint("...", [.Dim])}"
+    if win.above { lines.push(more.clone()) }
+    for i in win.from..win.to { pr_push_prefixed(mut lines, row(i), bar, bar) }
+    if win.below { lines.push(more) }
+}
+
+priv fn pr_push_help(mut lines: Vec<str>, t: Term, keys: Vec<(str, str)>) {
+    let g = pr_glyphs(t)
+    let parts: Vec<str> = []
+    for k in keys { parts.push("${t.paint(k.0, [.Dim])} ${k.1}") }
+    lines.push("${t.paint(g.bar, [.Cyan])}  ${std.text.join(parts, g.sep)}")
+    lines.push(t.paint(g.bar_end, [.Cyan]))
+}
+
+priv struct ConfirmPrompt { o: ConfirmOptions, value: bool = true, phase: PromptPhase = .Active }
+
+priv fn pr_confirm(o: ConfirmOptions) -> ConfirmPrompt { ConfirmPrompt { o: o.clone(), value: !o.default_no } }
+
+priv impl PromptWidget for ConfirmPrompt {
+    fn phase(w: ConfirmPrompt) -> PromptPhase { w.phase }
+    fn press(mut w: ConfirmPrompt, k: PromptKey) -> bool {
+        if pr_is_cancel(k) { w.phase = .Cancel }
+        else if k == .Enter { w.phase = .Submit }
+        else if pr_is_letter(k, 'y') || pr_is_letter(k, 'n') {
+            w.value = pr_is_letter(k, 'y')
+            w.phase = .Submit
+        }
+        else if pr_move_of(k) != .Stay { w.value = !w.value }
+        true
+    }
+    fn frame(w: ConfirmPrompt, t: Term, size: PromptSize) -> Vec<str> {
+        let g = pr_glyphs(t)
+        let gray = t.paint(g.bar, [.Gray])
+        let lines: Vec<str> = [gray.clone()]
+        pr_push_prefixed(mut lines, w.o.message, "${pr_phase_symbol(t, w.phase)}  ", "$gray  ")
+        let yes = non_empty(w.o.active, "Yes")
+        let no = non_empty(w.o.inactive, "No")
+        let chosen = if w.value { yes.clone() } else { no.clone() }
+        if w.phase == .Submit { lines.push("$gray  ${t.paint(chosen, [.Dim])}") }
+        if w.phase == .Cancel {
+            lines.push("$gray  ${t.paint(chosen, [.Strike, .Dim])}")
+            lines.push(gray)
+        }
+        if w.phase != .Active { return lines }
+        let on = "${t.paint(g.radio_on, [.Green])} $chosen"
+        let off = "${t.paint(g.radio_off, [.Dim])} ${t.paint(if w.value { no } else { yes }, [.Dim])}"
+        let slash = t.paint("/", [.Dim])
+        let bar = t.paint(g.bar, [.Cyan])
+        lines.push(if w.value { "$bar  $on $slash $off" } else { "$bar  $off $slash $on" })
+        lines.push(t.paint(g.bar_end, [.Cyan]))
+        lines
+    }
+}
+
+pub fn Term.confirm(t: Term, o: ConfirmOptions) -> bool needs { Session } fails { Fault } {
+    let w = pr_confirm(o)
+    pr_run(t, mut w)?
+    w.value
+}
+
+priv struct SelectPrompt { o: SelectOptions, cursor: u64 = 0, phase: PromptPhase = .Active }
+
+priv fn pr_select(o: SelectOptions) -> SelectPrompt { SelectPrompt { o: o.clone(), cursor: pr_start_at(o.options, o.initial) } }
+
+priv fn pr_select_row(t: Term, g: PromptGlyphs, o: PromptOption, active: bool) -> str {
+    if o.disabled { return "${t.paint(g.radio_off, [.Gray])} ${pr_paint_lines(t, o.title(), [.Gray])}${t.hint(o.hint)}" }
+    if active { return "${t.paint(g.radio_on, [.Green])} ${o.title()}${t.hint(o.hint)}" }
+    "${t.paint(g.radio_off, [.Dim])} ${pr_paint_lines(t, o.title(), [.Dim])}"
+}
+
+priv impl PromptWidget for SelectPrompt {
+    fn phase(w: SelectPrompt) -> PromptPhase { w.phase }
+    fn press(mut w: SelectPrompt, k: PromptKey) -> bool {
+        let way = pr_move_of(k)
+        if pr_is_cancel(k) { w.phase = .Cancel }
+        else if k == .Enter { if !w.o.options.is_empty() { w.phase = .Submit } }
+        else if way != .Stay { w.cursor = pr_step_enabled(w.cursor, way, w.o.options) }
+        true
+    }
+    fn frame(w: SelectPrompt, t: Term, size: PromptSize) -> Vec<str> {
+        let g = pr_glyphs(t)
+        let gray = t.paint(g.bar, [.Gray])
+        let lines: Vec<str> = [gray.clone()]
+        pr_push_prefixed(mut lines, w.o.message, "${pr_phase_symbol(t, w.phase)}  ", "${t.paint(g.bar, [pr_phase_style(w.phase)])}  ")
+        if w.phase != .Active {
+            let label = if w.o.options.is_empty() { "" } else { w.o.options[w.cursor].title() }
+            let shown = pr_paint_lines(t, label, if w.phase == .Submit { [.Dim] } else { [.Strike, .Dim] })
+            pr_push_prefixed(mut lines, shown, "$gray  ", "$gray  ")
+            if w.phase == .Cancel { lines.push(gray) }
+            return lines
+        }
+        let win = pr_window(w.o.options.len(), w.cursor, w.o.max_items, lines.len() + 4, size.rows)
+        pr_push_options(mut lines, t, "${t.paint(g.bar, [.Cyan])}  ", win) { i => pr_select_row(t, g, w.o.options[i], i == w.cursor) }
+        pr_push_help(mut lines, t, [(g.arrows, "to navigate"), ("Enter:", "confirm")])
+        lines
+    }
+}
+
+pub fn Term.select(t: Term, o: SelectOptions) -> str needs { Session } fails { Fault } {
+    let w = pr_select(o)
+    pr_run(t, mut w)?
+    w.o.options[w.cursor].value.clone()
+}
+
+priv struct MultiPrompt { o: MultiSelectOptions, on: Vec<str> = [], cursor: u64 = 0, phase: PromptPhase = .Active }
+
+priv fn pr_multi(o: MultiSelectOptions) -> MultiPrompt {
+    MultiPrompt { o: o.clone(), on: o.initial.clone(), cursor: pr_start_at(o.options, o.cursor_at) }
+}
+
+priv fn pr_multi_values(w: MultiPrompt) -> Vec<str> {
+    let values: Vec<str> = []
+    for o in w.o.options { if w.on.contains(o.value) { values.push(o.value.clone()) } }
+    values
+}
+
+priv fn pr_multi_toggle(mut w: MultiPrompt) {
+    if w.o.options.is_empty() || w.o.options[w.cursor].disabled { return }
+    let value = w.o.options[w.cursor].value.clone()
+    if w.on.contains(value) { w.on.retain { v => v != value } } else { w.on.push(value) }
+}
+
+priv fn pr_multi_all(mut w: MultiPrompt) {
+    let enabled: Vec<str> = []
+    for o in w.o.options { if !o.disabled { enabled.push(o.value.clone()) } }
+    w.on = if pr_multi_values(w).len() == enabled.len() { [] } else { enabled }
+}
+
+priv fn pr_multi_invert(mut w: MultiPrompt) {
+    let next: Vec<str> = []
+    for o in w.o.options { if !o.disabled && !w.on.contains(o.value) { next.push(o.value.clone()) } }
+    w.on = next
+}
+
+priv fn pr_multi_row(t: Term, g: PromptGlyphs, o: PromptOption, active: bool, on: bool) -> str {
+    if o.disabled { return "${t.paint(g.check_off, [.Gray])} ${pr_paint_lines(t, o.title(), [.Strike, .Gray])}${t.hint(o.hint)}" }
+    let label = if active { o.title() } else { pr_paint_lines(t, o.title(), [.Dim]) }
+    if on { return "${t.paint(g.check_on, [.Green])} $label${t.hint(o.hint)}" }
+    if active { "${t.paint(g.check_active, [.Cyan])} $label${t.hint(o.hint)}" } else { "${t.paint(g.check_off, [.Dim])} $label" }
+}
+
+priv fn pr_multi_picked(t: Term, w: MultiPrompt, styles: Vec<Style>) -> str {
+    let parts: Vec<str> = []
+    for o in w.o.options { if w.on.contains(o.value) { parts.push(pr_paint_lines(t, o.title(), styles)) } }
+    std.text.join(parts, t.paint(", ", [.Dim]))
+}
+
+priv fn pr_push_refusal(mut lines: Vec<str>, t: Term, g: PromptGlyphs) {
+    lines.push("${t.paint(g.bar_end, [.Yellow])}  ${t.paint("Please select at least one option.", [.Yellow])}")
+    let s = "   ${t.paint("Press ", [.Dim])}${t.paint(" space ", [.Inverse])}${t.paint(" to select, ", [.Dim])}"
+    s.push("${t.paint(" enter ", [.Inverse])}${t.paint(" to submit", [.Dim])}")
+    lines.push(s)
+}
+
+priv impl PromptWidget for MultiPrompt {
+    fn phase(w: MultiPrompt) -> PromptPhase { w.phase }
+    fn press(mut w: MultiPrompt, k: PromptKey) -> bool {
+        w.phase = .Active
+        let way = pr_move_of(k)
+        if pr_is_cancel(k) { w.phase = .Cancel }
+        else if k == .Enter { w.phase = if w.o.optional || !pr_multi_values(w).is_empty() { .Submit } else { .Error } }
+        else if way != .Stay { w.cursor = pr_step_enabled(w.cursor, way, w.o.options) }
+        else if k == .Space { pr_multi_toggle(mut w) }
+        else if k == .CtrlA || pr_is_letter(k, 'a') { pr_multi_all(mut w) }
+        else if pr_is_letter(k, 'i') { pr_multi_invert(mut w) }
+        true
+    }
+    fn frame(w: MultiPrompt, t: Term, size: PromptSize) -> Vec<str> {
+        let g = pr_glyphs(t)
+        let gray = t.paint(g.bar, [.Gray])
+        let lines: Vec<str> = [gray.clone()]
+        let bar = "${t.paint(g.bar, [pr_phase_style(w.phase)])}  "
+        pr_push_prefixed(mut lines, w.o.message, "${pr_phase_symbol(t, w.phase)}  ", bar)
+        if w.phase == .Submit {
+            pr_push_prefixed(mut lines, non_empty(pr_multi_picked(t, w, [.Dim]), t.paint("none", [.Dim])), "$gray  ", "$gray  ")
+            return lines
+        }
+        if w.phase == .Cancel {
+            let shown = pr_multi_picked(t, w, [.Strike, .Dim])
+            if !trim_space(shown).is_empty() { pr_push_prefixed(mut lines, shown, "$gray  ", "$gray  ") }
+            lines.push(gray)
+            return lines
+        }
+        let win = pr_window(w.o.options.len(), w.cursor, w.o.max_items, lines.len() + 4, size.rows)
+        pr_push_options(mut lines, t, bar, win) { i => pr_multi_row(t, g, w.o.options[i], i == w.cursor, w.on.contains(w.o.options[i].value)) }
+        if w.phase == .Error { pr_push_refusal(mut lines, t, g) }
+        else { pr_push_help(mut lines, t, [(g.arrows, "to navigate"), ("Space:", "select"), ("Enter:", "confirm")]) }
+        lines
+    }
+}
+
+pub fn Term.multi_select(t: Term, o: MultiSelectOptions) -> Vec<str> needs { Session } fails { Fault } {
+    let w = pr_multi(o)
+    pr_run(t, mut w)?
+    pr_multi_values(w)
+}

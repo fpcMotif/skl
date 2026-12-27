@@ -1,0 +1,364 @@
+namespace skl
+
+priv struct SearchEntry { group: str = "", members: Vec<u64> = [], item: u64 = 0, heading: bool = false, folded: bool = false }
+
+priv struct SearchPrompt {
+    o: SearchMultiSelectOptions
+    lowered: Vec<(str, str)> = []
+    on: Vec<bool> = []
+    order: Vec<u64> = []
+    query: str = ""
+    cursor: u64 = 0
+    folded: Vec<str> = []
+    list: Vec<u64> = []
+    entries: Vec<SearchEntry> = []
+    phase: PromptPhase = .Active
+}
+
+priv fn ps_start(o: SearchMultiSelectOptions) -> SearchPrompt {
+    let w = SearchPrompt { o: o.clone() }
+    for it in o.items {
+        w.lowered.push((std.text.lower(it.label), std.text.lower(it.value)))
+        w.on.push(false)
+    }
+    if w.o.max_visible == 0 { w.o.max_visible = 8 }
+    if w.o.detail_lines == 0 { w.o.detail_lines = 2 }
+    ps_mark(mut w, o.initial, true)
+    ps_refresh(mut w)
+    w
+}
+
+priv fn ps_all(w: SearchPrompt) -> Vec<u64> {
+    let all: Vec<u64> = []
+    for i in 0..w.o.items.len() { all.push(i) }
+    all
+}
+
+priv fn ps_filtered(w: SearchPrompt) -> Vec<u64> {
+    let q = std.text.lower(w.query)
+    if q.is_empty() { return ps_all(w) }
+    let hits: Vec<u64> = []
+    for i in 0..w.lowered.len() { if w.lowered[i].0.contains(q) || w.lowered[i].1.contains(q) { hits.push(i) } }
+    hits
+}
+
+priv fn ps_entries(items: Vec<SearchItem>, list: Vec<u64>, grouped: bool, folded: Vec<str>) -> Vec<SearchEntry> {
+    let entries: Vec<SearchEntry> = []
+    let k: u64 = 0
+    while k < list.len() {
+        let group = items[list[k]].group.clone()
+        if !grouped || group.is_empty() {
+            entries.push(SearchEntry { item: list[k] })
+            k += 1
+            continue
+        }
+        let members: Vec<u64> = []
+        while k < list.len() && items[list[k]].group == group {
+            members.push(list[k])
+            k += 1
+        }
+        let hidden = folded.contains(group)
+        entries.push(SearchEntry { group, members: members.clone(), heading: true, folded: hidden })
+        if !hidden { for m in members { entries.push(SearchEntry { item: m }) } }
+    }
+    entries
+}
+
+priv fn ps_refresh(mut w: SearchPrompt) {
+    w.list = ps_filtered(w)
+    w.entries = ps_entries(w.o.items, w.list, w.o.select_groups, w.folded)
+}
+
+priv fn ps_mark(mut w: SearchPrompt, list: Vec<u64>, on: bool) {
+    for i in list {
+        if i >= w.on.len() || w.on[i] == on { continue }
+        w.on[i] = on
+        if on { w.order.push(i) }
+    }
+    if on { return }
+    let kept: Vec<u64> = []
+    for i in w.order { if w.on[i] { kept.push(i) } }
+    w.order = kept
+}
+
+priv fn ps_count(w: SearchPrompt, list: Vec<u64>) -> u64 {
+    let n: u64 = 0
+    for i in list { if w.on[i] { n += 1 } }
+    n
+}
+
+priv fn ps_toggle(mut w: SearchPrompt, list: Vec<u64>) { ps_mark(mut w, list, ps_count(w, list) < list.len()) }
+
+priv fn ps_offset(w: SearchPrompt) -> u64 { if w.o.select_all && !w.o.items.is_empty() { 1 } else { 0 } }
+
+priv fn ps_current(w: SearchPrompt) -> Option<u64> {
+    let offset = ps_offset(w)
+    if w.cursor >= offset && w.cursor - offset < w.entries.len() { .Some(w.cursor - offset) } else { .None }
+}
+
+priv fn ps_locked(w: SearchPrompt) -> Vec<str> {
+    let labels: Vec<str> = []
+    if w.o.locked is .Some(s) { for it in s.items { labels.push(it.label.clone()) } }
+    labels
+}
+
+priv fn ps_unfold(mut w: SearchPrompt) -> bool {
+    let .Some(at) = ps_current(w) else { return false }
+    if !w.entries[at].heading || !w.entries[at].folded { return false }
+    let group = w.entries[at].group.clone()
+    w.folded.retain { g => g != group }
+    ps_refresh(mut w)
+    true
+}
+
+priv fn ps_fold(mut w: SearchPrompt) -> bool {
+    let .Some(at) = ps_current(w) else { return false }
+    let group = if w.entries[at].heading { w.entries[at].group.clone() } else { w.o.items[w.entries[at].item].group.clone() }
+    if !w.o.select_groups || group.is_empty() { return false }
+    if !w.folded.contains(group) { w.folded.push(group.clone()) }
+    ps_refresh(mut w)
+    for i in 0..w.entries.len() {
+        if w.entries[i].heading && w.entries[i].group == group {
+            w.cursor = i + ps_offset(w)
+            break
+        }
+    }
+    true
+}
+
+priv fn ps_space(mut w: SearchPrompt) {
+    if ps_offset(w) == 1 && w.cursor == 0 {
+        ps_toggle(mut w, ps_all(w))
+        return
+    }
+    let .Some(at) = ps_current(w) else { return }
+    ps_toggle(mut w, if w.entries[at].heading { w.entries[at].members.clone() } else { [w.entries[at].item] })
+}
+
+priv fn ps_requery(mut w: SearchPrompt, query: str) {
+    w.query = query.clone()
+    w.cursor = 0
+    ps_refresh(mut w)
+}
+
+priv fn ps_enter(mut w: SearchPrompt) -> bool {
+    if w.o.required && w.order.is_empty() && ps_locked(w).is_empty() { return false }
+    w.phase = .Submit
+    true
+}
+
+priv fn ps_detail_lines(detail: str, width: u64, max_lines: u64, ellipsis: str) -> Vec<str> {
+    let left = trim_space(ps_squeeze(detail))
+    let lines: Vec<str> = Vec.with_capacity(max_lines)
+    while !left.is_empty() && lines.len() < max_lines {
+        let line = pr_cut_plain(left, width)
+        let at = line.len()
+        if at < left.len() {
+            let space = last_index_of(line, " ") ?? 0
+            if space > 0 { at = space }
+        }
+        lines.push(if at < line.len() { trim_end_byte(line[0..at], ' ') } else { line.clone() })
+        left = trim_start_byte(left[at..left.len()], ' ')
+    }
+    if !left.is_empty() && !lines.is_empty() {
+        let tail = pr_text_width(ellipsis)
+        let last = lines.len() - 1
+        lines[last] = "${trim_end_byte(pr_cut_plain(lines[last], if width > tail { width - tail } else { 0 }), ' ')}$ellipsis"
+    }
+    while lines.len() < max_lines { lines.push("") }
+    lines
+}
+
+priv fn ps_squeeze(text: str) -> str {
+    let s = std.text.with_capacity(text.len())
+    let gap = false
+    for c in text.chars() {
+        let blank = c == 32 || c == 9 || c == 10 || c == 12 || c == 13
+        if !blank { std.text.push_scalar(mut s, c) } else if !gap { s.push(" ") }
+        gap = blank
+    }
+    s
+}
+
+priv struct SearchView { t: Term, g: PromptGlyphs, bar: str, rule: str }
+
+priv fn SearchView.radio(v: SearchView, n: u64, total: u64) -> str {
+    if n == 0 { return v.t.paint(v.g.search_off, [.Dim]) }
+    if n == total { v.t.paint(v.g.search_on, [.Green]) } else { v.t.paint(v.g.search_partial, [.Yellow]) }
+}
+
+priv fn SearchView.pointer(v: SearchView, active: bool) -> str { if active { v.t.paint(v.g.pointer, [.Cyan]) } else { " " } }
+
+priv fn SearchView.heading(v: SearchView, text: str, active: bool) -> str { v.t.paint(text, if active { [.Underline, .Bold] } else { [.Bold] }) }
+
+priv fn SearchView.dim(v: SearchView, text: str) -> str { v.t.paint(text, [.Dim]) }
+
+priv fn ps_push_locked(mut lines: Vec<str>, v: SearchView, s: LockedSection) {
+    lines.push(v.bar.clone())
+    let title = "${v.t.paint(s.title, [.Bold])} ${v.dim("${v.g.bar_h}${v.g.bar_h} always included")}"
+    lines.push("${v.bar}  ${v.rule}${v.rule} $title ${std.text.repeat(v.rule, 12)}")
+    for it in s.items { lines.push("${v.bar}    ${v.t.paint(v.g.bullet, [.Green])} ${v.t.paint(it.label, [.Bold])}") }
+    if s.hidden_count > 0 { lines.push("${v.bar}    ${v.dim("${v.g.ellipsis}and ${s.hidden_count} more")}") }
+    lines.push(v.bar.clone())
+    lines.push("${v.bar}  ${v.rule}${v.rule} ${v.t.paint("Additional agents", [.Bold])} ${std.text.repeat(v.rule, 29)}")
+}
+
+priv fn ps_push_head(mut lines: Vec<str>, v: SearchView, w: SearchPrompt) {
+    if w.o.locked is .Some(s) { if !s.items.is_empty() { ps_push_locked(mut lines, v, s) } }
+    if !w.o.no_search {
+        lines.push("${v.bar}  ${v.dim("Search:")} ${w.query}${v.t.paint(" ", [.Inverse])}")
+        lines.push("${v.bar}  ${v.dim("${v.g.up_down} move, space select, ctrl+a select all, enter confirm")}")
+        lines.push(v.bar.clone())
+    }
+    if ps_offset(w) == 0 { return }
+    let n = w.order.len()
+    let total = w.o.items.len()
+    let active = w.cursor == 0
+    lines.push("${v.bar} ${v.pointer(active)} ${v.radio(n, total)} ${v.heading("Select All", active)} ${v.dim("($n/$total)")}")
+    lines.push("${v.bar}   ${std.text.repeat(v.rule, 36)}")
+}
+
+priv fn ps_detail(w: SearchPrompt) -> str {
+    let .Some(at) = ps_current(w) else { return if ps_offset(w) == 1 && w.cursor == 0 { "Select or clear all ${w.o.items.len()} skills." } else { "" } }
+    if w.entries[at].heading { return "Select all ${w.entries[at].members.len()} skills in ${w.entries[at].group}." }
+    w.o.items[w.entries[at].item].detail.clone()
+}
+
+priv fn ps_summary(v: SearchView, w: SearchPrompt) -> str {
+    let labels = ps_labels(w)
+    if labels.is_empty() { return "${v.bar}  ${v.dim("Selected: (none)")}" }
+    let shown = std.text.join(labels.slice(0, std.num.min(labels.len(), 3)), ", ")
+    if labels.len() > 3 { shown.push(" +${labels.len() - 3} more") }
+    "${v.bar}  ${v.t.paint("Selected:", [.Green])} $shown"
+}
+
+priv fn ps_labels(w: SearchPrompt) -> Vec<str> {
+    let labels = ps_locked(w)
+    for i in 0..w.on.len() { if w.on[i] { labels.push(w.o.items[i].label.clone()) } }
+    labels
+}
+
+@derive(Copy)
+priv struct SearchPanes { detail: bool, summary: bool }
+
+priv fn ps_footer(v: SearchView, w: SearchPrompt, panes: SearchPanes, cols: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    if panes.detail {
+        lines.push(v.bar.clone())
+        lines.push("${v.bar}  ${v.dim("Description")}")
+        for l in ps_detail_lines(ps_detail(w), if cols > 6 { cols - 5 } else { 1 }, w.o.detail_lines, v.g.ellipsis) { lines.push("${v.bar}  ${v.dim(l)}") }
+    }
+    if panes.summary {
+        lines.push(v.bar.clone())
+        lines.push(ps_summary(v, w))
+    }
+    if w.o.no_search {
+        lines.push(v.bar.clone())
+        lines.push("${v.bar}  ${v.dim("${v.g.up_down} move, ${v.g.left_right} collapse/expand, space select, enter confirm")}")
+    }
+    lines.push(v.dim(v.g.bar_end))
+    lines
+}
+
+priv fn ps_tree(v: SearchView, w: SearchPrompt, item: u64) -> str {
+    let group: view str = w.o.items[item].group
+    if !w.o.select_groups || group.is_empty() { return "" }
+    let last = item
+    for i in w.list { if w.o.items[i].group == group { last = i } }
+    "${v.dim(if last == item { v.g.tree_end } else { v.g.tree_mid })} "
+}
+
+priv fn ps_row(v: SearchView, w: SearchPrompt, e: SearchEntry, active: bool) -> str {
+    let lead = "${v.bar} ${v.pointer(active)} "
+    if e.heading {
+        let radio = v.radio(ps_count(w, e.members), e.members.len())
+        return "$lead${v.dim(if e.folded { v.g.collapsed } else { v.g.expanded })} $radio ${v.heading(e.group, active)}"
+    }
+    let it: view SearchItem = w.o.items[e.item]
+    let label = if active { v.t.paint(it.label, [.Underline]) } else { it.label.clone() }
+    let hint = if it.hint.is_empty() { "" } else { v.dim(" (${it.hint})") }
+    "$lead${ps_tree(v, w, e.item)}${v.radio(if w.on[e.item] { 1 } else { 0 }, 1)} $label$hint"
+}
+
+priv fn ps_rows(v: SearchView, w: SearchPrompt, limit: u64) -> Vec<str> {
+    if w.list.is_empty() { return ["${v.bar}  ${v.dim("No matches found")}"] }
+    let total = w.entries.len()
+    let current = ps_current(w)
+    let at = current ?? 0
+    let from = if total > limit && at > limit / 2 { std.num.min(at - limit / 2, total - limit) } else { 0 }
+    let to = std.num.min(total, from + limit)
+    let lines: Vec<str> = []
+    for k in from..to { lines.push(ps_row(v, w, w.entries[k], current.is_some() && k == at)) }
+    let parts: Vec<str> = []
+    if from > 0 { parts.push("${v.g.up} $from more") }
+    if to < total { parts.push("${v.g.down} ${total - to} more") }
+    if !parts.is_empty() { lines.push("${v.bar}  ${v.dim(std.text.join(parts, "  "))}") }
+    lines
+}
+
+priv fn ps_fit(v: SearchView, w: SearchPrompt, panes: SearchPanes, cols: u64, room: u64) -> Vec<str> {
+    let footer = ps_footer(v, w, panes, cols)
+    let limit = w.o.max_visible
+    let rows = ps_rows(v, w, limit)
+    while rows.len() + footer.len() > room && limit > 1 {
+        limit -= 1
+        rows = ps_rows(v, w, limit)
+    }
+    rows.append_move(move footer)
+    rows
+}
+
+priv fn ps_push_body(mut lines: Vec<str>, v: SearchView, w: SearchPrompt, size: PromptSize) {
+    let max_rows = if size.rows == 0 { std.u64.MAX } else { std.num.max(size.rows - 1, 1) }
+    let room = if max_rows > lines.len() { max_rows - lines.len() } else { 0 }
+    let detail = w.o.show_detail
+    let summary = !w.o.hide_selected_summary
+    let body = ps_fit(v, w, SearchPanes { detail, summary }, size.cols, room)
+    if detail && body.len() > room { body = ps_fit(v, w, SearchPanes { detail: false, summary }, size.cols, room) }
+    if summary && body.len() > room { body = ps_fit(v, w, SearchPanes { detail: false, summary: false }, size.cols, room) }
+    lines.append_move(move body)
+}
+
+priv impl PromptWidget for SearchPrompt {
+    fn phase(w: SearchPrompt) -> PromptPhase { w.phase }
+    fn press(mut w: SearchPrompt, k: PromptKey) -> bool {
+        match k {
+            .Enter => return ps_enter(mut w)
+            .CtrlC | .Escape | .Eof => w.phase = .Cancel
+            .Up => if w.cursor > 0 { w.cursor -= 1 }
+            .Down => if w.cursor + 1 < w.entries.len() + ps_offset(w) { w.cursor += 1 }
+            .Right => return ps_unfold(mut w)
+            .Left => return ps_fold(mut w)
+            .Space => ps_space(mut w)
+            .CtrlA => ps_toggle(mut w, w.list.clone())
+            .Backspace => {
+                let n = w.query.len()
+                ps_requery(mut w, if n == 0 { "" } else { w.query[0..std.text.char_start_before(w.query, n)].clone() })
+            }
+            .Rune(c) => {
+                if w.o.no_search { return false }
+                ps_requery(mut w, "${w.query}${std.text.from_scalar(c)}")
+            }
+            _ => return false
+        }
+        true
+    }
+    fn frame(w: SearchPrompt, t: Term, size: PromptSize) -> Vec<str> {
+        let g = pr_glyphs(t)
+        let bar = t.paint(g.bar, [.Dim])
+        let title = t.paint(w.o.message, [.Bold])
+        if w.phase == .Submit { return ["${t.paint(g.step_submit, [.Green])}  $title", "$bar  ${t.paint(std.text.join(ps_labels(w), ", "), [.Dim])}"] }
+        if w.phase == .Cancel { return ["${t.paint(g.step_cancel, [.Red])}  $title", "$bar  ${t.paint("Cancelled", [.Strike, .Dim])}"] }
+        let lines: Vec<str> = ["${t.paint(g.step_active, [.Green])}  $title"]
+        let v = SearchView { t, g: g.clone(), bar, rule: t.paint(g.bar_h, [.Dim]) }
+        ps_push_head(mut lines, v, w)
+        ps_push_body(mut lines, v, w, size)
+        lines
+    }
+}
+
+pub fn Term.search_multi_select(t: Term, o: SearchMultiSelectOptions) -> Vec<u64> needs { Session } fails { Fault } {
+    let w = ps_start(o)
+    pr_run(t, mut w)?
+    w.order.clone()
+}

@@ -8,20 +8,238 @@ pub struct Term {
     pub interactive: bool = false
     pub unicode: bool = true
     pub color: bool = false
+    pub to: Sink = .Stdout
 }
 
-pub fn new_term(interactive: bool) -> Term needs { Session } { Term {} }
+pub fn new_term(interactive: bool) -> Term needs { Session } {
+    let kind = App.env("TERM")
+    Term { interactive, unicode: kind != "linux", color: App.env("NO_COLOR").is_empty() && kind != "dumb" }
+}
 
-pub fn Term.confirm(t: Term, o: ConfirmOptions) -> bool needs { Session } fails { Fault } { fail plain("unported") }
+priv fn pr_sgr(s: Style) -> (u64, u64) {
+    match s {
+        .Bold => (1, 22)
+        .Dim => (2, 22)
+        .Italic => (3, 23)
+        .Underline => (4, 24)
+        .Inverse => (7, 27)
+        .Strike => (9, 29)
+        .Black => (30, 39)
+        .Red => (31, 39)
+        .Green => (32, 39)
+        .Yellow => (33, 39)
+        .Blue => (34, 39)
+        .Magenta => (35, 39)
+        .Cyan => (36, 39)
+        .White => (37, 39)
+        .Gray => (90, 39)
+        .BgCyan => (46, 49)
+    }
+}
 
-pub fn Term.select(t: Term, o: SelectOptions) -> str needs { Session } fails { Fault } { fail plain("unported") }
+pub fn Term.paint(t: Term, text: str, styles: Vec<Style>) -> str {
+    if !t.color || text.is_empty() { return text.clone() }
+    let s = ""
+    for style in styles { s.push("\u{1b}[${pr_sgr(style).0}m") }
+    s.push(text)
+    for i in 0..styles.len() { s.push("\u{1b}[${pr_sgr(styles[styles.len() - 1 - i]).1}m") }
+    s
+}
 
-pub fn Term.multi_select(t: Term, o: MultiSelectOptions) -> Vec<str> needs { Session } fails { Fault } { fail plain("unported") }
+pub fn Term.hint(t: Term, h: str) -> str { if h.is_empty() { "" } else { " ${t.paint("($h)", [.Dim])}" } }
 
-pub fn Term.search_multi_select(t: Term, o: SearchMultiSelectOptions) -> Vec<u64> needs { Session } fails { Fault } { fail plain("unported") }
+priv fn pr_paint_lines(t: Term, text: str, styles: Vec<Style>) -> str {
+    let parts: Vec<str> = []
+    for part in text.split("\n") { parts.push(t.paint(part, styles)) }
+    std.text.join(parts, "\n")
+}
 
-pub fn Term.paint(t: Term, text: str, styles: Vec<Style>) -> str { "" }
+priv struct PromptGlyphs {
+    step_active: str = "◆", step_cancel: str = "■", step_error: str = "▲", step_submit: str = "◇"
+    bar: str = "│", bar_end: str = "└", bar_h: str = "─"
+    radio_on: str = "●", radio_off: str = "○"
+    check_active: str = "◻", check_on: str = "◼", check_off: str = "◻"
+    search_on: str = "●", search_off: str = "○", search_partial: str = "◐"
+    pointer: str = "❯", bullet: str = "•"
+    collapsed: str = "▸", expanded: str = "▾", tree_mid: str = "├─", tree_end: str = "└─"
+    up: str = "↑", down: str = "↓", ellipsis: str = "…", arrows: str = "↑/↓", sep: str = " • "
+    up_down: str = "↑↓", left_right: str = "←→"
+}
 
-pub fn Term.hint(t: Term, h: str) -> str { "" }
+priv fn pr_glyphs(t: Term) -> PromptGlyphs {
+    if t.unicode { return PromptGlyphs {} }
+    PromptGlyphs {
+        step_active: "*", step_cancel: "x", step_error: "x", step_submit: "o"
+        bar: "|", bar_end: "-", bar_h: "-"
+        radio_on: ">", radio_off: " "
+        check_active: "[.]", check_on: "[+]", check_off: "[ ]"
+        search_on: "(*)", search_off: "( )", search_partial: "(~)"
+        pointer: ">", bullet: "*"
+        collapsed: "+", expanded: "-", tree_mid: "|-", tree_end: "`-"
+        up: "^", down: "v", ellipsis: "...", arrows: "up/down", sep: " - "
+        up_down: "up/down", left_right: "left/right"
+    }
+}
 
-pub fn confirm_or_line(t: Term, message: str) -> bool needs { Session } { false }
+@derive(Copy, Eq)
+priv enum PromptPhase { Active, Submit, Cancel, Error }
+
+priv fn pr_phase_style(p: PromptPhase) -> Style {
+    match p {
+        .Active => .Cyan
+        .Submit => .Green
+        .Cancel => .Red
+        .Error => .Yellow
+    }
+}
+
+priv fn pr_phase_symbol(t: Term, p: PromptPhase) -> str {
+    let g = pr_glyphs(t)
+    let symbol = match p {
+        .Active => g.step_active
+        .Submit => g.step_submit
+        .Cancel => g.step_cancel
+        .Error => g.step_error
+    }
+    t.paint(symbol, [pr_phase_style(p)])
+}
+
+priv fn pr_push_prefixed(mut lines: Vec<str>, text: str, first: str, rest: str) {
+    let head = true
+    for part in text.split("\n") {
+        lines.push(if head { "$first$part" } else { "$rest$part" })
+        head = false
+    }
+}
+
+priv const PR_WIDE: [(u32, u32); 45] = [
+    (0x1100, 0x115f), (0x231a, 0x231b), (0x2329, 0x232a), (0x23e9, 0x23ec), (0x23f0, 0x23f0), (0x23f3, 0x23f3)
+    (0x25fd, 0x25fe), (0x2614, 0x2615), (0x2648, 0x2653), (0x267f, 0x267f), (0x2693, 0x2693), (0x26a1, 0x26a1)
+    (0x26aa, 0x26ab), (0x26bd, 0x26be), (0x26c4, 0x26c5), (0x26ce, 0x26ce), (0x26d4, 0x26d4), (0x26ea, 0x26ea)
+    (0x26f2, 0x26f3), (0x26f5, 0x26f5), (0x26fa, 0x26fa), (0x26fd, 0x26fd), (0x2705, 0x2705), (0x270a, 0x270b)
+    (0x2728, 0x2728), (0x274c, 0x274c), (0x274e, 0x274e), (0x2753, 0x2755), (0x2757, 0x2757), (0x2795, 0x2797)
+    (0x27b0, 0x27b0), (0x27bf, 0x27bf), (0x2b1b, 0x2b1c), (0x2b50, 0x2b50), (0x2b55, 0x2b55), (0x2e80, 0x303e)
+    (0x3040, 0xa4cf), (0xa960, 0xa97c), (0xac00, 0xd7a3), (0xf900, 0xfaff), (0xfe10, 0xfe19), (0xfe30, 0xfe6f)
+    (0xff00, 0xff60), (0xffe0, 0xffe6), (0x1f000, 0x1f9ff)
+]
+
+priv fn pr_char_width(c: u32) -> u64 {
+    if c == 0 { return 0 }
+    if c < 0x1100 { return 1 }
+    for i in 0..PR_WIDE.len() {
+        if c < PR_WIDE[i].0 { return 1 }
+        if c <= PR_WIDE[i].1 { return 2 }
+    }
+    1
+}
+
+priv fn pr_text_width(s: str) -> u64 {
+    let w: u64 = 0
+    for c in s.chars() { w += pr_char_width(c) }
+    w
+}
+
+priv fn pr_escape_end(s: str, at: u64) -> u64 {
+    if s.byte(at) != 27 || at + 1 >= s.len() { return at }
+    if s.byte(at + 1) != '[' { return at + 1 + char_len(s, at + 1) }
+    for i in at + 2..s.len() { if s.byte(i) >= 0x40 && s.byte(i) <= 0x7e { return i + 1 } }
+    s.len()
+}
+
+@derive(Copy)
+priv struct PromptCut { at: u64 = 0, width: u64 = 0, styled: bool = false }
+
+priv fn pr_cut_at(s: str, limit: u64) -> PromptCut {
+    let cut = PromptCut {}
+    while cut.at < s.len() {
+        let end = pr_escape_end(s, cut.at)
+        if end > cut.at {
+            cut.styled = true
+            cut.at = end
+            continue
+        }
+        let got = std.text.decode_char(s, cut.at)
+        let w = pr_char_width(got.c)
+        if cut.width + w > limit { return cut }
+        cut.width += w
+        cut.at += got.len
+    }
+    cut
+}
+
+priv fn pr_visible_width(s: str) -> u64 { pr_cut_at(s, std.u64.MAX).width }
+
+priv fn pr_cut_plain(s: str, width: u64) -> str {
+    let w: u64 = 0
+    let at: u64 = 0
+    for c in s.chars() {
+        w += pr_char_width(c)
+        if w > width { return s[0..at].clone() }
+        at += std.text.from_scalar(c).len()
+    }
+    s.clone()
+}
+
+priv fn pr_cut_styled(s: str, width: u64, ellipsis: str) -> str {
+    if s.len() <= width || pr_visible_width(s) <= width { return s.clone() }
+    let tail = pr_text_width(ellipsis)
+    let cut = pr_cut_at(s, if tail > width { width } else { width - tail })
+    let line = s[0..cut.at].clone()
+    if tail <= width { line.push(ellipsis) }
+    if cut.styled { line.push("\u{1b}[0m") }
+    line
+}
+
+@derive(Copy)
+priv struct PromptSize { cols: u64 = 80, rows: u64 = 0 }
+
+priv fn pr_winsize(raw: i32) -> PromptSize needs { std.sys.Tty } {
+    let fd = std.os.from_raw(raw)
+    let got = try std.sys.Tty.winsize(fd)
+    let _ = std.os.into_raw(move fd)
+    match got {
+        .Ok(w) => PromptSize { cols: w.cols.to_u64(), rows: w.rows.to_u64() }
+        .Err(_) => PromptSize { cols: 0 }
+    }
+}
+
+priv fn pr_size(t: Term) -> PromptSize needs { std.sys.Tty } {
+    let shown = pr_winsize(if t.to == .Stderr { 2 } else { 1 })
+    if shown.cols > 0 { return shown }
+    let typed = pr_winsize(0)
+    if typed.cols > 0 { typed } else { PromptSize {} }
+}
+
+priv struct PromptFrame { text: str = "", rows: u64 = 0 }
+
+priv fn pr_frame(t: Term, lines: Vec<str>, above: u64, cols: u64) -> PromptFrame {
+    let limit = if cols > 2 { cols - 1 } else { 1 }
+    let ellipsis = pr_glyphs(t).ellipsis
+    let f = PromptFrame {}
+    if above > 0 { f.text.push("\r\u{1b}[${above}A\u{1b}[J") }
+    for line in lines {
+        for part in line.split("\n") {
+            f.text.push(pr_cut_styled(part, limit, ellipsis))
+            f.text.push("\r\n")
+            f.rows += 1
+        }
+    }
+    f
+}
+
+priv fn pr_read_line() -> Option<str> needs { std.sys.Stdio } {
+    let got = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Stdio.read_in_max(mut got, 1) catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { break }
+        if got.byte(got.len() - 1) == '\n' { break }
+    }
+    if got.is_empty() { .None } else { .Some(trim_space(std.text.from_utf8_lossy(got.view_of()))) }
+}
+
+pub fn confirm_or_line(t: Term, message: str) -> bool needs { Session } {
+    if t.interactive { return t.confirm(ConfirmOptions { message: message.clone() }) catch { Fault { .. } => false } }
+    emit(t.to, "$message (y/N) ")
+    let answer = pr_read_line() ?? ""
+    std.text.eq_ignore_ascii_case(answer, "y") || std.text.eq_ignore_ascii_case(answer, "yes")
+}

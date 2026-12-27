@@ -1,0 +1,252 @@
+namespace skl
+
+priv layer PromptKeyStdio(move chunks: Vec<str>): std.sys.Stdio needs { std.sys.Stdio } {
+    let next: Atomic<u64> = Atomic.new(0)
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let i = next.fetch_add(1, .Relaxed)
+        if i >= chunks.len() { return 0 }
+        into.push_str(chunks[i])
+        chunks[i].len()
+    }
+    ..
+}
+
+priv layer PromptTty(cols: u16, rows: u16): std.sys.Tty {
+    fn winsize(fd: std.os.Fd) -> std.sys.Winsize fails { std.sys.IoError } { std.sys.Winsize { cols, rows, x_pixels: 0, y_pixels: 0 } }
+    fn raw_mode(fd: std.os.Fd) -> std.sys.TtyMode fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "") }
+    fn restore(fd: std.os.Fd, mode: std.sys.TtyMode) fails { std.sys.IoError } {}
+}
+
+priv enum PromptCase { Confirm(ConfirmOptions), Select(SelectOptions), Multi(MultiSelectOptions), Search(SearchMultiSelectOptions), Line(str) }
+
+priv struct PromptRun { answer: str = "", text: str = "" }
+
+priv struct PromptSetup { keys: Vec<str> = [], cols: u16 = 80, rows: u16 = 0, unicode: bool = true, color: bool = false, interactive: bool = true }
+
+priv fn pt_answer(t: Term, ask: PromptCase) -> str needs { Session } fails { Fault } {
+    match ask {
+        .Confirm(o) => "${t.confirm(o)?}"
+        .Select(o) => t.select(o)?
+        .Multi(o) => std.text.join(t.multi_select(o)?, ",")
+        .Search(o) => {
+            let picked: Vec<str> = []
+            for i in t.search_multi_select(o)? { picked.push("$i") }
+            std.text.join(picked, ",")
+        }
+        .Line(message) => "${confirm_or_line(t, message)}"
+    }
+}
+
+priv bundle PromptHost = { std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll, std.tasks.Tasks }
+
+priv fn pt_run(setup: PromptSetup, ask: PromptCase) -> PromptRun needs { PromptHost } {
+    let t = Term { interactive: setup.interactive, unicode: setup.unicode, color: setup.color }
+    let got = PromptRun {}
+    provide { App.Live(test_boot("/nonexistent", [])), Http.Fake([]), std.sys.Stdio.Capture, PromptTty(setup.cols, setup.rows) } {
+        provide { PromptKeyStdio(setup.keys.clone()) } {
+            got.answer = pt_answer(t, ask) catch { e => if e.tag == .Cancelled { "cancelled" } else { e.format() } }
+        }
+        got.text = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "malformed" }
+    }
+    got
+}
+
+priv fn pt_ask(keys: Vec<str>, ask: PromptCase) -> PromptRun needs { PromptHost } { pt_run(PromptSetup { keys: keys.clone() }, ask) }
+
+priv fn pt_frames(text: str) -> Vec<str> {
+    let frames: Vec<str> = []
+    for part in text.replace("\u{1b}[?25l", "").replace("\u{1b}[?25h", "").split("\u{1b}[J") {
+        let body = if cut_last(part, "\r\u{1b}[") is .Some(kv) { kv.0.clone() } else { part.clone() }
+        frames.push(body.replace("\r\n", "\n"))
+    }
+    frames
+}
+
+priv fn pt_last(text: str) -> str {
+    let frames = pt_frames(text)
+    frames[frames.len() - 1].clone()
+}
+
+priv fn pt_scopes() -> Vec<PromptOption> {
+    [
+        PromptOption { value: "project", label: "Project", hint: "Install in current directory (committed with your project)" }
+        PromptOption { value: "global", label: "Global", hint: "Install in home directory (available across all projects)" }
+    ]
+}
+
+priv fn pt_values(names: Vec<str>) -> Vec<PromptOption> {
+    let options: Vec<PromptOption> = []
+    for n in names { options.push(PromptOption { value: strip_suffix(n, "!"), disabled: n.ends_with("!") }) }
+    options
+}
+
+test "confirm answers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let yes: PromptCase = .Confirm(ConfirmOptions { message: "Proceed?" })
+        let no: PromptCase = .Confirm(ConfirmOptions { message: "Proceed?", default_no: true })
+        assert pt_ask(["\r"], yes).answer == "true"
+        assert pt_ask(["\r"], no).answer == "false"
+        assert pt_ask(["y"], no).answer == "true"
+        assert pt_ask(["N"], yes).answer == "false"
+        assert pt_ask(["\u{1b}[C", "\r"], yes).answer == "false"
+        assert pt_ask(["\u{1b}OD", "\u{1b}OD", "\r"], yes).answer == "true"
+        assert pt_ask(["l", "j", "k", "\r"], yes).answer == "false"
+        for key in ["\u{3}", "\u{1b}", ""] { assert pt_ask([key.clone()], yes).answer == "cancelled" }
+        assert pt_ask([], yes).answer == "cancelled"
+    }
+}
+
+test "confirm frames" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = pt_ask(["\u{1b}[C", "\r"], .Confirm(ConfirmOptions { message: "Proceed with installation?" }))
+        let frames = pt_frames(got.text)
+        assert frames[0] == "│\n◆  Proceed with installation?\n│  ● Yes / ○ No\n└\n"
+        assert frames[1] == "│\n◆  Proceed with installation?\n│  ○ Yes / ● No\n└\n"
+        assert frames[2] == "│\n◇  Proceed with installation?\n│  No\n"
+        assert got.text.starts_with("\u{1b}[?25l") && got.text.ends_with("\u{1b}[?25h")
+        let cancelled = pt_ask(["\u{1b}"], .Confirm(ConfirmOptions { message: "Proceed?" }))
+        assert pt_last(cancelled.text) == "│\n■  Proceed?\n│  Yes\n│\n"
+    }
+}
+
+test "prompts without a terminal are refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let setup = PromptSetup { keys: ["\r"], interactive: false }
+        let asks: Vec<PromptCase> = [
+            .Confirm(ConfirmOptions { message: "x" })
+            .Select(SelectOptions { message: "x", options: pt_values(["a"]) })
+            .Multi(MultiSelectOptions { message: "x" })
+            .Search(SearchMultiSelectOptions { message: "x" })
+        ]
+        for ask in asks {
+            let got = pt_run(setup, ask)
+            assert got.answer == err_prompt_requires_tty().format()
+            assert got.text == ""
+        }
+    }
+}
+
+test "select answers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let scope: PromptCase = .Select(SelectOptions { message: "Installation scope", options: pt_scopes() })
+        assert pt_ask(["\r"], scope).answer == "project"
+        assert pt_ask(["\u{1b}[B", "\r"], scope).answer == "global"
+        assert pt_ask(["\u{1b}[A", "\r"], scope).answer == "global"
+        assert pt_ask(["\u{1b}[B", "\u{1b}[B", "\r"], scope).answer == "project"
+        assert pt_ask(["\u{1b}[C", "\u{1b}[C", "\u{1b}[D", "\r"], scope).answer == "global"
+        assert pt_ask(["j", "k", "j", "\r"], scope).answer == "global"
+        assert pt_ask(["\r"], .Select(SelectOptions { message: "m", options: pt_scopes(), initial: "global" })).answer == "global"
+        assert pt_ask(["\u{1b}[B", "\r"], .Select(SelectOptions { message: "m", options: pt_values(["a", "b!", "c"]) })).answer == "c"
+        assert pt_ask(["\r"], .Select(SelectOptions { message: "m", options: pt_values(["a", "b!", "c"]), initial: "b" })).answer == "c"
+        assert pt_ask(["\u{1b}[B", "\u{1b}"], scope).answer == "cancelled"
+        assert pt_ask(["\u{3}"], scope).answer == "cancelled"
+        assert pt_ask([], scope).answer == "cancelled"
+    }
+}
+
+test "select frames" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let scope: PromptCase = .Select(SelectOptions { message: "Installation scope", options: pt_scopes() })
+        let frames = pt_frames(pt_ask(["\u{1b}[B", "\r"], scope).text)
+        assert frames[0] == "│\n◆  Installation scope\n│  ● Project (Install in current directory (committed with your project))\n│  ○ Global\n│  ↑/↓ to navigate • Enter: confirm\n└\n"
+        assert frames[2] == "│\n◇  Installation scope\n│  Global\n"
+        let ascii = pt_frames(pt_run(PromptSetup { keys: ["\u{1b}"], unicode: false }, scope).text)
+        assert ascii[0] == "|\n*  Installation scope\n|  > Project (Install in current directory (committed with your project))\n|    Global\n|  up/down to navigate - Enter: confirm\n-\n"
+        assert ascii[1] == "|\nx  Installation scope\n|  Project\n|\n"
+        let narrow = pt_run(PromptSetup { keys: ["\r"], cols: 30 }, scope).text
+        assert pt_frames(narrow)[0].contains("│  ● Project (Install in cur…\n")
+        let colored = pt_run(PromptSetup { keys: ["\r"], color: true }, scope).text
+        for want in ["\u{1b}[36m◆\u{1b}[39m", "\u{1b}[32m●\u{1b}[39m", "\u{1b}[2m○\u{1b}[22m", "\u{1b}[90m│\u{1b}[39m"] { assert pt_frames(colored)[0].contains(want) }
+    }
+}
+
+test "select scrolls long lists" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let keys: Vec<str> = []
+        for _ in 0..7 { keys.push("\u{1b}[B") }
+        keys.push("\r")
+        let got = pt_ask(keys, .Select(SelectOptions { message: "m", options: pt_values(["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]), max_items: 5 }))
+        assert got.answer == "h"
+        assert pt_frames(got.text)[7].contains("│  ...\n│  ○ g\n│  ● h\n│  ○ i\n│  ○ j\n│  ↑/↓")
+    }
+}
+
+test "multi select answers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let abc: PromptCase = .Multi(MultiSelectOptions { message: "Pick", options: pt_values(["a", "b", "c"]) })
+        let with_a: PromptCase = .Multi(MultiSelectOptions { message: "Pick", options: pt_values(["a", "b", "c"]), initial: ["a"] })
+        let down = "\u{1b}[B"
+        let up = "\u{1b}[A"
+        assert pt_ask([down.clone(), down.clone(), " ", up.clone(), up.clone(), " ", "\r"], abc).answer == "a,c"
+        assert pt_ask([" ", down.clone(), " ", "\r"], with_a).answer == "b"
+        assert pt_ask(["a", "\r"], abc).answer == "a,b,c"
+        assert pt_ask(["a", "a", " ", "\r"], abc).answer == "a"
+        assert pt_ask(["\u{1}", "\r"], abc).answer == "a,b,c"
+        assert pt_ask(["i", "\r"], with_a).answer == "b,c"
+        let refused = pt_ask(["\r", " ", "\r"], abc)
+        assert refused.answer == "a" && refused.text.contains("Please select at least one option.")
+        assert pt_ask(["\r"], .Multi(MultiSelectOptions { message: "Pick", options: pt_values(["a"]), optional: true })).answer == ""
+        assert pt_ask(["a", down.clone(), " ", "\r"], .Multi(MultiSelectOptions { message: "Pick", options: pt_values(["a", "b!", "c"]) })).answer == "a"
+        assert pt_ask([" ", "\r"], .Multi(MultiSelectOptions { message: "Pick", options: pt_values(["a", "b", "c"]), cursor_at: "c" })).answer == "c"
+        for keys in [[" ", "\u{1b}"], ["\u{3}", ""]] { assert pt_ask([keys[0].clone(), keys[1].clone()], abc).answer == "cancelled" }
+    }
+}
+
+test "multi select frames" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let options: Vec<PromptOption> = [
+            PromptOption { label: "Root agent", hint: "agent/skills" }
+            PromptOption { value: "research", label: "research", hint: "agent/subagents/research/skills" }
+        ]
+        let frames = pt_frames(pt_ask(["\u{1b}[B", "\r"], .Multi(MultiSelectOptions { message: "Where should Eve skills be installed?", options: options.clone(), initial: [""] })).text)
+        assert frames[0] == "│\n◆  Where should Eve skills be installed?\n│  ◼ Root agent (agent/skills)\n│  ◻ research\n│  ↑/↓ to navigate • Space: select • Enter: confirm\n└\n"
+        assert frames[1].contains("│  ◼ Root agent (agent/skills)\n│  ◻ research (agent/subagents/research/skills)\n")
+        assert frames[2] == "│\n◇  Where should Eve skills be installed?\n│  Root agent\n"
+        let refused = pt_frames(pt_ask(["\r", "\u{3}"], .Multi(MultiSelectOptions { message: "Pick", options })).text)
+        assert refused[1].contains("▲  Pick\n") && refused[1].contains("└  Please select at least one option.\n   Press  space  to select,  enter  to submit\n")
+        assert refused[2] == "│\n■  Pick\n│\n"
+    }
+}
+
+test "confirm or line reads one piped line" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { App.Live(test_boot("/nonexistent", [])), Http.Fake([]), std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text("y\n YES \nn\n\nyes")
+            let t = Term {}
+            for want in [true, true, false, false, true, false] { assert confirm_or_line(t, "Proceed with sync?") == want }
+            assert std.sys.Stdio.Capture.stdout_text()? == std.text.repeat("Proceed with sync? (y/N) ", 6)
+        }
+        assert pt_ask(["\r"], .Line("Proceed?")).answer == "true"
+        assert pt_ask(["\u{1b}"], .Line("Proceed?")).answer == "false"
+    }
+}
+
+test "term reads colour and unicode support" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { App.Live(test_boot("/nonexistent", [("TERM", "linux")])), Http.Fake([]) } {
+            let t = new_term(true)
+            assert t.interactive && t.color && !t.unicode
+        }
+        provide { App.Live(test_boot("/nonexistent", [("TERM", "dumb")])), Http.Fake([]) } { assert !new_term(false).color && new_term(false).unicode }
+        provide { App.Live(test_boot("/nonexistent", [("NO_COLOR", "1")])), Http.Fake([]) } { assert !new_term(true).color }
+    }
+    let t = Term { color: true }
+    assert t.paint("x", [.Strike, .Dim]) == "\u{1b}[9m\u{1b}[2mx\u{1b}[22m\u{1b}[29m"
+    assert t.paint("", [.Bold]) == "" && t.hint("") == ""
+    assert t.hint("h") == " \u{1b}[2m(h)\u{1b}[22m" && Term {}.hint("h") == " (h)"
+}
+
+test "lines are cut to the terminal width" {
+    assert pr_cut_styled("hello world", 8, "…") == "hello w…"
+    assert pr_cut_styled("short", 8, "…") == "short"
+    assert pr_cut_styled("\u{1b}[2mhello world\u{1b}[22m", 6, "...") == "\u{1b}[2mhel...\u{1b}[0m"
+    assert pr_cut_styled("日本語テキスト", 7, "…") == "日本語…"
+    assert pr_visible_width("日本語…") == 7 && pr_text_width("a日🦀") == 5
+    assert pr_cut_styled("\u{1b}日本", 1, "…") == "\u{1b}日…\u{1b}[0m"
+}
+
+test "frames redraw in place" {
+    let first = pr_frame(Term {}, ["a line that is far too long for twenty columns", "two\nthree"], 0, 20)
+    assert first.text == "a line that is far…\r\ntwo\r\nthree\r\n" && first.rows == 3
+    assert pr_frame(Term {}, ["x"], first.rows, 20).text == "\r\u{1b}[3A\u{1b}[Jx\r\n"
+}

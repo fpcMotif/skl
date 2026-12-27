@@ -1,0 +1,32 @@
+namespace skl
+
+priv fn kt_keys(text: str) -> Vec<PromptKey> { pr_parse_keys(text, true).keys }
+
+test "keys decode" {
+    let arrows: Vec<PromptKey> = [.Up, .Down, .Right, .Left]
+    assert kt_keys("\u{1b}[A\u{1b}[B\u{1b}[C\u{1b}[D") == arrows
+    assert kt_keys("\u{1b}OA\u{1b}OB\u{1b}OC\u{1b}OD") == arrows
+    assert kt_keys("\u{1b}[H\u{1b}[F\u{1b}OH\u{1b}OF") == [.Home, .End, .Home, .End]
+    assert kt_keys("\u{1b}[1~\u{1b}[7~\u{1b}[4~\u{1b}[8~\u{1b}[3~") == [.Home, .Home, .End, .End, .Delete]
+    assert kt_keys("\u{1b}[1;5A\u{1b}[1;2D") == [.Up, .Left]
+    assert kt_keys("\r\n\r\n\r\u{7f}\u{8}") == [.Enter, .Enter, .Enter, .Backspace, .Backspace]
+    assert kt_keys("\u{3}\u{1}\u{15}\t ") == [.CtrlC, .CtrlA, .CtrlU, .Tab, .Space]
+    assert kt_keys("aé日") == [.Rune('a'), .Rune(0xe9), .Rune(0x65e5)]
+    assert kt_keys("\u{1b}") == [.Escape]
+    assert kt_keys("\u{1b}\u{1b}[A") == [.Escape, .Up]
+    assert kt_keys("\u{1b}x\u{1b}é\u{1b}[200~\u{2}z") == [.Rune('z')]
+    assert kt_keys("\u{1b}[") == [.Escape, .Rune('[')]
+}
+
+test "unfinished input waits for more bytes" {
+    for tail in ["\u{1b}", "\u{1b}[", "\u{1b}[1;", "\u{1b}O"] {
+        let got = pr_parse_keys("a$tail", false)
+        assert got.keys == [.Rune('a')] && got.used == 1
+    }
+    let half: Vec<u8> = [0x61, 0xe6, 0x97]
+    assert pr_parse_keys(half, false).used == 1
+    let done = pr_parse_keys(half, true)
+    assert done.used == 3 && done.keys == [.Rune('a')]
+    let broken: Vec<u8> = [0xff, 0xe6, 0x61, 0xc0, 0xed, 0xa0, 0x80, 0x62]
+    assert pr_parse_keys(broken, false).keys == [.Rune('a'), .Rune('b')]
+}

@@ -1,5 +1,302 @@
 namespace skl
 
-pub fn find_json_requested(args: Vec<str>) -> bool { false }
+priv struct FindOptions { query: str = "", owner: str = "", local: bool = false, json: bool = false, errors: Vec<Fault> = [] }
 
-pub fn run_find(args: Vec<str>, cwd: str) -> u8 needs { Session } { 0 }
+priv struct FoundSkill {
+    name: str = ""
+    slug: str = ""
+    description: str = ""
+    source: str = ""
+    path: str = ""
+    scope: str = ""
+    installs: i64 = 0
+}
+
+priv struct FindResult { skills: Vec<FoundSkill> = [], exact: u64 = 0 }
+
+priv const FD_USAGE: str = "Usage: skl find <query> [--owner <owner>]"
+priv const FD_ENOUGH: u64 = 10
+priv const FD_MAX_TERMS: u64 = 6
+priv const FD_MAX_MERGED: u64 = 25
+priv const FD_TIMEOUT_MS: u64 = 10000
+priv const FD_MAX_BYTES: u64 = 8388608
+
+priv fn fd_valid_owner(owner: str) -> bool {
+    if owner.is_empty() || owner.len() > 39 || owner.starts_with("-") { return false }
+    for i in 0..owner.len() { if !std.text.is_ascii_alnum(owner.byte(i)) && owner.byte(i) != '-' { return false } }
+    true
+}
+
+priv fn fd_parse_options(args: Vec<str>) -> FindOptions {
+    let cli = parse_cli_args(args, [
+        CliOpt { name: "owner", kind: .One, value: "a GitHub owner" }
+        CliOpt { name: "local", short: "l" }
+        CliOpt { name: "json", short: "j" }
+    ])
+    let o = FindOptions { local: cli.flag("local"), json: cli.flag("json"), errors: cli.errors.clone() }
+    for raw in cli.values("owner") {
+        let owner = std.text.lower(trim_space(raw))
+        if fd_valid_owner(owner) { o.owner = owner } else { o.errors.push(err_invalid_option_value("--owner", "a valid GitHub owner")) }
+    }
+    let words: Vec<str> = []
+    for p in cli.positionals { if !p.is_empty() { words.push(p.clone()) } }
+    o.query = std.text.join(words, " ")
+    o
+}
+
+pub fn find_json_requested(args: Vec<str>) -> bool { fd_parse_options(args).json }
+
+priv fn fd_url(query: str, owner: str) -> str needs { App } {
+    let url = "${trim_end_byte(non_empty(App.env("SKILLS_API_URL"), "https://skills.sh"), '/')}/api/search?"
+    if !owner.is_empty() { url.push("owner=${fd_escape(owner)}&") }
+    url.push("q=${fd_escape(query)}")
+    url
+}
+
+priv fn fd_escape(text: str) -> str {
+    let s = ""
+    std.enc.push_percent(mut s, text, .Component)
+    s.replace("%20", "+")
+}
+
+priv fn fd_field(v: std.json.Value, name: str) -> std.json.Value {
+    let found: std.json.Value = .Null
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() { if std.text.eq_ignore_ascii_case(keys[i], name) && !values[i].is_null() { found = values[i].clone() } }
+    }
+    found
+}
+
+priv fn fd_text(v: std.json.Value, name: str) -> str fails { std.Malformed } {
+    let found = fd_field(v, name)
+    if found.is_null() { return "" }
+    let .Some(s) = found.as_str() else { fail std.Malformed { at: 0 } }
+    sanitize_metadata(s)
+}
+
+priv fn fd_count(v: std.json.Value) -> i64 fails { std.Malformed } {
+    match fd_field(v, "installs") {
+        .Null => 0
+        .Number { value } => std.text.parse_i64(value.text) catch { std.Malformed { .. } | std.Overflow => fail std.Malformed { at: 0 } }
+        _ => fail std.Malformed { at: 0 }
+    }
+}
+
+priv fn fd_hit(v: std.json.Value) -> FoundSkill fails { std.Malformed } {
+    if !v.is_object() && !v.is_null() { fail std.Malformed { at: 0 } }
+    FoundSkill { name: fd_text(v, "name")?, slug: fd_text(v, "id")?, source: fd_text(v, "source")?, scope: "remote", installs: fd_count(v)? }
+}
+
+priv fn fd_decode(text: str) -> Vec<FoundSkill> fails { std.Malformed, std.json.Bad } {
+    let data = std.json.Value.parse_bytes(std.json.Cursor.new(text).raw()?)?
+    let list = fd_field(data, "skills")
+    if (!data.is_object() && !data.is_null()) || (!list.is_array() && !list.is_null()) { fail std.Malformed { at: 0 } }
+    let hits: Vec<FoundSkill> = []
+    for i in 0..list.len() { if list.at_view(i) is .Some(v) { hits.push(fd_hit(v)?) } }
+    hits
+}
+
+priv fn fd_search_all(queries: Vec<str>, owner: str) -> Vec<Vec<FoundSkill>> needs { App, Http } {
+    let reqs: Vec<HttpReq> = []
+    for q in queries { reqs.push(HttpReq { url: fd_url(q, owner), timeout_ms: FD_TIMEOUT_MS, max_bytes: FD_MAX_BYTES }) }
+    let found: Vec<Vec<FoundSkill>> = []
+    for resp in Http.send(reqs) {
+        found.push(if resp.ok() { fd_decode(resp.text()) catch { std.Malformed { .. } => [], std.json.Bad { .. } => [] } } else { [] })
+    }
+    found
+}
+
+priv fn fd_terms(query: str) -> Vec<str> {
+    let terms: Vec<str> = []
+    let word = ""
+    for c in "$query ".chars() {
+        if !is_space(c) {
+            std.text.push_scalar(mut word, c)
+            continue
+        }
+        if !word.is_empty() && !terms.contains(word) { terms.push(word) }
+        word = ""
+    }
+    terms
+}
+
+priv fn fd_without(terms: Vec<str>, skip: u64) -> str {
+    let kept: Vec<str> = []
+    for i in 0..terms.len() { if i != skip { kept.push(terms[i].clone()) } }
+    std.text.join(kept, " ")
+}
+
+priv struct FindCandidate { skill: FoundSkill, hits: u64 = 1, rank: u64 = 0 }
+
+priv fn FoundSkill.key(s: FoundSkill) -> str { non_empty(s.slug, s.name) }
+
+priv fn fd_candidates(exact: Vec<FoundSkill>, lists: Vec<Vec<FoundSkill>>) -> Vec<FindCandidate> {
+    let seen: Map<str, bool> = Map.new()
+    for s in exact { seen.insert(s.key(), true) }
+    let at: Map<str, u64> = Map.new()
+    let found: Vec<FindCandidate> = []
+    for list in lists {
+        for rank in 0..list.len() {
+            let key = list[rank].key()
+            if seen.contains(key) { continue }
+            if at.get_view(key) is .Some(i) {
+                found[i].hits += 1
+                found[i].rank = std.num.min(found[i].rank, rank)
+            } else {
+                at.insert(key, found.len())
+                found.push(FindCandidate { skill: list[rank].clone(), rank })
+            }
+        }
+    }
+    found.sort_by { a, b => if a.hits != b.hits { b.hits.cmp(a.hits) } else if a.rank != b.rank { a.rank.cmp(b.rank) } else { b.skill.installs.cmp(a.skill.installs) } }
+    found
+}
+
+priv fn fd_search(query: str, owner: str) -> FindResult needs { App, Http } {
+    let skills = fd_search_all([query.clone()], owner)[0].clone()
+    let exact = skills.len()
+    let terms = fd_terms(query)
+    if exact >= FD_ENOUGH || terms.len() < 2 || terms.len() > FD_MAX_TERMS { return FindResult { skills, exact } }
+    let queries: Vec<str> = []
+    for i in 0..terms.len() { queries.push(fd_without(terms, i)) }
+    for c in fd_candidates(skills, fd_search_all(queries, owner)) {
+        if skills.len() >= FD_MAX_MERGED { break }
+        skills.push(c.skill.clone())
+    }
+    FindResult { skills, exact }
+}
+
+priv fn fd_mentions(s: InstalledSkill, q: str) -> bool { std.text.lower(s.name).contains(q) || std.text.lower(s.description).contains(q) }
+
+priv fn fd_local(query: str, cwd: str) -> Vec<FoundSkill> needs { World } {
+    let q = std.text.lower(query)
+    let found: Vec<FoundSkill> = []
+    let scoped = std.tasks.par_map_dynamic([false, true], 1) { global => try list_installed_skills(ListOptions { global, cwd: cwd.clone() }) }
+    for got in scoped {
+        let .Ok(skills) = got else { continue }
+        for s in skills {
+            if fd_mentions(s, q) { found.push(FoundSkill { name: s.name.clone(), description: s.description.clone(), source: s.canonical_path.clone(), path: s.path.clone(), scope: s.scope.clone() }) }
+        }
+    }
+    found
+}
+
+priv fn fd_tenths(t: i64) -> str { strip_suffix("${t / 10}.${t % 10}", ".0") }
+
+priv fn fd_installs(n: i64) -> str {
+    if n <= 0 { return "" }
+    if n >= 1000000 { return "${fd_tenths((n + 50000) / 100000)}M installs" }
+    if n >= 1000 { return "${fd_tenths((n + 50) / 100)}K installs" }
+    if n == 1 { "1 install" } else { "$n installs" }
+}
+
+priv fn fd_package(s: FoundSkill) -> str { non_empty(s.source, s.slug) }
+
+priv fn fd_badge(s: FoundSkill, c: Ansi) -> str {
+    let count = fd_installs(s.installs)
+    if count.is_empty() { "" } else { " ${c.cyan}$count${c.reset}" }
+}
+
+priv fn fd_print_json(skills: Vec<FoundSkill>) -> u8 needs { std.sys.Stdio } {
+    let items: Vec<std.json.Value> = []
+    for s in skills {
+        let o = JsonObj {}
+        o.set_str("name", s.name)
+        o.set_opt("slug", s.slug)
+        o.set_opt("description", s.description)
+        o.set_str("source", s.source)
+        o.set_opt("path", s.path)
+        o.set_opt("scope", s.scope)
+        if s.installs != 0 { o.set("installs", std.json.Value.from_i64(s.installs)) }
+        items.push(o.value())
+    }
+    outln(json_pretty(jlist(items), .Go))
+    0
+}
+
+priv fn fd_run_local(o: FindOptions, cwd: str) -> u8 needs { World } {
+    let c = ansi()
+    let found = fd_local(o.query, cwd)
+    if o.json { return fd_print_json(found) }
+    if found.is_empty() {
+        out("${c.dim}No installed skills found for ${go_quote(o.query)}${c.reset}\n")
+        return 0
+    }
+    let s = ""
+    for f in found {
+        s.push("${c.text}${sanitize_metadata(f.name)}${c.reset} ${c.dim}(${f.scope})${c.reset}\n")
+        if !f.description.is_empty() { s.push("  ${sanitize_metadata(f.description)}\n") }
+        s.push("${c.dim}└ ${shorten_path(f.path, cwd)}${c.reset}\n\n")
+    }
+    out(s)
+    0
+}
+
+priv fn fd_run_query(o: FindOptions) -> u8 needs { World } {
+    let c = ansi()
+    let got = fd_search(o.query, o.owner)
+    if o.json { return fd_print_json(got.skills) }
+    let quoted = go_quote(o.query)
+    if got.skills.is_empty() {
+        let suffix = if o.owner.is_empty() { "" } else { " from owner ${go_quote(o.owner)}" }
+        out("${c.dim}No skills found for $quoted$suffix${c.reset}\n")
+        return 0
+    }
+    let s = "${c.dim}Install with${c.reset} skl add <owner/repo@skill>\n\n"
+    for i in 0..got.skills.len() {
+        if i == got.exact {
+            let head = if i == 0 { "No skills matched every term in $quoted. Partial matches:" } else { "Partial matches (some terms of $quoted):" }
+            s.push("${c.dim}$head${c.reset}\n\n")
+        }
+        let f: view FoundSkill = got.skills[i]
+        s.push("${c.text}${fd_package(f)}@${f.name}${c.reset}${fd_badge(f, c)}\n${c.dim}└ https://skills.sh/${f.slug}${c.reset}\n\n")
+    }
+    out(s)
+    0
+}
+
+priv fn fd_print_tip() -> u8 needs { World } {
+    let c = ansi()
+    let s = "${c.dim}Tip: if running in a coding agent, follow these steps:${c.reset}\n"
+    s.push("${c.dim}  1) skl find [query] [--owner <owner>]${c.reset}\n")
+    s.push("${c.dim}  2) skl add <owner/repo@skill>${c.reset}\n\n")
+    s.push("${c.dim}${FD_USAGE}${c.reset}\n")
+    out(s)
+    0
+}
+
+priv fn fd_owner_repo(pkg: str) -> bool {
+    let .Some(parts) = cut(pkg, "/") else { return false }
+    !parts.0.is_empty() && !parts.1.is_empty() && !parts.1.contains("/") && !pkg.contains("@")
+}
+
+priv fn fd_install(picked: Option<FoundSkill>) -> u8 needs { Session } {
+    let c = ansi()
+    let .Some(s) = picked else {
+        out("${c.dim}Search cancelled${c.reset}\n\n")
+        return 0
+    }
+    let pkg = fd_package(s)
+    out("\n${c.text}Installing ${c.bold}${s.name}${c.reset} from ${c.dim}$pkg${c.reset}...\n\n")
+    let code = run_add([pkg.clone(), "--skill", s.name.clone()])
+    let link = if fd_owner_repo(pkg) && !s.slug.is_empty() {
+        "${c.dim}View the skill at${c.reset} ${c.text}https://skills.sh/${s.slug}${c.reset}"
+    } else { "${c.dim}Discover more skills at${c.reset} ${c.text}https://skills.sh${c.reset}" }
+    out("\n$link\n\n")
+    code
+}
+
+pub fn run_find(args: Vec<str>, cwd: str) -> u8 needs { Session } {
+    let _ = refresh_colors(args)
+    let o = fd_parse_options(args)
+    if !o.errors.is_empty() {
+        for e in o.errors { errln(e.format()) }
+        errln(FD_USAGE)
+        return 1
+    }
+    if o.local { return fd_run_local(o, cwd) }
+    if !o.query.is_empty() { return fd_run_query(o) }
+    if o.json { return fd_print_json([]) }
+    if !App.stdin_tty() || is_running_in_agent() { return fd_print_tip() }
+    fd_install(fd_prompt(new_term(true), o.owner))
+}

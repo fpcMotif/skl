@@ -1,0 +1,173 @@
+namespace skl
+
+priv struct FindPrompt {
+    query: str = ""
+    results: Vec<FoundSkill> = []
+    selected: u64 = 0
+    loading: bool = false
+    round: u64 = 0
+    due: Option<u64> = .None
+}
+
+@derive(Copy, Eq)
+priv enum FindAct { Ignore, Draw, Search, Pick, Cancel }
+
+priv const FD_MIN_QUERY: u64 = 2
+priv const FD_VISIBLE: u64 = 8
+
+priv fn fd_debounce_ns(query: str) -> u64 { if query.len() >= 4 { 150_000_000 } else { (350 - query.len() * 50) * 1_000_000 } }
+
+priv fn fd_retype(mut p: FindPrompt, query: str) -> FindAct {
+    p.query = query.clone()
+    p.round += 1
+    p.due = .None
+    p.loading = p.query.len() >= FD_MIN_QUERY
+    if p.loading { return .Search }
+    p.results = []
+    p.selected = 0
+    .Draw
+}
+
+priv fn fd_press(mut p: FindPrompt, k: PromptKey) -> FindAct {
+    match k {
+        .CtrlC | .Escape | .Eof => .Cancel
+        .Enter => if p.selected < p.results.len() { .Pick } else { .Cancel }
+        .Up => {
+            if p.selected > 0 { p.selected -= 1 }
+            .Draw
+        }
+        .Down => {
+            if p.selected + 1 < p.results.len() { p.selected += 1 }
+            .Draw
+        }
+        .Backspace => if p.query.is_empty() { .Ignore } else { fd_retype(mut p, p.query[0..p.query.len() - 1].clone()) }
+        .Space => fd_retype(mut p, "${p.query} ")
+        .Rune(c) => if c >= 0x20 && c <= 0x7e { fd_retype(mut p, "${p.query}${std.text.from_scalar(c)}") } else { .Ignore }
+        _ => .Ignore
+    }
+}
+
+priv fn fd_accept(mut p: FindPrompt, round: u64, results: Vec<FoundSkill>) -> bool {
+    if round != p.round { return false }
+    p.results = results.clone()
+    p.selected = 0
+    p.loading = false
+    true
+}
+
+priv fn fd_result_line(p: FindPrompt, i: u64, c: Ansi, ellipsis: str) -> str {
+    let s: view FoundSkill = p.results[i]
+    let head = if i == p.selected { "${c.bold}>${c.reset} ${c.bold}${s.name}${c.reset}" } else { "  ${c.text}${s.name}${c.reset}" }
+    let source = if s.source.is_empty() { "" } else { " ${c.dim}${s.source}${c.reset}" }
+    let spin = if p.loading && i == 0 { " ${c.dim}$ellipsis${c.reset}" } else { "" }
+    "  $head$source${fd_badge(s, c)}$spin"
+}
+
+priv fn fd_frame(p: FindPrompt, t: Term, c: Ansi) -> Vec<str> {
+    let ellipsis = pr_glyphs(t).ellipsis
+    let lines: Vec<str> = ["${c.text}Search skills:${c.reset} ${p.query}${c.bold}_${c.reset}", ""]
+    if p.query.len() < FD_MIN_QUERY { lines.push("${c.dim}Start typing to search (min 2 chars)${c.reset}") }
+    else if p.results.is_empty() { lines.push(if p.loading { "${c.dim}Searching$ellipsis${c.reset}" } else { "${c.dim}No skills found${c.reset}" }) }
+    else { for i in 0..std.num.min(p.results.len(), FD_VISIBLE) { lines.push(fd_result_line(p, i, c, ellipsis)) } }
+    lines.push("")
+    lines.push("${c.dim}up/down navigate | enter select | esc cancel${c.reset}")
+    lines
+}
+
+priv struct FindJob { round: u64, query: str }
+
+priv struct FindReply { round: u64, results: Vec<FoundSkill> }
+
+priv struct FindDesk { job: Option<FindJob> = .None, replies: Vec<FindReply> = [] }
+
+@derive(Copy, Eq)
+priv enum FindEnd { Pick, Cancel, Killed }
+
+priv fn fd_take_keys(mut io: PromptIo, mut p: FindPrompt, c: Ansi) -> Option<FindEnd> needs { Session } {
+    while pr_ready_key(mut io) is .Some(k) {
+        match fd_press(mut p, k) {
+            .Ignore => {}
+            .Draw => pr_draw(mut io, fd_frame(p, io.term, c))
+            .Search => {
+                pr_draw(mut io, fd_frame(p, io.term, c))
+                p.due = .Some(std.sys.Clock.now() + fd_debounce_ns(p.query))
+            }
+            .Pick => return .Some(.Pick)
+            .Cancel => return .Some(.Cancel)
+        }
+    }
+    if io.ended { .Some(.Cancel) } else { .None }
+}
+
+priv fn fd_drive_plain(mut io: PromptIo, mut p: FindPrompt, c: Ansi, owner: str) -> FindEnd needs { Session } {
+    loop {
+        if fd_take_keys(mut io, mut p, c) is .Some(end) { return end }
+        if p.due.is_some() {
+            p.due = .None
+            if fd_accept(mut p, p.round, fd_search(p.query, owner).skills) { pr_draw(mut io, fd_frame(p, io.term, c)) }
+        }
+        pr_fill(mut io)
+    }
+}
+
+priv fn fd_answer(desk: std.sync.Shared<std.sync.Mutex<FindDesk>>, waker: std.sys.Waker, owner: str) needs { App, Http } {
+    let .Some(job) = (desk.with_mutex { mut d => std.mem.replace(mut d.job, .None) }) else { return }
+    let reply = FindReply { round: job.round, results: fd_search(job.query, owner).skills.clone() }
+    desk.with_mutex { mut d => d.replies.push(reply.clone()) }
+    waker.wake()
+}
+
+priv fn fd_left_ns(p: FindPrompt) -> Option<u64> needs { std.sys.Clock } {
+    let .Some(due) = p.due else { return .None }
+    let now = std.sys.Clock.now()
+    .Some(if due > now { due - now } else { 0 })
+}
+
+priv fn fd_drive(mut io: PromptIo, mut p: FindPrompt, c: Ansi, owner: str) -> FindEnd needs { Session } {
+    if io.poller.is_empty() { return fd_drive_plain(mut io, mut p, c, owner) }
+    let waker = io.poller[0].waker(PR_WAKER) catch { std.sys.IoError { .. } => return fd_drive_plain(mut io, mut p, c, owner) }
+    let desk = std.sync.Shared.new_mutex<FindDesk>(FindDesk {})
+    let end: FindEnd = .Cancel
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        loop {
+            for r in (desk.with_mutex { mut d => std.mem.take(mut d.replies) }) { if fd_accept(mut p, r.round, r.results) { pr_draw(mut io, fd_frame(p, io.term, c)) } }
+            if fd_take_keys(mut io, mut p, c) is .Some(e) {
+                end = e
+                break
+            }
+            match pr_wait(mut io, fd_left_ns(p)) {
+                .Killed => {
+                    end = .Killed
+                    break
+                }
+                .Input => pr_fill(mut io)
+                .Woken => {}
+                .Timeout => {
+                    p.due = .None
+                    desk.with_mutex { mut d => d.job = .Some(FindJob { round: p.round, query: p.query.clone() }) }
+                    tasks.push(fork { fd_answer(desk, waker, owner) })
+                }
+            }
+        }
+        std.tasks.scope_token().cancel()
+        for t in move tasks { let _ = std.tasks.Task.join(move t) }
+    }
+    waker.release()
+    desk.release_mutex()
+    end
+}
+
+priv fn fd_prompt(t: Term, owner: str) -> Option<FoundSkill> needs { Session } {
+    let c = ansi()
+    let p = FindPrompt {}
+    let end: FindEnd = .Cancel
+    provide { std.sys.Signals.Live } {
+        let io = pr_open(t)
+        pr_draw(mut io, fd_frame(p, t, c))
+        end = fd_drive(mut io, mut p, c, owner)
+        pr_close(move io)
+    }
+    if end == .Killed { std.sys.Process.exit(130) }
+    if end == .Pick { .Some(p.results[p.selected].clone()) } else { .None }
+}

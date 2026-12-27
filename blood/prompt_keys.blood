@@ -1,0 +1,281 @@
+namespace skl
+
+@derive(Copy, Eq)
+priv enum PromptKey {
+    Rune(u32), Enter, Escape, CtrlC, Up, Down, Left, Right, Space, Backspace, Delete, Tab, Home, End, CtrlA, CtrlU, Eof, Killed
+}
+
+priv fn pr_is_cancel(k: PromptKey) -> bool { k is .CtrlC | .Escape | .Eof }
+
+@derive(Copy)
+priv struct KeyScan { key: Option<PromptKey> = .None, size: u64 = 1 }
+
+priv struct KeyBatch { keys: Vec<PromptKey> = [], used: u64 = 0 }
+
+priv fn pr_ascii_key(c: u8) -> Option<PromptKey> {
+    match c {
+        '\n' => .Some(.Enter)
+        3 => .Some(.CtrlC)
+        1 => .Some(.CtrlA)
+        21 => .Some(.CtrlU)
+        127 | 8 => .Some(.Backspace)
+        '\t' => .Some(.Tab)
+        ' ' => .Some(.Space)
+        _ => if c < 32 { .None } else { .Some(.Rune(c.to_u32())) }
+    }
+}
+
+priv fn pr_rune_need(lead: u8) -> u64 {
+    if lead >= 0xc2 && lead <= 0xdf { 2 } else if lead >= 0xe0 && lead <= 0xef { 3 } else if lead >= 0xf0 && lead <= 0xf4 { 4 } else { 1 }
+}
+
+priv fn pr_rune_follows(lead: u8, at: u64, b: u8) -> bool {
+    let low: u8 = if at > 1 { 0x80 } else if lead == 0xe0 { 0xa0 } else if lead == 0xf0 { 0x90 } else { 0x80 }
+    let high: u8 = if at > 1 { 0xbf } else if lead == 0xed { 0x9f } else if lead == 0xf4 { 0x8f } else { 0xbf }
+    b >= low && b <= high
+}
+
+priv fn pr_rune_at(b: [u8], at: u64, last: bool) -> Option<KeyScan> {
+    let lead = b[at]
+    let need = pr_rune_need(lead)
+    if need == 1 { return .Some(KeyScan {}) }
+    let c = lead.to_u32() & (0xffu32 >> (need + 1).to_u32())
+    for i in 1..need {
+        if at + i >= b.len() { return if last { .Some(KeyScan {}) } else { .None } }
+        if !pr_rune_follows(lead, i, b[at + i]) { return .Some(KeyScan {}) }
+        c = (c << 6) | (b[at + i].to_u32() & 0x3f)
+    }
+    .Some(KeyScan { key: .Some(.Rune(c)), size: need })
+}
+
+priv fn pr_final_key(end: u8, params: [u8]) -> Option<PromptKey> {
+    match end {
+        'A' => .Some(.Up)
+        'B' => .Some(.Down)
+        'C' => .Some(.Right)
+        'D' => .Some(.Left)
+        'H' => .Some(.Home)
+        'F' => .Some(.End)
+        '~' => {
+            if params.len() == 0 || (params.len() > 1 && params[1] != ';') { return .None }
+            match params[0] {
+                '1' | '7' => .Some(.Home)
+                '4' | '8' => .Some(.End)
+                '3' => .Some(.Delete)
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn pr_sequence_at(b: [u8], at: u64) -> Option<KeyScan> {
+    if at + 2 >= b.len() { return .None }
+    if b[at + 1] == 'O' { return .Some(KeyScan { key: pr_final_key(b[at + 2], b[0..0]), size: 3 }) }
+    let j = at + 2
+    while j < b.len() && b[j] >= 0x30 && b[j] <= 0x3f { j += 1 }
+    let params_end = j
+    while j < b.len() && b[j] >= 0x20 && b[j] <= 0x2f { j += 1 }
+    if j >= b.len() { return .None }
+    if b[j] < 0x40 || b[j] > 0x7e { return .Some(KeyScan { size: 2 }) }
+    .Some(KeyScan { key: pr_final_key(b[j], b[at + 2..params_end]), size: j + 1 - at })
+}
+
+priv fn pr_escape_at(b: [u8], at: u64, last: bool) -> Option<KeyScan> {
+    let alone: Option<KeyScan> = if last { .Some(KeyScan { key: .Some(.Escape) }) } else { .None }
+    if at + 1 >= b.len() { return alone }
+    let next = b[at + 1]
+    if next == 27 { return .Some(KeyScan { key: .Some(.Escape) }) }
+    if next == '[' || next == 'O' {
+        if pr_sequence_at(b, at) is .Some(got) { return .Some(got) }
+        return alone
+    }
+    let skipped = pr_rune_at(b, at + 1, true)
+    .Some(KeyScan { size: 1 + (if skipped is .Some(got) { got.size } else { 1 }) })
+}
+
+priv fn pr_key_at(b: [u8], at: u64, last: bool) -> Option<KeyScan> {
+    let c = b[at]
+    if c == 27 { return pr_escape_at(b, at, last) }
+    if c == '\r' { return .Some(KeyScan { key: .Some(.Enter), size: if at + 1 < b.len() && b[at + 1] == '\n' { 2 } else { 1 } }) }
+    if c >= 0x80 { return pr_rune_at(b, at, last) }
+    .Some(KeyScan { key: pr_ascii_key(c) })
+}
+
+priv fn pr_parse_keys(b: [u8], last: bool) -> KeyBatch {
+    let got = KeyBatch {}
+    while got.used < b.len() {
+        let .Some(scan) = pr_key_at(b, got.used, last) else { return got }
+        if scan.key is .Some(k) { got.keys.push(k) }
+        got.used += scan.size
+    }
+    got
+}
+
+@derive(Copy, Eq)
+priv enum PromptWake { Input, Killed, Woken, Timeout }
+
+priv const PR_STDIN: std.sys.Token = std.sys.Token { raw: 0 }
+priv const PR_SIGNAL: std.sys.Token = std.sys.Token { raw: 1 }
+priv const PR_WAKER: std.sys.Token = std.sys.Token { raw: 2 }
+priv const PR_ESCAPE_NS: u64 = 50_000_000
+
+priv linear struct PromptIo {
+    term: Term
+    mode: Option<std.sys.TtyMode> = .None
+    poller: Vec<std.sys.Poller> = []
+    watcher: Option<std.sys.SignalWatcher> = .None
+    events: Vec<std.sys.PollEvent> = []
+    bytes: std.bytes.Bytes
+    keys: Vec<PromptKey> = []
+    next: u64 = 0
+    rows: u64 = 0
+    ended: bool = false
+}
+
+priv fn pr_raw_mode() -> Option<std.sys.TtyMode> needs { std.sys.Tty } {
+    let fd = std.os.from_raw(0)
+    let got = try std.sys.Tty.raw_mode(fd)
+    let _ = std.os.into_raw(move fd)
+    match got {
+        .Ok(mode) => .Some(mode)
+        .Err(_) => .None
+    }
+}
+
+priv fn pr_restore(mode: std.sys.TtyMode) needs { std.sys.Tty } {
+    let fd = std.os.from_raw(0)
+    let _ = try std.sys.Tty.restore(fd, mode)
+    let _ = std.os.into_raw(move fd)
+}
+
+priv fn pr_poller() -> Vec<std.sys.Poller> needs { std.sys.Poll } {
+    let p = std.sys.Poll.open() catch { std.sys.IoError { .. } => return [] }
+    let added = try std.sys.Poll.register(mut p, 0, PR_STDIN, std.sys.Interest.of(.Readable))
+    if added is .Err(_) {
+        let _ = try std.sys.Poll.close(mut p)
+        return []
+    }
+    [p]
+}
+
+priv fn pr_watch(mut p: std.sys.Poller) -> Option<std.sys.SignalWatcher> needs { std.sys.Poll, std.sys.Signals } {
+    let w = std.sys.Signals.open([.Int, .Term]) catch { std.sys.IoError { .. } => return .None }
+    if std.sys.Signals.poll_fd(w) is .Some(fd) { let _ = try std.sys.Poll.register_fd(mut p, fd, PR_SIGNAL, std.sys.Interest.of(.Readable)) }
+    .Some(w)
+}
+
+priv fn pr_open(t: Term) -> PromptIo needs { Session, std.sys.Signals } {
+    let live = std.sys.Stdio.is_tty(0)
+    let mode: Option<std.sys.TtyMode> = if live { pr_raw_mode() } else { .None }
+    let poller: Vec<std.sys.Poller> = if live { pr_poller() } else { [] }
+    emit(t.to, "\u{1b}[?25l")
+    let watcher: Option<std.sys.SignalWatcher> = if mode.is_some() && !poller.is_empty() { pr_watch(mut poller[0]) } else { .None }
+    PromptIo { term: t, mode, poller, watcher, bytes: std.bytes.Bytes.new() }
+}
+
+priv fn pr_close(move io: PromptIo) needs { Session, std.sys.Signals } {
+    let PromptIo { term, mode, poller, watcher, .. } = move io
+    emit(term.to, "\u{1b}[?25h")
+    if mode is .Some(m) { pr_restore(m) }
+    if !poller.is_empty() { let _ = try std.sys.Poll.close(mut poller[0]) }
+    if move watcher is .Some(w) { let _ = try std.sys.Signals.close(move w) }
+}
+
+priv fn pr_draw(mut io: PromptIo, lines: Vec<str>) needs { Session } {
+    let f = pr_frame(io.term, lines, io.rows, pr_size(io.term).cols)
+    emit(io.term.to, f.text)
+    io.rows = f.rows
+}
+
+priv fn pr_woken_by(events: Vec<std.sys.PollEvent>) -> PromptWake {
+    let woke: PromptWake = .Timeout
+    for e in events {
+        if e.token == PR_SIGNAL { return .Killed }
+        if e.token == PR_WAKER { woke = .Woken }
+        if e.token == PR_STDIN && woke == .Timeout { woke = .Input }
+    }
+    woke
+}
+
+priv fn pr_wait(mut io: PromptIo, timeout_ns: Option<u64>) -> PromptWake needs { std.sys.Poll, std.sys.Clock } {
+    if io.poller.is_empty() { return .Input }
+    let start = std.sys.Clock.now()
+    let left = timeout_ns
+    loop {
+        let _ = std.sys.Poll.wait(mut io.poller[0], mut io.events, left) catch { std.sys.IoError { .. } => return .Input }
+        let woke = pr_woken_by(io.events)
+        if woke != .Timeout { return woke }
+        if timeout_ns is .Some(total) {
+            let spent = std.sys.Clock.now() - start
+            if spent >= total { return .Timeout }
+            left = .Some(total - spent)
+        }
+    }
+}
+
+priv fn pr_fill(mut io: PromptIo) needs { std.sys.Stdio } {
+    let got = std.sys.Stdio.read_in(mut io.bytes) catch { std.sys.IoError { .. } => 0 }
+    if got == 0 { io.ended = true }
+}
+
+priv fn pr_rest_follows(mut io: PromptIo) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    if io.poller.is_empty() { return false }
+    let woke = pr_wait(mut io, .Some(PR_ESCAPE_NS))
+    while woke == .Woken { woke = pr_wait(mut io, .Some(PR_ESCAPE_NS)) }
+    woke == .Input
+}
+
+priv fn pr_decode(mut io: PromptIo) needs { std.sys.Poll, std.sys.Clock } {
+    let got = pr_parse_keys(io.bytes.view_of(), false)
+    if got.keys.is_empty() && got.used < io.bytes.len() {
+        if !io.ended {
+            if io.bytes.byte(got.used) != 27 { return }
+            if pr_rest_follows(mut io) { return }
+        }
+        got = pr_parse_keys(io.bytes.view_of(), true)
+    }
+    io.bytes.consume(got.used)
+    io.keys = got.keys
+    io.next = 0
+}
+
+priv fn pr_ready_key(mut io: PromptIo) -> Option<PromptKey> needs { std.sys.Poll, std.sys.Clock } {
+    if io.next >= io.keys.len() { pr_decode(mut io) }
+    if io.next >= io.keys.len() { return .None }
+    io.next += 1
+    .Some(io.keys[io.next - 1])
+}
+
+priv fn pr_next_key(mut io: PromptIo) -> PromptKey needs { Session } {
+    loop {
+        if pr_ready_key(mut io) is .Some(k) { return k }
+        if io.ended { return .Eof }
+        if pr_wait(mut io, .None) == .Killed { return .Killed }
+        pr_fill(mut io)
+    }
+}
+
+priv trait PromptWidget {
+    fn phase(w: Self) -> PromptPhase
+    fn press(mut w: Self, k: PromptKey) -> bool
+    fn frame(w: Self, t: Term, size: PromptSize) -> Vec<str>
+}
+
+priv fn pr_run<W: PromptWidget>(t: Term, mut w: W) needs { Session } fails { Fault } {
+    if !t.interactive { fail err_prompt_requires_tty() }
+    let killed = false
+    provide { std.sys.Signals.Live } {
+        let io = pr_open(t)
+        pr_draw(mut io, w.frame(t, pr_size(t)))
+        while w.phase() is .Active | .Error {
+            let k = pr_next_key(mut io)
+            killed = k == .Killed
+            if killed { break }
+            if w.press(k) { pr_draw(mut io, w.frame(t, pr_size(t))) }
+        }
+        pr_close(move io)
+    }
+    if killed { std.sys.Process.exit(130) }
+    if killed || w.phase() == .Cancel { fail Fault { why: "prompt cancelled", tag: .Cancelled } }
+}
