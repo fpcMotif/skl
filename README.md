@@ -1,81 +1,69 @@
 # skl: Agent Skills CLI Manager
 
-`skl` is a fast, self-contained CLI tool for managing Agent Skills, written in Go.
+`skl` is a fast, self-contained CLI tool for managing Agent Skills, written in [Blood](https://github.com/anomalyco/blood).
 
-This project is a Go port of the original [`skills`](https://www.npmjs.com/package/skills) TypeScript package (commonly run via `npx skills`). It tracks upstream [vercel-labs/skills](https://github.com/vercel-labs/skills) v1.9.1 command for command and flag for flag. The skl version mirrors the upstream release it tracks, with the major version set to 0: skills 1.9.1 is skl 0.9.1. It is a single static binary, so there is no `node_modules` to audit and no NPM supply chain to worry about.
+This fork rewrites [alexastrum/skl](https://github.com/alexastrum/skl) in Blood. That project is a Go port of the original [`skills`](https://www.npmjs.com/package/skills) TypeScript package (commonly run via `npx skills`). Like the Go version, this one tracks upstream [vercel-labs/skills](https://github.com/vercel-labs/skills) v1.9.1 command for command and flag for flag. The skl version mirrors the upstream release it tracks, with the major version set to 0: skills 1.9.1 is skl 0.9.1. It is a single native binary, so there is no `node_modules` to audit and no NPM supply chain to worry about.
 
-## Why Go?
+## Why Blood?
 
-TypeScript is great in the browser, but Node.js is a drag for CLI tools. You get bloated dependencies, slow startup times, and supply-chain headaches.
+The Go version was already fast. Rewriting it in Blood cut startup time and memory again, and this version also keeps a local copy of each GitHub repository, which removes most of the waiting on the network.
 
-I could have used Rust, but it felt like overkill. Rust is great for high-concurrency kernels or safety-critical engines, but fighting a borrow checker and managing lifetime annotations adds too much friction for a simple symlinking tool. Go strikes the perfect balance: it compiles in less than a second, has a rich standard library, and lets me write straightforward, synchronous code without importing half of crates.io.
+Measured on an Apple Silicon Mac, with process startup included:
 
-### Four dependencies
-The Go version uses the standard library plus four modules. `yaml.v3` parses `SKILL.md` frontmatter. `golang.org/x/text` sorts file paths by Unicode collation, the same kind of ordering Node's `localeCompare` uses, so skl computes the same lock file hashes as upstream for ASCII paths and for most others ([AGENTS.md](AGENTS.md) lists the known differences). `golang.org/x/term` switches the terminal to raw mode so the interactive pickers can read arrow keys. `golang.org/x/sys` provides the system calls under it, and the ones that create Windows directory junctions. All four modules compile into the binary, and the binary needs nothing else on the machine. `git` is only used when you install from a git source, and GitHub sources can fall back to a ZIP download with `-y` when `git` is missing.
+| Command | Go | Blood |
+| :--- | :--- | :--- |
+| Install a GitHub repository again within 5 minutes | 2,140 to 2,490 ms, 25 MiB | 34 to 53 ms, 8 to 10 MiB |
+| Install a GitHub repository for the first time | 2,060 to 2,290 ms | 1,600 to 1,970 ms |
+| `check` one GitHub repository | 1,700 to 2,070 ms | 515 to 590 ms |
+| Install 200 local skills | 130 ms, 20 MiB | 66 ms, 9 MiB |
+| List 300 skills | 42 ms, 20 MiB | 25 ms, 6 MiB |
+| Start up (`skl --version`) | 3.8 ms, 11 MiB | 1.4 ms, 3 MiB |
 
-The upstream CLI at v1.7.6 declares two runtime dependencies (`tar` and `yaml`, 7 packages once resolved) on top of the Node runtime itself, and its lock file lists 156 packages for development.
+The local rows are medians. The GitHub rows are one or two runs each against `anthropics/skills` and `vercel-labs/agent-skills`, and they depend mostly on your network. The exception is the 34 to 53 ms, which makes no request at all.
 
-### A smaller footprint to ship
-The source is about the same size as the TypeScript CLI, since it ports it feature for feature. The difference is in what you ship:
-*   Original TypeScript (v1.7.6): 17,205 lines of source across 41 files, plus Node.js and the `node_modules` folder.
-*   Go port (`skl`): 19,971 lines of source across 31 files, compiling to one 13.8MB static binary (linux/amd64, Go 1.26). Of that, `golang.org/x/text` adds 1.7MB.
+### No package dependencies
+The Blood version uses the standard library and nothing else. The frontmatter parser, the archive readers, the collation tables, and the terminal prompts are all in `src/`.
 
-Flat, synchronous Go code with error values instead of async task wrappers fits in about half as many files.
+It does call two programs that are already on most machines. `curl` makes every network request, because Blood's own TLS library is marked as not ready for production. `git` clones from other hosts, and from GitHub when a repository can't be downloaded as an archive. Without `git`, public GitHub sources can fall back to a ZIP download with `-y`.
 
-### Instant startup
-Bootstrapping V8, imports, and JS parsing makes Node tools feel sluggish. Go is a single compiled binary that starts near-instantly. On my Linux machine `skl version` returns in about 7ms (median of 20 runs, process spawn included), which `time` rounds down to 0.00s.
+### A small thing to ship
+The binary is 3.3 MB on macOS arm64. The Go one is 14.5 MB. The source is about 18,500 lines across 77 files, plus 6,100 lines of tests.
 
-### Real error handling
-Go forces you to treat errors as values, not exceptions. Wrapping them at package boundaries and handling them explicitly makes the CLI predictable. Failures carry the upstream `SKILLS_*` diagnostic codes (all 101 are ported), so the message you see is the same one `npx skills` prints.
+### Errors are part of the signature
+A Blood function lists the failures it can raise, and the compiler rejects a caller that neither handles one nor passes it on. Failures carry the upstream `SKILLS_*` diagnostic codes, so the message you see is the same one `npx skills` prints.
 
 ## Installation and usage
 
-### Global installation
-Install the CLI tool globally:
-```bash
-go install github.com/alexastrum/skl@latest
-```
-
-For private repositories, configure your shell environment:
-```bash
-export GOPRIVATE=github.com/alexastrum/*
-git config --global url."git@github.com:".insteadOf "https://github.com/"
-```
-
 ### Building from source
+You need Blood 0.0.21 and Clang 16 or newer. Blood has compilers for macOS on Apple Silicon and for Linux. Follow the [Blood install steps](https://github.com/anomalyco/blood#readme), then:
 ```bash
 # Clone the repository
-git clone https://github.com/alexastrum/skl.git
+git clone https://github.com/fpcMotif/skl.git
 cd skl
 
 # Build the binary
-go build -o skl
+mkdir -p build
+blood build skl.main -o build/skl
 
 # Run tests
-go test -v ./...
+blood test
 ```
 
-### Running Unsigned Release Binaries
-If you install `skl` using `go install github.com/alexastrum/skl@latest` or compile it from source, the binary will be built natively on your system and runs without issues. 
+Copy `build/skl` to a folder on your `PATH`. This fork has no Windows build and no prebuilt releases.
 
-However, if you download the pre-compiled release executables from GitHub, they are unsigned. Depending on your operating system, security filters may prevent them from launching.
+### GitHub downloads and the cache
+`skl` downloads a GitHub repository as one archive and unpacks it while it arrives. It keeps the unpacked copy in `~/.cache/skl` (or `$XDG_CACHE_HOME/skl`).
 
-#### macOS (Gatekeeper Quarantine)
-When you download and try to execute the unsigned macOS binary, Apple Gatekeeper may quarantine the file and display an error ("'skl-darwin-arm64' is damaged and can’t be opened" or "developer cannot be verified").
-* **Command Line Bypass**: To remove the quarantine attribute, run the following command in your terminal:
-  ```bash
-  xattr -d com.apple.quarantine ./skl-darwin-arm64
-  ```
-* **System Settings Bypass**: Alternatively, navigate to **System Settings > Privacy & Security**, scroll down to the Security section, and click **Allow Anyway** next to the warning for `skl`.
+*   `add`, `use`, and `install` reuse a copy that was checked in the last 5 minutes without asking GitHub. If you just pushed a change to a skill and want it now, run `SKL_CACHE_SECONDS=0 skl add <source>`.
+*   `check` and `update` always ask GitHub. When nothing changed, they reuse the copy.
+*   A source pinned to a full commit hash can't change, so its copy is reused without asking.
+*   Copies that nobody used for a day are deleted once there are more than 32 of them or they pass 512 MB.
 
-#### Windows (SmartScreen Filter)
-When running the unsigned Windows executable (`skl-windows-amd64.exe`), Windows Defender SmartScreen may display a warning ("Windows protected your PC").
-* **Manual Bypass**: Click on **More info** inside the SmartScreen dialog, then click **Run anyway**.
-* **PowerShell Bypass**: Alternatively, unblock the file using PowerShell:
-  ```powershell
-  Unblock-File -Path .\skl-windows-amd64.exe
-  ```
-
+| Variable | Effect |
+| :--- | :--- |
+| `SKL_CACHE_SECONDS` | How long a checked copy is trusted. The default is 300, and 0 always asks GitHub. |
+| `SKL_NO_CACHE` | Any value turns the cache off. |
+| `SKL_NO_TARBALL` | Any value turns off archive downloads and the cache, and uses `git`. |
 
 ## CLI commands
 
@@ -366,7 +354,7 @@ Some global folders follow an environment variable when it is set: `CLAUDE_CONFI
 ## Architecture and security
 
 ### Path sanitization
-Every input skill name is sanitized using `SanitizeName()`. This replaces special characters with hyphens, lowercases the string, and truncates to 255 characters to prevent directory traversal attempts (CWE-22).
+Every input skill name is sanitized using `sanitize_name`. This replaces special characters with hyphens, lowercases the string, and truncates to 255 characters to prevent directory traversal attempts (CWE-22).
 
 ### Shared skill deduplication
 Skills are downloaded once to a shared canonical directory (`.agents/skills/<skill-name>` in a project, `~/.agents/skills/<skill-name>` globally) and then symlinked into each agent's own folder. Agents that already read `.agents/skills` need no link at all. When you remove a skill from one agent, the CLI checks which other configured agents still reference the shared copy, and deletes the files only when the last agent stops using it. Global installs for Antigravity are the one exception: Antigravity reads `~/.gemini/config/skills`, so that folder gets the link.
@@ -374,7 +362,7 @@ Skills are downloaded once to a shared canonical directory (`.agents/skills/<ski
 ### Agent autodetection
 You don't need to manually configure which agents you are running. When you add, list, or update skills, `skl` looks in the standard locations to detect active environments:
 *   **Project-level detection**: Scans the current working directory for agent folders (such as `.cursor/`, `.claude/`, or `.zed/`). If present, those agents are targeted for project installs.
-*   **Global environment detection**: Checks each agent's home folder (`~/.claude`, `~/.gemini/antigravity`, `~/.config/opencode`, and so on), honoring `XDG_CONFIG_HOME` on Linux and `%APPDATA%` on Windows.
+*   **Global environment detection**: Checks each agent's home folder (`~/.claude`, `~/.gemini/antigravity`, `~/.config/opencode`, and so on), honoring `XDG_CONFIG_HOME`.
 *   **Running inside an agent**: When `skl` is launched by an agent (Claude Code, Codex, Cursor, Gemini CLI, Antigravity, and others set an environment variable), it drops the interactive prompts and the banner, and targets that agent by default.
 
 ### Scope selection
