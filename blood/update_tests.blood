@@ -1,0 +1,222 @@
+namespace skl
+
+priv fn up_entry_of(kind: str, source: str, path: str, hash: str) -> SkillLockEntry {
+    SkillLockEntry { source: source.clone(), source_type: kind.clone(), source_url: "https://github.com/$source.git", skill_path: path.clone(), skill_folder_hash: hash.clone() }
+}
+
+priv fn up_local_of(kind: str, source: str, path: str) -> LocalLockEntry {
+    LocalLockEntry { source: source.clone(), source_type: kind.clone(), skill_path: path.clone(), computed_hash: "h" }
+}
+
+priv fn up_global_lock() -> SkillLockFile {
+    let lock = SkillLockFile {}
+    let pinned = up_entry_of("github", "o/r", "skills/b/SKILL.md", "h2")
+    pinned.git_ref = "v2"
+    let known = SkillLockEntry { source: "wk/x", source_type: "well-known", source_base_url: "https://x.test", well_known_digest: "d1", skill_name: "upstream" }
+    let direct = SkillLockEntry { source: "dl", source_type: "download", source_url: "https://x.test/pack.tgz", skill_folder_hash: "h", skill_path: "SKILL.md" }
+    lock.skills.insert("a", up_entry_of("github", "o/r", "skills/a/SKILL.md", "h1"))
+    lock.skills.insert("b", pinned)
+    lock.skills.insert("c", up_entry_of("github", "o/r", "skills/c/SKILL.md", "h3"))
+    lock.skills.insert("nohash", up_entry_of("github", "o/r", "skills/n/SKILL.md", ""))
+    lock.skills.insert("loc", up_entry_of("local", "/some/path", "", ""))
+    lock.skills.insert("wk", known)
+    lock.skills.insert("dl", direct)
+    lock
+}
+
+priv fn up_group_names(g: UpGroup) -> Vec<str> { g.items.map { it => it.name.clone() } }
+
+priv fn up_text_of(root: str, args: Vec<str>, mode: UpdateMode) -> (u8, str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Poll, std.tasks.Tasks } fails { std.Malformed } {
+    let code: u8 = 0
+    let shown = ""
+    let failed = ""
+    provide { std.sys.Stdio.Capture, App.Live(test_boot(root, [("NO_COLOR", "1")])), Http.Fake([]) } {
+        code = run_update(args, mode, "")
+        shown = std.sys.Stdio.Capture.stdout_text()?
+        failed = std.sys.Stdio.Capture.stderr_text()?
+    }
+    (code, shown, failed)
+}
+
+test "update options keep names and ignore unknown flags" {
+    let o = parse_update_options(["-g", "-p", "-y", "-v", "foo", "", "bar", "--unknown"])
+    assert o.global && o.project && o.yes && o.errors.is_empty()
+    assert o.skills == ["foo", "bar"]
+    assert parse_update_options(["--yes=1"]).errors.len() == 1
+}
+
+test "update scope follows names and flags" {
+    assert up_flag_scope(UpOpts { global: true, project: true }) == .Some(UpScope.Both)
+    assert up_flag_scope(UpOpts { global: true }) == .Some(UpScope.Global)
+    assert up_flag_scope(UpOpts { project: true }) == .Some(UpScope.Project)
+    assert up_flag_scope(UpOpts { skills: ["a"] }) == .Some(UpScope.Both)
+    assert up_flag_scope(UpOpts { skills: ["a"], global: true }) == .Some(UpScope.Global)
+    assert up_flag_scope(UpOpts {}).is_none()
+}
+
+test "update finds project skills by lock or SKILL.md" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("up-project")
+        let cwd = join(root, "work")
+        mkdir_all(join(cwd, ".agents/skills/empty"))?
+        assert !has_project_skills(cwd)
+        write_text_file(join(cwd, ".agents/skills/empty/SKILL.md"), "x")?
+        assert has_project_skills(cwd)
+        remove_all(join(cwd, ".agents"))?
+        write_text_file(join(cwd, "skills-lock.json"), "{}")?
+        assert has_project_skills(cwd)
+        remove_all(root)?
+    }
+}
+
+test "global plan groups by source and ref in lock order" {
+    let lock = up_global_lock()
+    let plan = up_plan_global(lock, ["a", "b", "c", "nohash", "loc", "wk", "dl"], [])
+    assert plan.found == 7 && plan.groups.len() == 2
+    assert up_group_names(plan.groups[0]) == ["a", "c"] && up_group_names(plan.groups[1]) == ["b"]
+    assert plan.groups[0].locked.len() == 3 && plan.groups[1].locked.len() == 1
+    assert plan.skipped.len() == 2
+    assert plan.skipped[0].reason == "Private or deleted repo" && plan.skipped[1].reason == "Local path"
+    assert plan.well_known.contains("https://x.test") && plan.downloads.contains("https://x.test/pack.tgz")
+    assert up_count(plan.well_known) == 1 && up_count(plan.downloads) == 1 && up_git_count(plan) == 3
+}
+
+test "a name filter narrows the plan but keeps every locked path" {
+    let plan = up_plan_global(up_global_lock(), ["a", "b", "c"], ["A"])
+    assert plan.found == 1 && plan.groups.len() == 1
+    assert up_group_names(plan.groups[0]) == ["a"] && plan.groups[0].locked.len() == 2
+    assert up_plan_global(up_global_lock(), ["a", "b"], ["zzz"]).found == 0
+}
+
+test "skip reasons match the lock entry" {
+    assert up_skip_reason(SkillLockEntry { source_type: "git" }) == "Git URL"
+    assert up_skip_reason(SkillLockEntry { source_type: "well-known" }) == "Well-known skill"
+    assert up_skip_reason(SkillLockEntry { source_type: "github", skill_folder_hash: "h" }) == "No skill path recorded"
+    assert up_skip_reason(SkillLockEntry { source_type: "github", skill_folder_hash: "h", skill_path: "p" }) == "No version tracking"
+}
+
+test "project plan sorts names and leaves out packages and local paths" {
+    let lock = LocalLockFile {}
+    lock.skills.insert("z", up_local_of("github", "o/r", "skills/z/SKILL.md"))
+    lock.skills.insert("a", up_local_of("github", "o/r", "skills/a/SKILL.md"))
+    lock.skills.insert("old", up_local_of("github", "o/r", ""))
+    lock.skills.insert("pkg", up_local_of("node_modules", "pkg", "SKILL.md"))
+    lock.skills.insert("npm", up_local_of("npm", "pkg", "SKILL.md"))
+    lock.skills.insert("loc", up_local_of("local", "./x", "SKILL.md"))
+    let plan = up_plan_project(lock, [])
+    assert plan.found == 3 && plan.groups.len() == 1
+    assert up_group_names(plan.groups[0]) == ["a", "z"]
+    assert plan.legacy.len() == 1 && plan.legacy[0].name == "old"
+}
+
+test "a well-known index shows changed, removed and new skills" {
+    let entries: Vec<WellKnownEntry> = [
+        WellKnownEntry { name: "same", version: "0.2.0", digest: "d1" }
+        WellKnownEntry { name: "moved", version: "0.2.0", digest: "d2" }
+        WellKnownEntry { name: "plain", version: "0.1.0" }
+        WellKnownEntry { name: "extra", version: "0.2.0", digest: "d9" }
+    ]
+    let items: Vec<UpSkill> = [
+        UpSkill { name: "same", hash: "d1" }
+        UpSkill { name: "local-name", skill_name: "moved", hash: "old" }
+        UpSkill { name: "plain", hash: "x" }
+        UpSkill { name: "gone", hash: "d3" }
+    ]
+    let diff = up_wk_diff(entries, items)
+    assert diff.changed == ["local-name"] && diff.removed == ["gone"] && diff.fresh == ["extra"]
+    assert diff.unread.len() == 1 && diff.unread[0].name == "plain"
+    let wanted = up_wk_read(entries, diff.unread)
+    assert wanted.len() == 1 && wanted[0].name == "plain"
+}
+
+test "a repository tree answers only when every locked path is a blob" {
+    let tree = RepoTree { tree: [RepoTreeEntry { path: "skills/a/SKILL.md", kind: "blob" }, RepoTreeEntry { path: "skills/b", kind: "tree" }] }
+    assert up_tree_has(tree, [UpLocked { name: "a", skill_path: "skills/a/SKILL.md" }, UpLocked { name: "n" }])
+    assert !up_tree_has(tree, [UpLocked { name: "b", skill_path: "skills/b" }])
+    assert !up_tree_has(tree, [UpLocked { name: "c", skill_path: "skills/c/SKILL.md" }])
+}
+
+test "git hashes are recognised by length and digits" {
+    assert up_is_sha1("0123456789abcdef0123456789abcdef01234567")
+    assert !up_is_sha1("0123456789abcdef0123456789abcdef0123456g")
+    assert !up_is_sha1("0123") && !up_is_sha1("")
+}
+
+test "a found skill is stale when it moved, changed or left the disk" {
+    let it = UpSkill { name: "a", skill_path: "p", hash: "h" }
+    let f = UpFound { present: true, path: "p", hash: "h" }
+    assert !up_global_stale(it, f, true) && up_global_stale(it, f, false)
+    assert up_global_stale(it, UpFound { hash: "h2", ..f.clone() }, true)
+    assert up_global_stale(it, UpFound { path: "q", ..f.clone() }, true)
+    assert !up_global_stale(it, UpFound { hash: "", ..f.clone() }, false)
+    assert !up_global_stale(it, UpFound { present: false, ..f.clone() }, false)
+}
+
+test "a clone serves later installs only for the same source and ref" {
+    let parsed = ParsedSource { kind: "git", url: "https://x.test/r.git", git_ref: "v1", subpath: "skills/a" }
+    let want = UpWant { req: SourceRequest { parsed: .Some(parsed.clone()), skills: ["a"], full_depth: true }, key: up_group_key("https://x.test/r.git", "v1"), clone_only: true }
+    let check = UpCheck { fetched: FetchedSource { via: "clone", root_dir: "/t/c", commit: "abc", parsed: parsed.clone() } }
+    let found = up_checkout_base(check, want)
+    assert found.is_some()
+    let base = found ?? UpBase {}
+    let req = up_from_base(want, base)
+    assert base.commit == "abc" && req.source == "/t/c" && req.full_depth && req.skills == ["a"]
+    let local = req.parsed ?? ParsedSource {}
+    assert local.kind == "local" && local.local_path == "/t/c" && local.subpath == "skills/a"
+    assert up_checkout_base(check, UpWant { key: up_group_key("https://x.test/r.git", "v2"), ..want.clone() }).is_none()
+    assert up_checkout_base(check, UpWant { clone_only: false, ..want.clone() }).is_none()
+    assert up_checkout_base(UpCheck { note: UP_NO_API.clone(), ..check.clone() }, UpWant { clone_only: false, ..want.clone() }).is_some()
+    assert up_checkout_base(UpCheck { fetched: FetchedSource { via: "blob", ..check.fetched.clone() }, ..check.clone() }, want).is_none()
+}
+
+test "installs run together only when their folders differ" {
+    let a = UpJob { name: "a", skills: [FetchedSkill { skill: Skill { name: "a" } }] }
+    let b = UpJob { name: "b", skills: [FetchedSkill { skill: Skill { name: "b" } }] }
+    assert up_independent([a.clone(), b.clone()]) && !up_independent([a.clone(), a.clone()])
+    assert !up_independent([a, UpJob { subagents: ["root"], ..b }])
+}
+
+test "agents without a global folder drop out of global updates" {
+    assert up_global_agents(["promptscript", "claude-code"]) == ["claude-code"]
+    assert up_global_agents(["promptscript"]) == ["promptscript"]
+}
+
+test "lock changes keep the rest of the entry" {
+    let lock = UpLock { global: up_global_lock().skills }
+    let b = UpBatch { jobs: [UpJob { name: "b", change: .Some(UpChange { name: "b", skill_path: "new/SKILL.md", hash: "h9", commit: .Some("c1") }) }, UpJob { name: "a", change: .Some(UpChange { name: "a", hash: "x" }) }] }
+    let e = up_entries(b, [UpDone { ok: true }, UpDone {}], lock, true)
+    assert e.global.len() == 1 && e.local.is_empty() && e.owners == [0]
+    assert e.global[0].0 == "b" && e.global[0].1.git_ref == "v2" && e.global[0].1.source == "o/r"
+    assert e.global[0].1.skill_path == "new/SKILL.md" && e.global[0].1.skill_folder_hash == "h9" && e.global[0].1.commit == "c1"
+}
+
+test "update text matches Go without colours" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { App.Live(test_boot("/nonexistent", [("NO_COLOR", "1")])), Http.Fake([]) } {
+            let _ = refresh_colors([])
+            assert up_fetching(0) == "" && up_fetching(1) == "Fetching 1 source...\n" && up_fetching(3) == "Fetching 3 sources...\n"
+            assert up_new_skills_text("https://x.test", ["a", "b"], true) == "  2 new skill(s) available from this source: a, b\n    To install: skl add https://x.test --skill a b -g\n"
+            assert up_new_skills_text("https://x.test", [], true) == ""
+            assert up_deleted_text("o/r", ["a"]) == "\nWarning: The following skills from o/r appear to have been deleted upstream:\n  • a\n"
+            assert up_ambiguous_text("o/r", []) == ""
+            assert up_report_job("a", UpDone { ok: true }) == "Updating a...\n  ✓ Updated a\n"
+            assert up_report_job("a", UpDone { failed: ["codex: no"] }) == "Updating a...\n  ✗ codex: no\n  ✗ Failed to update a\n"
+            assert up_report_job("a", UpDone { ok: true, error: "locked" }) == "Updating a...\n  ✗ Failed to update a: locked\n"
+            assert up_heading(UpRun { opts: UpOpts { skills: ["a", "b"] } }) == "Updating a, b...\n\n"
+            assert up_heading(UpRun { opts: UpOpts { skills: ["a"], check: true } }) == "Checking for skill updates...\n\n"
+            assert up_summary(UpRun { opts: UpOpts { skills: ["q"] } }) == "No installed skills found matching: q\n\n\n"
+            assert up_summary(UpRun { outdated: 1, found: 1 }) == "\n1 skill(s) can be updated; run skl update to install\n\n"
+            assert up_summary(UpRun { success: 2, fail: 1, found: 3 }) == "\n✓ Updated 2 skill(s)\nFailed to update 1 skill(s)\n\n"
+        }
+    }
+}
+
+test "update reports a broken project lock on stderr" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("up-broken")
+        write_text_file(join(root, "work/skills-lock.json"), "{\"version\": 99, \"skills\": {}}")?
+        let (code, shown, failed) = up_text_of(root, ["-p"], .Update)?
+        assert code == 1 && shown == "Checking for skill updates...\n\n" && failed.starts_with("Error: ")
+        remove_all(root)?
+    }
+}

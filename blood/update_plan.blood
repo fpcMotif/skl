@@ -1,0 +1,170 @@
+namespace skl
+
+priv struct UpSkill {
+    name: str = ""
+    skill_name: str = ""
+    skill_path: str = ""
+    hash: str = ""
+    install_mode: str = ""
+    commit: str = ""
+    subagents: Vec<str> = []
+}
+
+priv struct UpLocked {
+    name: str = ""
+    skill_path: str = ""
+    source_name: str = ""
+}
+
+priv struct UpGroup {
+    source: str = ""
+    from: UpdateSourceEntry = UpdateSourceEntry {}
+    items: Vec<UpSkill> = []
+    locked: Vec<UpLocked> = []
+}
+
+priv struct UpSkipped {
+    name: str = ""
+    reason: str = ""
+    source_url: str = ""
+    source_type: str = ""
+    git_ref: str = ""
+}
+
+priv struct UpLegacy {
+    name: str = ""
+    from: UpdateSourceEntry = UpdateSourceEntry {}
+}
+
+priv struct UpPlan {
+    well_known: Map<str, Vec<UpSkill>> = Map.new()
+    downloads: Map<str, Vec<UpSkill>> = Map.new()
+    groups: Vec<UpGroup> = []
+    skipped: Vec<UpSkipped> = []
+    legacy: Vec<UpLegacy> = []
+    found: u64 = 0
+}
+
+priv struct UpGroups {
+    index: Map<str, u64> = Map.new()
+    groups: Vec<UpGroup> = []
+}
+
+priv fn up_source_name(s: UpSkill) -> str { non_empty(s.skill_name, s.name) }
+
+priv fn up_count(sources: Map<str, Vec<UpSkill>>) -> u64 {
+    let n: u64 = 0
+    for items in sources.values_view() { n += items.len() }
+    n
+}
+
+priv fn up_git_count(p: UpPlan) -> u64 {
+    let n: u64 = 0
+    for g in p.groups { n += g.items.len() }
+    n
+}
+
+priv fn up_matches(name: str, filter: Vec<str>) -> bool {
+    if filter.is_empty() { return true }
+    for f in filter { if std.text.eq_fold(f, name) { return true } }
+    false
+}
+
+priv fn up_group_key(source: str, git_ref: str) -> str { "$source\n$git_ref" }
+
+priv fn up_add_to_group(mut gs: UpGroups, key: str, source: str, from: UpdateSourceEntry, item: UpSkill) {
+    if gs.index.get_cloned(key) is .Some(i) {
+        gs.groups[i].items.push(item.clone())
+        return
+    }
+    gs.index.insert(key.clone(), gs.groups.len())
+    gs.groups.push(UpGroup { source: source.clone(), from: from.clone(), items: [item.clone()] })
+}
+
+priv fn up_with_locked(gs: UpGroups, locked: Map<str, Vec<UpLocked>>) -> Vec<UpGroup> {
+    let out = gs.groups.clone()
+    for key in gs.index.keys_view() {
+        let i = gs.index.get_cloned(key) ?? 0
+        out[i].locked = locked.get_cloned(key) ?? []
+    }
+    out
+}
+
+priv fn up_skip_reason(e: SkillLockEntry) -> str {
+    if e.source_type == "local" { return "Local path" }
+    if e.source_type == "git" { return "Git URL" }
+    if e.source_type == "well-known" { return "Well-known skill" }
+    if e.skill_folder_hash.is_empty() { return "Private or deleted repo" }
+    if e.skill_path.is_empty() { "No skill path recorded" } else { "No version tracking" }
+}
+
+priv fn up_global_skill(name: str, e: SkillLockEntry, hash: str) -> UpSkill {
+    UpSkill {
+        name: name.clone(), skill_name: e.skill_name.clone(), skill_path: e.skill_path.clone(), hash: hash.clone()
+        install_mode: e.install_mode.clone(), commit: e.commit.clone()
+    }
+}
+
+priv fn up_plan_global(lock: SkillLockFile, names: Vec<str>, filter: Vec<str>) -> UpPlan {
+    let plan = UpPlan {}
+    let gs = UpGroups {}
+    let locked: Map<str, Vec<UpLocked>> = Map.new()
+    for name in names {
+        let .Some(e) = lock.skills.get_view(name) else { continue }
+        let key = up_group_key(e.source, e.git_ref)
+        locked.push_entry(key.clone(), UpLocked { name: name.clone(), skill_path: e.skill_path.clone(), source_name: e.skill_name.clone() })
+        if !up_matches(name, filter) { continue }
+        plan.found += 1
+        if e.source_type == "well-known" && !e.source_base_url.is_empty() && !e.well_known_digest.is_empty() {
+            plan.well_known.push_entry(e.source_base_url.clone(), up_global_skill(name, e, e.well_known_digest))
+        } else if e.source_type == "download" && !e.source_url.is_empty() {
+            plan.downloads.push_entry(e.source_url.clone(), up_global_skill(name, e, e.skill_folder_hash))
+        } else if e.skill_folder_hash.is_empty() || e.skill_path.is_empty() {
+            plan.skipped.push(UpSkipped { name: name.clone(), reason: up_skip_reason(e), source_url: e.source_url.clone(), source_type: e.source_type.clone(), git_ref: e.git_ref.clone() })
+        } else {
+            up_add_to_group(mut gs, key, e.source, update_source_from_global(e), up_global_skill(name, e, e.skill_folder_hash))
+        }
+    }
+    plan.groups = up_with_locked(gs, locked)
+    plan
+}
+
+priv fn up_local_skill(name: str, e: LocalLockEntry, hash: str) -> UpSkill {
+    UpSkill {
+        name: name.clone(), skill_name: e.skill_name.clone(), skill_path: e.skill_path.clone(), hash: hash.clone()
+        install_mode: e.install_mode.clone(), commit: e.commit.clone(), subagents: e.subagents.clone()
+    }
+}
+
+priv fn up_sorted_names(lock: LocalLockFile) -> Vec<str> {
+    let names = lock.skills.keys()
+    names.sort()
+    names
+}
+
+priv fn up_not_updatable(source_type: str) -> bool { source_type == "node_modules" || source_type == "npm" || source_type == "local" }
+
+priv fn up_plan_project(lock: LocalLockFile, filter: Vec<str>) -> UpPlan {
+    let plan = UpPlan {}
+    let gs = UpGroups {}
+    let locked: Map<str, Vec<UpLocked>> = Map.new()
+    for name in up_sorted_names(lock) {
+        let .Some(e) = lock.skills.get_view(name) else { continue }
+        let source = non_empty(e.source_url, e.source)
+        let key = up_group_key(source, e.git_ref)
+        locked.push_entry(key.clone(), UpLocked { name: name.clone(), skill_path: e.skill_path.clone(), source_name: e.skill_name.clone() })
+        if !up_matches(name, filter) || up_not_updatable(e.source_type) { continue }
+        plan.found += 1
+        if e.source_type == "download" && !e.source_url.is_empty() {
+            plan.downloads.push_entry(e.source_url.clone(), up_local_skill(name, e, e.computed_hash))
+        } else if e.source_type == "well-known" && !e.source_url.is_empty() && !e.well_known_digest.is_empty() {
+            plan.well_known.push_entry(e.source_url.clone(), up_local_skill(name, e, e.well_known_digest))
+        } else if e.skill_path.is_empty() {
+            plan.legacy.push(UpLegacy { name: name.clone(), from: update_source_from_local(e) })
+        } else {
+            up_add_to_group(mut gs, key, source, update_source_from_local(e), up_local_skill(name, e, e.computed_hash))
+        }
+    }
+    plan.groups = up_with_locked(gs, locked)
+    plan
+}

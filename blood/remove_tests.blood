@@ -1,0 +1,187 @@
+namespace skl
+
+priv fn rm_lock_of(entries: Vec<(str, str)>) -> RmLock {
+    let sources: Map<str, str> = Map.new()
+    for e in entries { sources.insert(e.0.clone(), e.1.clone()) }
+    let keys = rm_sorted_keys(sources)
+    RmLock { by_name: rm_index_names(keys), keys, sources }
+}
+
+priv fn rm_names_of(args: Vec<str>) -> Vec<str> { parse_remove_options(args).0 }
+
+priv fn rm_opts_of(args: Vec<str>) -> RemoveOptions { parse_remove_options(args).1 }
+
+priv fn rm_check_fails(names: Vec<str>, opts: RemoveOptions) -> str {
+    let mine = opts.clone()
+    let _ = rm_check_args(names, mut mine) catch { e => return e.format() }
+    ""
+}
+
+priv fn rm_pick_fails(names: Vec<str>, opts: RemoveOptions, installed: Vec<str>, lock: RmLock) -> str {
+    let _ = rm_pick(names, opts, installed, lock) catch { e => return e.format() }
+    ""
+}
+
+priv fn rm_put_skill(dir: str, name: str) needs { World } fails { Fault } {
+    mkdir_all(join(dir, name))?
+    write_text_file(join3(dir, name, "SKILL.md"), "---\nname: $name\n---\n")?
+}
+
+test "remove options split lists and let the last scope win" {
+    assert rm_names_of([]).is_empty()
+    assert rm_names_of(["skill-a", "skill-b"]) == ["skill-a", "skill-b"]
+    assert rm_names_of(["-s", "one", "two", "-y"]) == ["one", "two"]
+    assert rm_names_of(["pos", "--skill", "one, two,"]) == ["one", "two", "pos"]
+    assert rm_names_of(["--skil", "foo", "--bogus"]) == ["foo"]
+    let both = rm_opts_of(["-g", "-y", "skill-c"])
+    assert both.global && both.yes && !both.all
+    assert !rm_opts_of(["-g", "-p", "foo"]).global
+    assert rm_opts_of(["-p", "-g", "foo"]).global
+    let all = rm_opts_of(["--all", "-a", "antigravity", "universal"])
+    assert all.all && all.yes && all.agent == ["antigravity", "universal"]
+    assert rm_opts_of(["x", "--agent", "claude-code,cursor"]).agent == ["claude-code", "cursor"]
+}
+
+test "remove resolves names by folder, lock key and source" {
+    let none = rm_lock_of([])
+    assert rm_resolve(["My-Skill"], ["my-skill"], none, true) == ["my-skill"]
+    assert rm_resolve(["ce-review"], ["ce-review"], rm_lock_of([("ce:review", "")]), true) == ["ce:review"]
+    assert rm_resolve(["gone"], [], rm_lock_of([("gone", "")]), true) == ["gone"]
+    assert rm_resolve(["a", "A", "a"], ["a"], none, true) == ["a"]
+    assert rm_resolve(["zzz"], ["a"], rm_lock_of([("b", "")]), true).is_empty()
+    let lock = rm_lock_of([("c", "mattpocock/skills"), ("a", "mattpocock/skills"), ("b", "other/repo")])
+    assert rm_resolve(["mattpocock/skills"], ["a", "b"], lock, true) == ["a", "c"]
+    assert rm_resolve(["mattpocock/skills"], ["a", "b"], lock, false).is_empty()
+}
+
+test "remove refuses all with names and unknown agents" {
+    assert rm_check_fails(["foo"], RemoveOptions { all: true }).contains("[SKILLS_REMOVE_ALL_WITH_NAMES]")
+    assert rm_check_fails(["foo", "*"], RemoveOptions {}).contains("[SKILLS_REMOVE_ALL_WITH_NAMES]")
+    assert rm_check_fails(["foo"], RemoveOptions { agent: ["bogus"] }).contains("[SKILLS_INVALID_AGENTS] Invalid agents: bogus")
+    assert rm_check_fails(["foo"], RemoveOptions { agent: ["codex"] }) == ""
+    let opts = RemoveOptions {}
+    assert (rm_check_args(["*"], mut opts)?).is_empty() && opts.all
+}
+
+test "remove picks tracked skills for all and reports a miss" {
+    let lock = rm_lock_of([("managed", "o/r")])
+    let all = rm_pick([], RemoveOptions { all: true }, ["managed", "manual"], lock)?
+    assert all.selected == ["managed"] && !all.nothing
+    let empty = rm_pick([], RemoveOptions { all: true }, ["manual"], rm_lock_of([]))?
+    assert empty.nothing
+    assert (rm_pick(["x"], RemoveOptions {}, [], rm_lock_of([]))?).nothing
+    assert rm_pick_fails(["bar"], RemoveOptions {}, ["foo"], rm_lock_of([])).contains("[SKILLS_NO_MATCHING_SKILLS] No matching skills found for: bar")
+    assert rm_untracked(["managed", "manual"], lock) == ["manual"]
+    assert rm_nothing_msg(RemoveOptions { all: true, global: true }) == "No globally managed skills found to remove."
+    assert rm_nothing_msg(RemoveOptions { all: true }) == "No lock-tracked skills found to remove."
+    assert rm_nothing_msg(RemoveOptions {}) == "No skills found to remove."
+}
+
+test "remove finds the lock key behind a folder name" {
+    let lock = rm_lock_of([("ce:review", "o/r")])
+    assert rm_lock_key(lock, "ce-review") == "ce:review"
+    assert rm_lock_key(lock, "ce:review") == "ce:review"
+    assert rm_lock_key(lock, "other") == ""
+    assert rm_distinct(["a", "b"]) && !rm_distinct(["ce:review", "ce-review"])
+}
+
+test "remove_skill_dir refuses names that leave the directory" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("rm-unsafe")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]) } {
+            let dir = join(root, "work/skills")
+            rm_put_skill(dir, "ok")?
+            rm_put_skill(join(root, "work"), "sibling")?
+            for name in ["", ".", "..", "../sibling", "a/b", "a\\b"] {
+                let refused = false
+                remove_skill_dir(dir, name) catch { Fault { .. } => refused = true }
+                assert refused
+            }
+            assert path_exists(join(root, "work/sibling/SKILL.md")) && path_exists(join(dir, "ok/SKILL.md"))
+            remove_skill_dir(dir, "ok")?
+            assert !link_exists(join(dir, "ok")) && is_dir(dir)
+            remove_skill_dir(dir, "ok")?
+        }
+        remove_all(root)?
+    }
+}
+
+test "remove deletes links and the canonical copy but not a linked target" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("rm-links")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]) } {
+            let cwd = join(root, "work")
+            let canonical = join(cwd, ".agents/skills")
+            let claude = join(cwd, ".claude/skills")
+            rm_put_skill(canonical, "foo")?
+            rm_put_skill(canonical, "bar")?
+            rm_put_skill(join(cwd, "src"), "bar")?
+            mkdir_all(claude)?
+            make_symlink("../../.agents/skills/foo", join(claude, "foo"))?
+            make_symlink("../../src/bar", join(claude, "bar"))?
+            let scope = RmScope { cwd: cwd.clone(), canonical: canonical.clone(), dirs: [RmDir { dir: claude.clone(), display: "Claude Code" }] }
+            for name in ["foo", "bar"] {
+                let done = rm_one(name, scope)
+                assert !done.failed && !done.still_used && done.warnings.is_empty() && done.kept.is_empty()
+                assert !link_exists(join(claude, name)) && !link_exists(join(canonical, name))
+            }
+            assert path_exists(join(cwd, "src/bar/SKILL.md"))
+        }
+        remove_all(root)?
+    }
+}
+
+test "remove keeps the canonical copy while another agent uses it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("rm-shared")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]) } {
+            let cwd = join(root, "work")
+            let canonical = join(cwd, ".agents/skills")
+            let a = join(cwd, ".a/skills")
+            let b = join(cwd, ".b/skills")
+            for dir in [canonical.clone(), a.clone(), b.clone()] { rm_put_skill(dir, "shared")? }
+            let first = rm_one("shared", RmScope { global: true, cwd: cwd.clone(), canonical: canonical.clone(), dirs: [RmDir { dir: a.clone() }], remaining: [b.clone()] })
+            assert first.still_used && !first.failed
+            assert !link_exists(join(a, "shared")) && path_exists(join(canonical, "shared")) && path_exists(join(b, "shared"))
+            let last = rm_one("shared", RmScope { global: true, cwd, canonical: canonical.clone(), dirs: [RmDir { dir: b.clone() }] })
+            assert !last.still_used && !link_exists(join(b, "shared")) && !link_exists(join(canonical, "shared"))
+        }
+        remove_all(root)?
+    }
+}
+
+test "remove keeps a project folder that the lock does not manage" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("rm-own")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]) } {
+            let cwd = join(root, "work")
+            let own = join(cwd, "skills")
+            rm_put_skill(own, "mine")?
+            let scope = RmScope { cwd: cwd.clone(), canonical: join(cwd, ".agents/skills"), dirs: [RmDir { dir: own.clone(), display: "OpenClaw" }] }
+            let done = rm_one("mine", scope)
+            assert !done.failed && done.kept.len() == 1
+            assert done.kept[0].contains(join(own, "mine"))
+            assert path_exists(join(own, "mine/SKILL.md"))
+            let local: Map<str, LocalLockEntry> = Map.new()
+            local.insert("mine", LocalLockEntry { source: "./skills/mine", source_type: "local" })
+            let locked = RmScope { lock: RmLock { keys: ["mine"], by_name: rm_index_names(["mine"]), local, ..rm_lock_of([("mine", "./skills/mine")]) }, ..scope }
+            assert rm_one("mine", locked).kept.len() == 1 && path_exists(join(own, "mine/SKILL.md"))
+        }
+        remove_all(root)?
+    }
+}
+
+test "a crafted lock key cannot steer removal outside the skills folder" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("rm-crafted")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]) } {
+            let cwd = join(root, "work")
+            rm_put_skill(cwd, "victim")?
+            let canonical = join(cwd, ".agents/skills")
+            mkdir_all(canonical)?
+            let done = rm_one("../victim", RmScope { cwd: cwd.clone(), canonical, lock: rm_lock_of([("../victim", "o/r")]) })
+            assert !done.failed && path_exists(join(cwd, "victim/SKILL.md"))
+        }
+        remove_all(root)?
+    }
+}

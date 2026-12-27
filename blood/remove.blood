@@ -1,9 +1,489 @@
 namespace skl
 
-pub fn remove_skill_dir(dir: str, name: str) needs { World } fails { Fault } { fail plain("unported") }
+priv struct RmLock {
+    keys: Vec<str> = []
+    sources: Map<str, str> = Map.new()
+    by_name: Map<str, str> = Map.new()
+    local: Map<str, LocalLockEntry> = Map.new()
+}
 
-pub fn remove_skills(names: Vec<str>, opts: RemoveOptions, cwd: str) needs { World } fails { Fault } { fail plain("unported") }
+priv struct RmDir {
+    dir: str = ""
+    display: str = ""
+    same: bool = false
+}
 
-pub fn parse_remove_options(args: Vec<str>) -> (Vec<str>, RemoveOptions) { ([], RemoveOptions {}) }
+priv struct RmScope {
+    global: bool = false
+    cwd: str = ""
+    canonical: str = ""
+    lock: RmLock = RmLock {}
+    dirs: Vec<RmDir> = []
+    remaining: Vec<str> = []
+}
 
-pub fn run_remove(names: Vec<str>, opts: RemoveOptions, cwd: str) -> u8 needs { Session } { 0 }
+priv struct RmOutcome {
+    skill: str = ""
+    error: str = ""
+    failed: bool = false
+    still_used: bool = false
+    kept: Vec<str> = []
+    warnings: Vec<str> = []
+}
+
+priv struct RmPick {
+    selected: Vec<str> = []
+    installed: Vec<str> = []
+    lock: RmLock = RmLock {}
+    nothing: bool = false
+}
+
+priv struct RmProbe {
+    known: Map<str, u64> = Map.new()
+    canonical_real: Option<str> = .None
+}
+
+priv fn rm_warn(msg: str) needs { std.sys.Stdio, App } {
+    let c = ansi()
+    err("${c.yellow}Warning: $msg${c.reset}\n")
+}
+
+priv fn rm_specs() -> Vec<CliOpt> {
+    [
+        CliOpt { name: "global", short: "g" }
+        CliOpt { name: "project", short: "p" }
+        CliOpt { name: "yes", short: "y" }
+        CliOpt { name: "all" }
+        CliOpt { name: "skill", kind: .List, short: "s", value: "a skill name" }
+        CliOpt { name: "agent", kind: .List, short: "a", value: "an agent name" }
+    ]
+}
+
+priv fn rm_split(tokens: Vec<str>) -> Vec<str> {
+    let parts: Vec<str> = []
+    for tok in tokens {
+        for part in tok.split(",") {
+            let p = trim_space(part)
+            if !p.is_empty() { parts.push(p) }
+        }
+    }
+    parts
+}
+
+pub fn parse_remove_options(args: Vec<str>) -> (Vec<str>, RemoveOptions) {
+    let cli = parse_cli_args(args, rm_specs())
+    let global = false
+    for flag in cli.flag_order {
+        if flag == "global" { global = true }
+        if flag == "project" { global = false }
+    }
+    let all = cli.flag("all")
+    let skills = rm_split(cli.values("skill"))
+    for p in cli.positionals { skills.push(p.clone()) }
+    let opts = RemoveOptions { global, agent: rm_split(cli.values("agent")), yes: all || cli.flag("yes"), all, errors: cli.errors.clone() }
+    (skills, opts)
+}
+
+priv fn rm_index_names(keys: Vec<str>) -> Map<str, str> {
+    let by_name: Map<str, str> = Map.new()
+    for k in keys {
+        let s = sanitize_name(k)
+        if !by_name.contains(s) { by_name.insert(s, k.clone()) }
+    }
+    by_name
+}
+
+priv fn rm_sorted_keys(sources: Map<str, str>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for k in sources.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    keys
+}
+
+priv fn rm_global_lock() -> RmLock needs { World } fails { Fault } {
+    let found = read_skill_lock()?
+    let sources: Map<str, str> = Map.new()
+    for k in found.skills.keys_view() { if found.skills.get_view(k) is .Some(e) { sources.insert(k.clone(), e.source.clone()) } }
+    let keys = rm_sorted_keys(sources)
+    RmLock { by_name: rm_index_names(keys), keys, sources }
+}
+
+priv fn rm_local_lock(cwd: str) -> RmLock needs { World } fails { Fault } {
+    let found = read_local_lock(cwd)?
+    let sources: Map<str, str> = Map.new()
+    for k in found.skills.keys_view() { if found.skills.get_view(k) is .Some(e) { sources.insert(k.clone(), e.source.clone()) } }
+    let keys = rm_sorted_keys(sources)
+    RmLock { by_name: rm_index_names(keys), keys, sources, local: found.skills.clone() }
+}
+
+priv fn rm_lock_key(lock: RmLock, name: str) -> str {
+    if lock.sources.contains(name) { return name.clone() }
+    lock.by_name.get_cloned(sanitize_name(name)) ?? ""
+}
+
+priv fn rm_untracked(folders: Vec<str>, lock: RmLock) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in folders { if !lock.by_name.contains(sanitize_name(f)) { out.push(f.clone()) } }
+    out
+}
+
+priv fn rm_push_new(mut names: Vec<str>, name: str) { if !names.contains(name) { names.push(name.clone()) } }
+
+priv fn rm_resolve(requested: Vec<str>, folders: Vec<str>, lock: RmLock, by_source: bool) -> Vec<str> {
+    let identity: Map<str, str> = Map.new()
+    for f in folders { identity.insert(sanitize_name(f), f.clone()) }
+    for k in lock.keys { identity.insert(sanitize_name(k), k.clone()) }
+    let matched: Vec<str> = []
+    for name in requested {
+        if identity.get_cloned(sanitize_name(name)) is .Some(hit) {
+            if !matched.contains(hit) { matched.push(hit) }
+            continue
+        }
+        if !by_source { continue }
+        for k in lock.keys {
+            if lock.sources.get_view(k) is .Some(source) { if source == name { rm_push_new(mut matched, k) } }
+        }
+    }
+    matched
+}
+
+priv fn rm_scan_dir(dir: str, warn: bool, mut found: Vec<str>) needs { World } {
+    let entries = read_dir(dir) catch { e => {
+        if warn && e.tag != .NotExist { rm_warn("Could not scan directory $dir: ${e.text()}") }
+        return
+    } }
+    for e in entries {
+        if e.name.starts_with(".") { continue }
+        let full = join(dir, e.name)
+        if is_dir_or_symlink_to_dir(e, full) && has_skill_md(full) { found.push(e.name.clone()) }
+    }
+}
+
+priv fn rm_scan_dirs(global: bool, cwd: str) -> Vec<str> needs { World } {
+    let dirs: Vec<str> = [canonical_skills_dir(global, cwd)]
+    for key in sorted_agent_keys() {
+        let dir = if global { agent_global_dir(key) } else { join(cwd, agent_dir(key)) }
+        if !dir.is_empty() { rm_push_new(mut dirs, dir) }
+    }
+    if !global { for sub in eve_subagents(cwd) { rm_push_new(mut dirs, eve_subagent_skills_dir(sub, cwd)) } }
+    dirs
+}
+
+priv fn rm_scan_names(global: bool, cwd: str, warn: bool) -> Vec<str> needs { World } {
+    let found: Vec<str> = []
+    for dir in rm_scan_dirs(global, cwd) { rm_scan_dir(dir, warn, mut found) }
+    found.sort()
+    let names: Vec<str> = []
+    for i in 0..found.len() { if i == 0 || found[i] != found[i - 1] { names.push(found[i].clone()) } }
+    names
+}
+
+priv fn rm_same_dir(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let .Some(real_a) = eval_symlinks(a) else { return false }
+    let .Some(real_b) = eval_symlinks(b) else { return false }
+    real_a == real_b
+}
+
+pub fn remove_skill_dir(dir: str, name: str) needs { World } fails { Fault } {
+    if name.is_empty() || name == "." || name == ".." || name.contains("/") || name.contains("\\") {
+        fail plain("refusing to remove unsafe skill path ${go_quote(name)} in $dir")
+    }
+    let target = join(dir, name)
+    if !is_strictly_within(dir, target) { fail plain("refusing to remove $target: outside $dir") }
+    remove_all(target)?
+}
+
+priv fn rm_globally_tracked(selected: Vec<str>, local: RmLock, cwd: str) -> Vec<str> needs { World } fails { Fault } {
+    if !rm_same_dir(canonical_skills_dir(false, cwd), canonical_skills_dir(true, cwd)) { return [] }
+    let tracked = rm_global_lock()?
+    let out: Vec<str> = []
+    for s in selected { if !local.sources.contains(s) && tracked.by_name.contains(sanitize_name(s)) { out.push(s.clone()) } }
+    out
+}
+
+priv fn rm_unmanaged(path: str, scope: RmScope, key: str) -> bool needs { World } {
+    let .Some(rel) = rel_path(scope.cwd, path) else { return false }
+    if rel.starts_with(".") { return false }
+    let .Some(entry) = scope.lock.local.get_view(key) else { return true }
+    if entry.source_type == "local" && !entry.source.is_empty() {
+        let source = if is_abs(entry.source) { entry.source.clone() } else { join(scope.cwd, entry.source) }
+        if paths_overlap(source, path) { return true }
+    }
+    let hash = skill_folder_hash(path) catch { Fault { .. } => return true }
+    hash != entry.computed_hash
+}
+
+priv fn rm_from_agent(d: RmDir, folder: str, key: str, scope: RmScope, mut res: RmOutcome) needs { World } {
+    let path = join(d.dir, folder)
+    let .Some(st) = link_stat(path) else { return }
+    if st.kind != .Symlink {
+        if d.same || rm_same_dir(path, join(scope.canonical, folder)) { return }
+        if !scope.global && rm_unmanaged(path, scope, key) {
+            res.kept.push(err_remove_unmanaged_dir_kept(path).format())
+            return
+        }
+    }
+    remove_skill_dir(d.dir, folder) catch { e => res.warnings.push("Could not remove skill from ${d.display}: ${e.text()}") }
+}
+
+priv fn rm_one(name: str, scope: RmScope) -> RmOutcome needs { World } {
+    let folder = sanitize_name(name)
+    let key = rm_lock_key(scope.lock, name)
+    let res = RmOutcome { skill: name.clone() }
+    for d in scope.dirs { rm_from_agent(d, folder, key, scope, mut res) }
+    for base in scope.remaining { if link_exists(join(base, folder)) { res.still_used = true } }
+    if res.still_used { return res }
+    remove_skill_dir(scope.canonical, folder) catch { e => {
+        res.failed = true
+        res.error = e.text()
+    } }
+    res
+}
+
+priv fn RmProbe.state(mut p: RmProbe, dir: str) -> u64 needs { std.sys.Fs } {
+    if p.known.get_cloned(dir) is .Some(state) { return state }
+    let state: u64 = 0
+    if path_exists(dir) {
+        state = 1
+        if p.canonical_real is .Some(real) { if eval_symlinks(dir) is .Some(found) { if found == real { state = 2 } } }
+    }
+    p.known.insert(dir.clone(), state)
+    state
+}
+
+priv fn rm_agent_dirs(agent: str, global: bool, cwd: str, canonical: str, eve_dirs: Vec<str>) -> Vec<str> needs { World } {
+    let dirs: Vec<str> = []
+    rm_push_new(mut dirs, agent_base_dir_with_canonical(agent, global, cwd, "", canonical))
+    if global { rm_push_new(mut dirs, agent_global_dir(agent)) } else {
+        rm_push_new(mut dirs, join(cwd, agent_dir(agent)))
+        if agent == "eve" { for d in eve_dirs { rm_push_new(mut dirs, d) } }
+    }
+    dirs
+}
+
+priv fn rm_in_scope(agent: str, global: bool) -> bool { is_agent(agent) && (!global || agent_has_global(agent)) }
+
+priv fn rm_targets(requested: Vec<str>, global: bool) -> Vec<str> {
+    let targets: Vec<str> = []
+    for a in if requested.is_empty() { sorted_agent_keys() } else { requested.clone() } { if rm_in_scope(a, global) { targets.push(a.clone()) } }
+    targets
+}
+
+priv fn rm_remaining(targets: Vec<str>, global: bool, cwd: str, canonical: str, mut probe: RmProbe) -> Vec<str> needs { World } {
+    let bases: Vec<str> = []
+    for a in detect_installed_agents(cwd) {
+        if a == "universal" || !rm_in_scope(a, global) || targets.contains(a) { continue }
+        let base = agent_base_dir_with_canonical(a, global, cwd, "", canonical)
+        if !bases.contains(base) && probe.state(base) > 0 { bases.push(base) }
+    }
+    bases
+}
+
+priv fn rm_scope(targets: Vec<str>, everyone: bool, global: bool, cwd: str, lock: RmLock) -> RmScope needs { World } {
+    let canonical = canonical_skills_dir(global, cwd)
+    let probe = RmProbe { canonical_real: eval_symlinks(canonical) }
+    let eve_dirs: Vec<str> = []
+    if !global && targets.contains("eve") { for sub in eve_subagents(cwd) { eve_dirs.push(eve_subagent_skills_dir(sub, cwd)) } }
+    let dirs: Vec<RmDir> = []
+    for a in targets {
+        for dir in rm_agent_dirs(a, global, cwd, canonical, eve_dirs) {
+            if dir == canonical { continue }
+            let state = probe.state(dir)
+            if state > 0 { dirs.push(RmDir { dir: dir.clone(), display: agent_display(a), same: state == 2 }) }
+        }
+    }
+    let remaining: Vec<str> = if everyone { [] } else { rm_remaining(targets, global, cwd, canonical, mut probe) }
+    RmScope { global, cwd: cwd.clone(), canonical, lock: lock.clone(), dirs, remaining }
+}
+
+priv fn rm_distinct(names: Vec<str>) -> bool {
+    let seen: Map<str, bool> = Map.new()
+    for n in names {
+        let s = sanitize_name(n)
+        if seen.contains(s) { return false }
+        seen.insert(s, true)
+    }
+    true
+}
+
+priv fn rm_forget(names: Vec<str>, global: bool, cwd: str) -> str needs { World } {
+    if names.is_empty() { return "" }
+    let done = if global { try remove_skills_from_lock(names) } else { try remove_skills_from_local_lock(names, cwd) }
+    if done is .Err(e) { e.text() } else { "" }
+}
+
+priv fn rm_apply(names: Vec<str>, scope: RmScope, warn: bool) -> Vec<RmOutcome> needs { World } {
+    let done: Vec<RmOutcome> = []
+    if names.len() > 1 && rm_distinct(names) { done = std.tasks.par_map_dynamic(names, 1) { n => rm_one(n, scope) } }
+    else { for n in names { done.push(rm_one(n, scope)) } }
+    let forget: Vec<str> = []
+    for r in done {
+        if warn { for w in r.warnings { rm_warn(w) } }
+        for w in r.kept { rm_warn(w) }
+        let key = rm_lock_key(scope.lock, r.skill)
+        if !r.failed && !r.still_used && !key.is_empty() { forget.push(key) }
+    }
+    let error = rm_forget(forget, scope.global, scope.cwd)
+    if error.is_empty() { return done }
+    for r in mut done {
+        if r.failed || r.still_used || rm_lock_key(scope.lock, r.skill).is_empty() { continue }
+        r.failed = true
+        r.error = error.clone()
+    }
+    done
+}
+
+priv fn rm_installed(names: Vec<str>, agents: Vec<str>, global: bool, cwd: str, lock: RmLock, warn: bool) -> Vec<RmOutcome> needs { World } {
+    let targets = rm_targets(agents, global)
+    if !targets.is_empty() { return rm_apply(names, rm_scope(targets, agents.is_empty(), global, cwd, lock), warn) }
+    let error = err_no_target_agents().format()
+    let done: Vec<RmOutcome> = []
+    for n in names { done.push(RmOutcome { skill: n.clone(), failed: true, error: error.clone() }) }
+    done
+}
+
+priv fn rm_nothing_msg(opts: RemoveOptions) -> str {
+    if !opts.all { "No skills found to remove." }
+    else if opts.global { "No globally managed skills found to remove." }
+    else { "No lock-tracked skills found to remove." }
+}
+
+priv fn rm_check_args(names: Vec<str>, mut opts: RemoveOptions) -> Vec<str> fails { Fault } {
+    if !opts.errors.is_empty() { fail opts.errors[0].clone() }
+    let kept: Vec<str> = []
+    for n in names { if n == "*" { opts.all = true } else { kept.push(n.clone()) } }
+    if opts.all && !kept.is_empty() { fail err_remove_all_with_names(kept[0]) }
+    let invalid: Vec<str> = []
+    for a in opts.agent { if !is_agent(a) { invalid.push(a.clone()) } }
+    if !invalid.is_empty() { fail err_invalid_agents(invalid, sorted_agent_keys()) }
+    kept
+}
+
+priv fn rm_pick(names: Vec<str>, opts: RemoveOptions, installed: Vec<str>, lock: RmLock) -> RmPick fails { Fault } {
+    let selected = if opts.all { rm_resolve(lock.keys, installed, lock, true) } else { rm_resolve(names, installed, lock, true) }
+    let nothing = selected.is_empty() && (opts.all || (installed.is_empty() && !names.is_empty()))
+    if selected.is_empty() && !nothing && !names.is_empty() { fail err_no_matching_skills(names, []) }
+    RmPick { selected, installed: installed.clone(), lock: lock.clone(), nothing }
+}
+
+priv fn rm_select(names: Vec<str>, opts: RemoveOptions, cwd: str, warn: bool) -> RmPick needs { World } fails { Fault } {
+    let installed = rm_scan_names(opts.global, cwd, warn)
+    let lock = if opts.global { rm_global_lock()? } else { rm_local_lock(cwd)? }
+    if opts.all && warn {
+        let untracked = rm_untracked(installed, lock)
+        if !untracked.is_empty() { rm_warn(err_remove_untracked_skipped(untracked).format()) }
+    }
+    rm_pick(names, opts, installed, lock)?
+}
+
+pub fn remove_skills(names: Vec<str>, opts: RemoveOptions, cwd: str) needs { World } fails { Fault } {
+    let dir = non_empty(cwd, App.cwd())
+    let checked = opts.clone()
+    let wanted = rm_check_args(names, mut checked)?
+    if !checked.all && wanted.is_empty() { fail err_missing_argument("skills") }
+    let pick = rm_select(wanted, checked, dir, false)?
+    if pick.nothing { return }
+    if !checked.global {
+        let tracked = rm_globally_tracked(pick.selected, pick.lock, dir)?
+        if !tracked.is_empty() { fail err_remove_globally_tracked(tracked) }
+    }
+    let failed: Vec<str> = []
+    for r in rm_installed(pick.selected, checked.agent, checked.global, dir, pick.lock, false) {
+        if r.failed { failed.push("${r.skill}: ${r.error}") }
+    }
+    if !failed.is_empty() { fail plain("failed to remove ${failed.len()} skill(s):\n  ${std.text.join(failed, "\n  ")}") }
+}
+
+priv fn rm_ask(pick: RmPick) -> Option<Vec<str>> needs { Session } {
+    let term = new_term(true)
+    let options: Vec<PromptOption> = []
+    for n in pick.installed { options.push(PromptOption { value: n.clone(), label: n.clone() }) }
+    let message = "Select skills to remove ${term.paint("(space to toggle)", [.Dim])}"
+    let picked = term.multi_select(MultiSelectOptions { message, options }) catch { Fault { .. } => return .None }
+    .Some(rm_resolve(picked, pick.installed, pick.lock, false))
+}
+
+priv fn rm_confirm(selected: Vec<str>) -> bool needs { Session } {
+    let c = ansi()
+    let s = "\nSkills to remove:\n"
+    for n in selected { s.push("  ${c.red}•${c.reset} $n\n") }
+    s.push("\n")
+    out(s)
+    confirm_or_line(new_term(App.stdin_tty()), "Are you sure you want to uninstall ${selected.len()} skill(s)?")
+}
+
+priv fn rm_report(done: Vec<RmOutcome>) -> u8 needs { World } {
+    let c = ansi()
+    let lines = ""
+    let failed: u64 = 0
+    for r in done {
+        if !r.failed { continue }
+        failed += 1
+        lines.push("  ${c.red}✗${c.reset} ${r.skill}: ${r.error}\n")
+    }
+    if failed < done.len() { out("${c.green}Successfully removed ${done.len() - failed} skill(s)${c.reset}\n") }
+    if failed == 0 { return 0 }
+    err("${c.red}Failed to remove $failed skill(s)${c.reset}\n$lines")
+    1
+}
+
+priv fn rm_fail(e: Fault) -> u8 needs { World } {
+    if e.is_code("NO_MATCHING_SKILLS") {
+        errln(e.format())
+        return 0
+    }
+    errln("Error: ${e.format()}")
+    1
+}
+
+priv fn rm_finish(selected: Vec<str>, lock: RmLock, opts: RemoveOptions, cwd: str) -> u8 needs { Session } {
+    if !opts.global {
+        let tracked = rm_globally_tracked(selected, lock, cwd) catch { e => return rm_fail(e) }
+        if !tracked.is_empty() {
+            errln(err_remove_globally_tracked(tracked).format())
+            return 1
+        }
+    }
+    if selected.is_empty() {
+        outln(rm_nothing_msg(opts))
+        return 0
+    }
+    if !opts.yes && !rm_confirm(selected) {
+        outln("Removal cancelled")
+        return 0
+    }
+    rm_report(rm_installed(selected, opts.agent, opts.global, cwd, lock, true))
+}
+
+pub fn run_remove(names: Vec<str>, opts: RemoveOptions, cwd: str) -> u8 needs { Session } {
+    let _ = refresh_colors([])
+    let dir = non_empty(cwd, App.cwd())
+    let checked = opts.clone()
+    if is_running_in_agent() {
+        checked.yes = true
+        outln("${non_empty(detect_agent(), "Agent")} Agent detected - removing non-interactively")
+    }
+    let wanted = rm_check_args(names, mut checked) catch { e => {
+        errln(e.format())
+        return 1
+    } }
+    let pick = rm_select(wanted, checked, dir, true) catch { e => return rm_fail(e) }
+    if pick.nothing {
+        outln(rm_nothing_msg(checked))
+        return 0
+    }
+    if checked.all || !wanted.is_empty() { return rm_finish(pick.selected, pick.lock, checked, dir) }
+    if pick.installed.is_empty() {
+        outln(rm_nothing_msg(checked))
+        return 0
+    }
+    if !App.stdin_tty() {
+        errln(err_prompt_requires_tty().format())
+        return 1
+    }
+    let .Some(selected) = rm_ask(pick) else {
+        outln("Removal cancelled")
+        return 0
+    }
+    rm_finish(selected, pick.lock, checked, dir)
+}

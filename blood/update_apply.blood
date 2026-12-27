@@ -1,0 +1,272 @@
+namespace skl
+
+priv struct UpChange {
+    name: str = ""
+    skill_path: str = ""
+    hash: str = ""
+    commit: Option<str> = .None
+}
+
+priv struct UpJob {
+    name: str = ""
+    skills: Vec<FetchedSkill> = []
+    mode: str = ""
+    subagents: Vec<str> = []
+    error: str = ""
+    labelled: bool = false
+    well_known: str = ""
+    change: Option<UpChange> = .None
+}
+
+priv struct UpDone {
+    ok: bool = false
+    installed: Vec<u64> = []
+    hashes: Vec<str> = []
+    failed: Vec<str> = []
+    error: str = ""
+}
+
+priv struct UpStep {
+    text: str = ""
+    job: Option<u64> = .None
+}
+
+priv struct UpBatch {
+    steps: Vec<UpStep> = []
+    jobs: Vec<UpJob> = []
+    pins: Vec<UpChange> = []
+    temps: Vec<str> = []
+    success: u64 = 0
+    fail: u64 = 0
+}
+
+priv struct UpSite {
+    global: bool = false
+    cwd: str = ""
+    canonical: str = ""
+    agents: Vec<str> = []
+    roots: Map<str, bool> = Map.new()
+}
+
+priv struct UpLock {
+    global: Map<str, SkillLockEntry> = Map.new()
+    local: Map<str, LocalLockEntry> = Map.new()
+}
+
+priv struct UpEntries {
+    global: Vec<(str, SkillLockEntry)> = []
+    local: Vec<(str, LocalLockEntry)> = []
+    owners: Vec<u64> = []
+}
+
+priv fn up_say(mut b: UpBatch, text: str) { b.steps.push(UpStep { text: text.clone() }) }
+
+priv fn up_queue(mut b: UpBatch, move job: UpJob) {
+    b.steps.push(UpStep { job: .Some(b.jobs.len()) })
+    b.jobs.push(job)
+}
+
+priv fn up_keep_temp(mut b: UpBatch, f: FetchedSource) { if !f.temp_dir.is_empty() { b.temps.push(f.temp_dir.clone()) } }
+
+priv fn up_global_agents(agents: Vec<str>) -> Vec<str> {
+    let kept: Vec<str> = []
+    for a in agents { if agent_has_global(a) { kept.push(a.clone()) } }
+    if kept.is_empty() { agents.clone() } else { kept }
+}
+
+priv fn up_targets(site: UpSite, subagents: Vec<str>) -> Vec<InstallTarget> {
+    let agents = site.agents.clone()
+    if !subagents.is_empty() && !agents.contains("eve") { agents.push("eve") }
+    if site.global { agents = up_global_agents(agents) }
+    let eves: Vec<str> = []
+    for s in subagents { eves.push(non_empty(s, "root")) }
+    build_install_targets(agents, eves)
+}
+
+priv fn up_rename_installed(skill: Skill, res: InstallResult, mut renamed: Map<str, str>) -> str needs { World } {
+    if skill.renamed_from.is_empty() || !res.success || (res.skipped && res.skip_reason.is_empty()) { return "" }
+    for p in [res.canonical_path.clone(), res.path.clone()] {
+        if p.is_empty() { continue }
+        if !renamed.contains(p) {
+            let error = ""
+            set_installed_skill_name(p, skill.name) catch { e => error = e.text() }
+            renamed.insert(p.clone(), error)
+        }
+        let error = renamed.get_cloned(p) ?? ""
+        if !error.is_empty() { return error }
+    }
+    ""
+}
+
+priv fn up_reinstall(skill: Skill, site: UpSite, install_mode: str, subagents: Vec<str>) -> (bool, Vec<str>) needs { World } {
+    let targets = up_targets(site, subagents)
+    let mode = if install_mode == "copy" { InstallMode.Copy } else { default_install_mode(targets) }
+    let batch = new_install_batch(site.global, site.cwd, site.canonical, site.roots)
+    let renamed: Map<str, str> = Map.new()
+    let ok = false
+    let failed: Vec<str> = []
+    for t in targets {
+        let opts = InstallOptions {
+            global: site.global, cwd: batch.cwd.clone(), mode, eve_subagent: t.eve_subagent.clone()
+            create_missing_agent_root: !subagents.is_empty() && t.agent == "eve"
+        }
+        let res = install_skill_with_batch(skill, t.agent, opts, mut batch)
+        let error = up_rename_installed(skill, res, mut renamed)
+        if res.success && error.is_empty() { ok = true }
+        else if !res.skipped { failed.push("${t.agent}: ${non_empty(error, res.error)}") }
+    }
+    (ok, failed)
+}
+
+priv fn up_staged_hash(s: FetchedSkill, job: UpJob, site: UpSite) -> str needs { World } {
+    if site.global || job.well_known.is_empty() || s.well_known_digest.is_empty() { return "" }
+    staged_copy_hash_for_skill(s.skill) ?? ""
+}
+
+priv fn up_run_job(job: UpJob, site: UpSite) -> UpDone needs { World } {
+    let done = UpDone { error: job.error.clone() }
+    for i in 0..job.skills.len() {
+        let (ok, failed) = up_reinstall(job.skills[i].skill, site, job.mode, job.subagents)
+        for f in failed { done.failed.push(if job.labelled { "${skill_display_name(job.skills[i].skill)} → $f" } else { f.clone() }) }
+        if !ok { continue }
+        done.ok = true
+        done.installed.push(i)
+        done.hashes.push(up_staged_hash(job.skills[i], job, site))
+    }
+    done
+}
+
+priv fn up_independent(jobs: Vec<UpJob>) -> bool {
+    let seen: Map<str, bool> = Map.new()
+    for j in jobs {
+        if !j.subagents.is_empty() { return false }
+        for s in j.skills {
+            let folder = sanitize_name(non_empty(s.skill.name, base_name(s.skill.path)))
+            if seen.contains(folder) { return false }
+            seen.insert(folder, true)
+        }
+    }
+    true
+}
+
+priv fn up_site(ctx: UpCtx, canonical: str) -> UpSite needs { World } {
+    UpSite { global: ctx.global, cwd: ctx.cwd.clone(), canonical: canonical.clone(), agents: non_interactive_target_agents(ctx.cwd) }
+}
+
+priv fn up_install_all(jobs: Vec<UpJob>, ctx: UpCtx) -> Vec<UpDone> needs { World } {
+    if jobs.is_empty() { return [] }
+    let canonical = canonical_skills_dir(ctx.global, ctx.cwd)
+    if up_independent(jobs) {
+        let site = up_site(ctx, canonical)
+        site.roots = probe_project_agent_roots(up_targets(site, []), ctx.global, ctx.cwd)
+        return std.tasks.par_map_dynamic(jobs, 1) { j => up_run_job(j, site) }
+    }
+    let done: Vec<UpDone> = []
+    for j in jobs { done.push(up_run_job(j, up_site(ctx, canonical))) }
+    done
+}
+
+priv fn up_add_change(mut into: UpEntries, lock: UpLock, c: UpChange, global: bool) {
+    if global {
+        let e = lock.global.get_cloned(c.name) ?? SkillLockEntry {}
+        e.skill_path = c.skill_path.clone()
+        e.skill_folder_hash = c.hash.clone()
+        if c.commit is .Some(commit) { e.commit = commit.clone() }
+        into.global.push((c.name.clone(), e))
+        return
+    }
+    let e = lock.local.get_cloned(c.name) ?? LocalLockEntry {}
+    e.skill_path = c.skill_path.clone()
+    e.computed_hash = c.hash.clone()
+    if c.commit is .Some(commit) { e.commit = commit.clone() }
+    into.local.push((c.name.clone(), e))
+}
+
+priv fn up_add_well_known(mut into: UpEntries, url: str, s: FetchedSkill, hash: str, global: bool) {
+    let source = well_known_source_identifier(url)
+    if global {
+        into.global.push((s.skill.name.clone(), SkillLockEntry {
+            source, source_type: "well-known", source_url: s.source_url.clone(), skill_name: s.skill.renamed_from.clone()
+            source_base_url: url.clone(), well_known_digest: s.well_known_digest.clone()
+        }))
+        return
+    }
+    into.local.push((s.skill.name.clone(), LocalLockEntry {
+        source, source_url: url.clone(), source_type: "well-known", skill_name: s.skill.renamed_from.clone()
+        computed_hash: hash.clone(), well_known_digest: s.well_known_digest.clone()
+    }))
+}
+
+priv fn up_entries(b: UpBatch, done: Vec<UpDone>, lock: UpLock, global: bool) -> UpEntries {
+    let into = UpEntries {}
+    for c in b.pins { up_add_change(mut into, lock, c, global) }
+    for i in 0..done.len() {
+        if !done[i].ok { continue }
+        let before = into.global.len() + into.local.len()
+        if b.jobs[i].change is .Some(c) { up_add_change(mut into, lock, c, global) }
+        if !b.jobs[i].well_known.is_empty() {
+            for k in 0..done[i].installed.len() {
+                let at = done[i].installed[k]
+                if b.jobs[i].skills[at].well_known_digest.is_empty() { continue }
+                up_add_well_known(mut into, b.jobs[i].well_known, b.jobs[i].skills[at], done[i].hashes[k], global)
+            }
+        }
+        if into.global.len() + into.local.len() > before { into.owners.push(i) }
+    }
+    into
+}
+
+priv fn up_write_lock(e: UpEntries, cwd: str) -> str needs { World } {
+    if !e.global.is_empty() { add_skills_to_lock(e.global) catch { f => return f.text() } }
+    if !e.local.is_empty() { add_skills_to_local_lock(e.local, cwd) catch { f => return f.text() } }
+    ""
+}
+
+priv fn up_report_job(name: str, d: UpDone) -> str needs { App } {
+    let c = ansi()
+    let safe = sanitize_metadata(name)
+    let s = "${c.text}Updating $safe...${c.reset}\n"
+    for f in d.failed { s.push("  ${c.dim}✗ $f${c.reset}\n") }
+    if d.ok && d.error.is_empty() { s.push("  ${c.text}✓${c.reset} Updated $safe\n") }
+    else {
+        let suffix = if d.error.is_empty() { "" } else { ": ${d.error}" }
+        s.push("  ${c.dim}✗ Failed to update $safe$suffix${c.reset}\n")
+    }
+    s
+}
+
+priv fn up_flush(mut b: UpBatch, lock: UpLock, ctx: UpCtx) needs { World } {
+    let done = up_install_all(b.jobs, ctx)
+    let entries = up_entries(b, done, lock, ctx.global)
+    let error = up_write_lock(entries, ctx.cwd)
+    if !error.is_empty() { for i in entries.owners { if done[i].error.is_empty() { done[i].error = error.clone() } } }
+    let text = ""
+    for s in b.steps {
+        text.push(s.text)
+        let .Some(i) = s.job else { continue }
+        text.push(up_report_job(b.jobs[i].name, done[i]))
+        if done[i].ok && done[i].error.is_empty() { b.success += 1 } else { b.fail += 1 }
+    }
+    if !text.is_empty() { out(text) }
+    b.steps = []
+    b.jobs = []
+    b.pins = []
+}
+
+priv fn up_close(mut b: UpBatch, lock: UpLock, ctx: UpCtx) needs { World } {
+    up_flush(mut b, lock, ctx)
+    let _ = std.tasks.par_map_dynamic(b.temps, 1) { d => (try cleanup_temp_dir(d)) is .Ok(_) }
+    b.temps = []
+}
+
+priv fn up_selected(got: Result<FetchedSource, Fault>, it: UpSkill) -> UpJob {
+    let job = UpJob { name: it.name.clone(), labelled: true, mode: it.install_mode.clone(), subagents: it.subagents.clone() }
+    match got {
+        .Err(e) => { job.error = e.format() }
+        .Ok(f) => {
+            for s in filter_fetched_skills(f.skills, [up_source_name(it)]) { job.skills.push(up_locked_fetched(s, it)) }
+            if job.skills.is_empty() { job.error = "No matching skills found" }
+        }
+    }
+    job
+}
