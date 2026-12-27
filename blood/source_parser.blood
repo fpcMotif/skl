@@ -1,19 +1,480 @@
 namespace skl
 
-pub fn github_host() -> str needs { World } { "" }
+priv struct SpInput {
+    text: str = ""
+    git_ref: str = ""
+    skill: str = ""
+    http: bool = false
+    url: Option<SpUrl> = .None
+    env_host: str = ""
+    pinned_host: str = ""
+}
 
-pub fn is_commit_sha(git_ref: str) -> bool { false }
+priv const SP_ALIASES: [(str, str); 2] = [
+    ("coinbase/agentWallet", "coinbase/agentic-wallet-skills")
+    ("vercel-labs/vercel-skills", "vercel-labs/agent-skills")
+]
 
-pub fn is_http_url(s: str) -> bool { false }
+pub fn github_host() -> str needs { World } { sp_env_host(App.env("GH_HOST")) }
 
-pub fn encode_uri_component(s: str) -> str { "" }
+priv fn sp_env_host(raw: str) -> str {
+    let configured = trim_space(raw)
+    if configured.is_empty() { return "github.com" }
+    let .Some(u) = sp_url_parse("https://$configured") else { return "github.com" }
+    let bare = !u.has_user && !u.host.contains(":") && (u.path.is_empty() || u.path == "/") && u.query.is_empty() && !u.has_fragment
+    let host = std.text.lower(sp_hostname(u))
+    if !bare || host.is_empty() || host.starts_with("-") { "github.com" } else { host }
+}
 
-pub fn parse_source(input: str, github_host_flag: str, cwd: str) -> ParsedSource needs { World } fails { Fault } { fail plain("unported") }
+priv fn sp_is_github(host: str, env_host: str) -> bool {
+    let h = std.text.lower(host)
+    h == "github.com" || h == env_host
+}
 
-pub fn owner_repo_of(parsed: ParsedSource) -> str { "" }
+pub fn is_commit_sha(git_ref: str) -> bool {
+    git_ref.len() == 40 && std.text.skip_bytes(git_ref, 0, { c => std.text.is_ascii_hexdigit(c) }) == 40
+}
 
-pub fn github_repo_metadata(owner_repo: str) -> Option<GitHubRepoMetadata> needs { World } { .None }
+priv fn sp_digits_end(s: str, from: u64) -> u64 { std.text.skip_bytes(s, from, { c => std.text.is_ascii_digit(c) }) }
 
-pub fn with_canonical_github_repo(parsed: ParsedSource, full_name: str) -> ParsedSource { ParsedSource {} }
+priv fn sp_ident_end(s: str, from: u64) -> u64 {
+    std.text.skip_bytes(s, from, { c => std.text.is_ascii_alnum(c) || c == '.' || c == '-' })
+}
 
-pub fn url_host(raw: str) -> Option<str> { .None }
+priv fn sp_is_semver(s: str) -> bool {
+    let start: u64 = if s.starts_with("v") { 1 } else { 0 }
+    let i = sp_digits_end(s, start)
+    if i == start { return false }
+    let dots: u64 = 0
+    while i < s.len() && s.byte(i) == '.' {
+        let end = sp_digits_end(s, i + 1)
+        if end == i + 1 { return false }
+        i = end
+        dots += 1
+    }
+    if dots == 0 { return false }
+    for mark in ["-", "+"] {
+        if i >= s.len() || s.byte(i) != mark.byte(0) { continue }
+        let end = sp_ident_end(s, i + 1)
+        if end == i + 1 { return false }
+        i = end
+    }
+    i == s.len()
+}
+
+priv fn sp_is_version_pin(value: str) -> bool { sp_is_semver(value) || is_commit_sha(value) }
+
+priv fn sp_safe_subpath(subpath: str) -> str fails { Fault } {
+    if subpath.contains("..") {
+        for part in subpath.replace("\\", "/").split("/") { if part == ".." { fail err_unsafe_subpath(subpath) } }
+    }
+    subpath.clone()
+}
+
+priv fn sp_is_drive(input: str) -> bool {
+    input.len() >= 3 && std.text.is_ascii_alpha(input.byte(0)) && input.byte(1) == ':' && (input.byte(2) == '/' || input.byte(2) == '\\')
+}
+
+priv fn sp_is_local(input: str) -> bool {
+    if input == "." || input == ".." || input == "~" { return true }
+    for prefix in ["/", "./", "../", ".\\", "..\\", "~/", "~\\"] { if input.starts_with(prefix) { return true } }
+    sp_is_drive(input)
+}
+
+priv fn sp_local_source(input: str, cwd: str) -> ParsedSource needs { App } {
+    let base = if cwd.is_empty() { App.cwd() } else { cwd.clone() }
+    let resolved = if input.starts_with("~") { resolve_path(input, base) } else if is_abs(input) || sp_is_drive(input) { clean(input) } else { join(base, input) }
+    let full = if is_abs(resolved) { resolved.clone() } else { abs_path(resolved) }
+    ParsedSource { kind: "local", url: full.clone(), local_path: full.clone() }
+}
+
+pub fn is_http_url(s: str) -> bool { s.starts_with("http://") || s.starts_with("https://") }
+
+pub fn encode_uri_component(s: str) -> str { sp_escape(s, SP_COMPONENT_KEEP) }
+
+priv fn sp_decode_or_same(s: str) -> str { sp_decode(s) ?? s.clone() }
+
+priv fn sp_is_skills_sh(s: str) -> bool { sp_fold_starts(s, "skills.sh/") || sp_fold_starts(s, "www.skills.sh/") }
+
+priv fn sp_segments(path: str) -> Vec<str> { path.split("/").filter { s => !s.is_empty() } }
+
+priv fn sp_index_from(s: str, needle: str, from: u64) -> Option<u64> {
+    if from >= s.len() { return .None }
+    let at = std.text.find_from(s, needle, from) catch { NotFound { .. } => return .None }
+    .Some(at)
+}
+
+priv fn sp_like_shorthand(s: str) -> bool {
+    let p = s.splitn("/", 3)
+    p.len() >= 2 && !p[0].is_empty() && !p[1].is_empty() && (p.len() == 2 || !p[2].is_empty())
+}
+
+priv fn sp_has_git_suffix(s: str, from: u64) -> bool {
+    let line_end = std.text.find_byte_from(s, from, { c => c == '\n' }) ?? s.len()
+    let i = from + 1
+    while i + 4 <= line_end {
+        let end = i + 4
+        if s.byte(i) == '.' && (end == s.len() || s.byte(end) == '/' || s.byte(end) == '?') {
+            if std.text.eq_ignore_ascii_case(s[i..end], ".git") { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn sp_is_github_repo_path(path: str) -> bool {
+    let p = path.splitn("/", 4)
+    if p.len() < 3 || !p[0].is_empty() || p[1].is_empty() || p[2].is_empty() { return false }
+    if p.len() == 3 || p[3].is_empty() { return true }
+    p[3].starts_with("tree/") && p[3].len() > 5 && p[3].byte(5) != '/'
+}
+
+priv fn sp_is_nested_path(p: str) -> bool {
+    let .Some(at) = last_index_of(p, "/") else { return false }
+    p.starts_with("/") && at >= 2 && at + 1 < p.len()
+}
+
+priv fn sp_is_gitlab_repo_path(path: str) -> bool {
+    if sp_is_nested_path(path) || (path.ends_with("/") && sp_is_nested_path(path[0..path.len() - 1])) { return true }
+    let from: u64 = 0
+    while sp_index_from(path, "/-/tree/", from) is .Some(at) {
+        let next = at + 8
+        if next < path.len() && path.byte(next) != '/' && sp_is_nested_path(path[0..at]) { return true }
+        from = at + 1
+    }
+    false
+}
+
+priv fn sp_like_git_source(input: str, env_host: str) -> bool {
+    if input.starts_with("github:") || input.starts_with("gitlab:") || input.starts_with("git@") { return true }
+    if sp_fold_starts(input, "ssh://") && sp_has_git_suffix(input, 6) { return true }
+    if is_http_url(input) {
+        if sp_url_parse(input) is .Some(u) {
+            let host = sp_hostname(u)
+            if sp_is_github(host, env_host) { return sp_is_github_repo_path(u.path_enc) }
+            if std.text.eq_ignore_ascii_case(host, "gitlab.com") { return sp_is_gitlab_repo_path(u.path_enc) }
+            if sp_mirror_path(u.path_enc).is_some() || sp_azure_repo_at(sp_segments(u.path_enc)).is_some() { return true }
+        }
+        if sp_has_git_suffix(input, if input.starts_with("https") { 8 } else { 7 }) { return true }
+    }
+    !sp_is_skills_sh(input) && sp_may_be_shorthand(input) && sp_like_shorthand(input)
+}
+
+priv fn sp_may_be_shorthand(input: str) -> bool { !input.contains(":") && !input.starts_with(".") && !input.starts_with("/") }
+
+priv fn sp_split_fragment(input: str, env_host: str) -> SpInput {
+    let whole = SpInput { text: input.clone(), env_host: env_host.clone() }
+    let .Some((base, fragment)) = cut(input, "#") else { return whole }
+    if fragment.is_empty() || !sp_like_git_source(base, env_host) { return whole }
+    let (git_ref, skill) = cut(fragment, "@") ?? (fragment.clone(), "")
+    SpInput { text: base.clone(), git_ref: sp_decode_or_same(git_ref), skill: sp_decode_or_same(skill), env_host: env_host.clone() }
+}
+
+priv fn sp_join_fragment(input: str, git_ref: str, skill: str) -> str {
+    let s = input.clone()
+    if !git_ref.is_empty() || !skill.is_empty() { s.push("#") }
+    s.push(encode_uri_component(git_ref))
+    if !skill.is_empty() { s.push("@${encode_uri_component(skill)}") }
+    s
+}
+
+priv fn sp_source(kind: str, url: str, git_ref: str, subpath: str, skill: str) -> ParsedSource fails { Fault } {
+    ParsedSource { kind: kind.clone(), url: url.clone(), git_ref: git_ref.clone(), subpath: sp_safe_subpath(subpath)?, skill_filter: skill.clone() }
+}
+
+priv fn sp_is_artifact(u: SpUrl) -> bool {
+    let host = std.text.ascii_lower_str(sp_hostname(u))
+    if host == "raw.githubusercontent.com" || host == "codeload.github.com" || host == "objects.githubusercontent.com" { return true }
+    if host == "gitlab.com" { return u.path_enc.contains("/-/archive/") || u.path_enc.contains("/-/raw/") }
+    if host != "github.com" { return false }
+    let p = u.path_enc.splitn("/", 4)
+    if p.len() < 4 || p[1].is_empty() || p[2].is_empty() { return false }
+    for prefix in ["archive/", "raw/", "releases/download/", "releases/latest/download/"] { if p[3].starts_with(prefix) { return true } }
+    false
+}
+
+priv fn sp_enterprise_source(q: SpInput, u: SpUrl) -> Option<ParsedSource> fails { Fault } {
+    if q.env_host == "github.com" || !std.text.eq_fold(u.host, q.env_host) { return .None }
+    let segs = sp_segments(u.path)
+    if segs.len() < 2 { return .None }
+    let url = "${u.scheme}://${u.host}/${segs[0]}/${strip_suffix(segs[1], ".git")}.git"
+    if segs.len() < 4 || segs[2] != "tree" { return .Some(sp_source("git", url, q.git_ref, "", q.skill)?) }
+    .Some(sp_source("git", url, segs[3], std.text.join(segs.slice(4, segs.len()), "/"), q.skill)?)
+}
+
+priv fn sp_repo_stem(repo: str) -> str { if repo.len() > 4 { strip_suffix(repo, ".git") } else { repo.clone() } }
+
+priv fn sp_ssh_tree_source(q: SpInput) -> Option<ParsedSource> fails { Fault } {
+    if !q.text.starts_with("git@") { return .None }
+    let .Some((host, tail)) = cut(q.text[4..q.text.len()], ":") else { return .None }
+    if !std.text.eq_fold(host, "github.com") && !std.text.eq_fold(host, q.env_host) { return .None }
+    let p = tail.splitn("/", 5)
+    if p.len() < 4 || p[0].is_empty() || p[1].is_empty() || p[2] != "tree" || p[3].is_empty() { return .None }
+    if p.len() == 5 && (p[4].is_empty() || p[4].contains("\n")) { return .None }
+    let subpath = if p.len() == 5 { p[4].clone() } else { "" }
+    .Some(sp_source("git", "git@${host}:${p[0]}/${sp_repo_stem(p[1])}.git", p[3], subpath, q.skill)?)
+}
+
+priv fn sp_path_on_host(input: str, host: str) -> Option<str> {
+    let from: u64 = if sp_fold_starts(input, "https://") { 8 } else if sp_fold_starts(input, "http://") { 7 } else { 0 }
+    let end = std.text.find_byte_from(input, from, { c => c == '/' || c == '?' || c == '#' }) ?? input.len()
+    let auth = input[from..end].clone()
+    if cut(auth, "@") is .Some(parts) { auth = parts.1.clone() }
+    let digits = std.text.rskip_bytes(auth, auth.len(), { c => std.text.is_ascii_digit(c) })
+    if digits > 0 && auth.byte(digits - 1) == ':' { auth = auth[0..digits - 1].clone() }
+    if !std.text.eq_ignore_ascii_case(auth, host) && !std.text.eq_ignore_ascii_case(auth, "www.$host") { return .None }
+    let path_end = std.text.find_byte_from(input, end, { c => c == '?' || c == '#' }) ?? input.len()
+    .Some(input[end..path_end].clone())
+}
+
+priv fn sp_trim_slash(s: str) -> str { if s.len() > 1 { strip_suffix(s, "/") } else { s.clone() } }
+
+priv fn sp_github_source(q: SpInput) -> Option<ParsedSource> fails { Fault } {
+    let .Some(path) = sp_path_on_host(q.text, "github.com") else { return .None }
+    let p = path.splitn("/", 4)
+    if p.len() < 3 || p[1].is_empty() || p[2].is_empty() { return .None }
+    let url = "https://github.com/${p[1]}/${strip_suffix(p[2], ".git")}.git"
+    let tail = if p.len() == 4 { p[3].clone() } else { "" }
+    if tail.len() <= 5 || !tail.starts_with("tree/") || tail.byte(5) == '/' { return .Some(sp_source("github", url, q.git_ref, "", q.skill)?) }
+    let (git_ref, subpath) = cut(tail[5..tail.len()], "/") ?? (tail[5..tail.len()].clone(), "")
+    .Some(sp_source("github", url, git_ref, sp_trim_slash(subpath), q.skill)?)
+}
+
+priv struct SpTree { repo: str, git_ref: str, subpath: str = "" }
+
+priv fn sp_gitlab_tree(rest: str, with_subpath: bool) -> Option<SpTree> {
+    let from: u64 = 1
+    while sp_index_from(rest, "/-/tree/", from) is .Some(at) {
+        from = at + 1
+        if rest[0..at].contains("\n") { return .None }
+        let tail = rest[at + 8..rest.len()].clone()
+        let split = cut(tail, "/")
+        if !with_subpath {
+            if split.is_none() && !tail.is_empty() { return .Some(SpTree { repo: rest[0..at].clone(), git_ref: tail }) }
+            continue
+        }
+        let .Some((git_ref, more)) = split else { continue }
+        let subpath = more[0..index_of(more, "\n") ?? more.len()].clone()
+        if !git_ref.is_empty() && !subpath.is_empty() { return .Some(SpTree { repo: rest[0..at].clone(), git_ref, subpath }) }
+    }
+    .None
+}
+
+priv fn sp_gitlab_tree_source(q: SpInput) -> Option<ParsedSource> fails { Fault } {
+    if !q.http || !q.text.contains("/-/tree/") { return .None }
+    let .Some((scheme, after)) = cut(q.text, "://") else { return .None }
+    let .Some((host, rest)) = cut(after, "/") else { return .None }
+    if host.is_empty() || host == "github.com" { return .None }
+    for with_subpath in [true, false] {
+        let .Some(t) = sp_gitlab_tree(rest, with_subpath) else { continue }
+        let tree = "/${t.repo}/-/tree/${t.git_ref}"
+        if with_subpath { tree.push("/${t.subpath}") }
+        if sp_mirror_path(tree).is_some() { continue }
+        return .Some(sp_source("gitlab", "$scheme://$host/${strip_suffix(t.repo, ".git")}.git", t.git_ref, t.subpath, q.skill)?)
+    }
+    .None
+}
+
+priv fn sp_gitlab_source(q: SpInput) -> Option<ParsedSource> fails { Fault } {
+    let .Some(path) = sp_path_on_host(q.text, "gitlab.com") else { return .None }
+    if path.len() < 2 { return .None }
+    let body = strip_suffix(strip_suffix(path[1..path.len()].clone(), "/"), ".git")
+    if !body.contains("/") { return .None }
+    .Some(sp_source("gitlab", "https://gitlab.com/$body.git", q.git_ref, "", q.skill)?)
+}
+
+priv struct SpMirror { base: str, git_ref: str = "", subpath: str = "" }
+
+priv fn sp_forge_end(path: str, from: u64) -> u64 {
+    let at = from
+    for scheme in ["https:/", "http:/"] {
+        if at == from && sp_fold_starts(path[from..path.len()], scheme) { at = from + scheme.len() }
+    }
+    if at > from && at < path.len() && path.byte(at) == '/' { at += 1 }
+    if sp_fold_starts(path[at..path.len()], "www.") { at += 4 }
+    let tail = path[at..path.len()].clone()
+    if sp_fold_starts(tail, "github.com/") || sp_fold_starts(tail, "gitlab.com/") { at + 10 } else { 0 }
+}
+
+priv fn sp_mirror_forge(path: str) -> u64 {
+    let from: u64 = 1
+    while sp_index_from(path, "/", from) is .Some(at) {
+        let end = sp_forge_end(path, at + 1)
+        if end > 0 { return end }
+        from = at + 1
+    }
+    if path.starts_with("/") { sp_forge_end(path, 1) } else { 0 }
+}
+
+priv fn sp_mirror_tree(tail: str, mark: str) -> Option<(str, str)> {
+    if tail.is_empty() || tail == "/" { return .Some(("", "")) }
+    if !tail.starts_with(mark) || tail.len() == mark.len() || tail.byte(mark.len()) == '/' { return .None }
+    let rest = tail[mark.len()..tail.len()].clone()
+    let .Some((git_ref, subpath)) = cut(rest, "/") else { return .Some((rest, "")) }
+    .Some((git_ref, sp_trim_slash(subpath)))
+}
+
+priv fn sp_mirror_path(path: str) -> Option<SpMirror> {
+    if path.contains("\n") { return .None }
+    let at = sp_mirror_forge(path)
+    if at == 0 { return .None }
+    let gitlab = std.text.eq_ignore_ascii_case(path[at - 10..at], "gitlab.com")
+    let mark = if gitlab { "/-/tree/" } else { "/tree/" }
+    let count: u64 = 0
+    while at < path.len() {
+        let from = at + 1
+        let end = sp_index_from(path, "/", from) ?? path.len()
+        if end == from { return .None }
+        at = end
+        count += 1
+        if count < 2 { continue }
+        if sp_mirror_tree(path[end..path.len()], mark) is .Some(tree) {
+            return .Some(SpMirror { base: "${path[0..from]}${sp_repo_stem(path[from..end].clone())}", git_ref: tree.0.clone(), subpath: tree.1.clone() })
+        }
+        if !gitlab { return .None }
+    }
+    .None
+}
+
+priv fn sp_mirror_source(q: SpInput, u: SpUrl) -> Option<ParsedSource> fails { Fault } {
+    let .Some(m) = sp_mirror_path(u.path_enc) else { return .None }
+    let user = if u.has_user { "${u.user}@" } else { "" }
+    let url = "${u.scheme}://$user${sp_reescape(u.raw_host, SP_HOST_KEEP) ?? ""}${sp_escape(m.base, SP_PATH_KEEP)}.git"
+    if u.force_query { url.push("?") }
+    let git_ref = if m.git_ref.is_empty() { q.git_ref.clone() } else { sp_decode_or_same(m.git_ref) }
+    .Some(sp_source("git", url, git_ref, sp_decode_or_same(m.subpath), q.skill)?)
+}
+
+priv fn sp_azure_repo_at(segs: Vec<str>) -> Option<u64> {
+    for i in 0..segs.len() { if segs[i] == "_git" { return if i + 1 < segs.len() { .Some(i + 1) } else { .None } } }
+    .None
+}
+
+priv fn sp_encode_segment(s: str) -> str { sp_reescape(s, SP_COMPONENT_KEEP) ?? encode_uri_component(s) }
+
+priv fn sp_azure_ref(version: str) -> str {
+    let marked = sp_fold_starts(version, "gb") || sp_fold_starts(version, "gt")
+    if marked && version.len() > 2 && !version.contains("\n") { version[2..version.len()].clone() } else { "" }
+}
+
+priv fn sp_azure_source(q: SpInput, u: SpUrl) -> Option<ParsedSource> fails { Fault } {
+    let segs = sp_segments(u.path_enc)
+    let .Some(at) = sp_azure_repo_at(segs) else { return .None }
+    let repo = strip_suffix(segs[at], ".git")
+    if repo.is_empty() { return .None }
+    let url = "${u.scheme}://${u.host}"
+    for i in 0..at { url.push("/${sp_encode_segment(segs[i])}") }
+    url.push("/${sp_encode_segment(repo)}")
+    let git_ref = non_empty(sp_azure_ref(sp_query_get(u.query, "version")), q.git_ref)
+    .Some(sp_source("git", url, git_ref, trim_start_byte(sp_query_get(u.query, "path"), '/'), q.skill)?)
+}
+
+priv fn sp_shorthand_source(q: SpInput) -> Option<ParsedSource> fails { Fault } {
+    if q.http || !sp_may_be_shorthand(q.text) { return .None }
+    let .Some((owner, rest)) = cut(q.text, "/") else { return .None }
+    if owner.is_empty() || rest.is_empty() || rest.starts_with("/") { return .None }
+    let host = non_empty(q.pinned_host, q.env_host)
+    let kind = if host == "github.com" { "github" } else { "git" }
+    if cut(rest, "@") is .Some(pin) {
+        if !pin.0.is_empty() && !pin.0.contains("/") && !pin.1.is_empty() {
+            let url = "https://$host/$owner/${pin.0}.git"
+            if q.git_ref.is_empty() && q.skill.is_empty() && sp_is_version_pin(pin.1) { return .Some(sp_source(kind, url, pin.1, "", "")?) }
+            return .Some(sp_source(kind, url, q.git_ref, "", non_empty(q.skill, pin.1))?)
+        }
+    }
+    let (repo, subpath) = cut(rest, "/") ?? (rest.clone(), "")
+    .Some(sp_source(kind, "https://$host/$owner/$repo.git", q.git_ref, sp_trim_slash(subpath), q.skill)?)
+}
+
+priv fn sp_is_well_known(q: SpInput, u: SpUrl) -> bool {
+    let host = std.text.ascii_lower_str(sp_hostname(u))
+    host != "github.com" && host != "gitlab.com" && host != "raw.githubusercontent.com" && !q.text.ends_with(".git")
+}
+
+priv fn sp_remote_source(q: SpInput) -> ParsedSource fails { Fault } {
+    if q.url is .Some(u) {
+        if sp_is_artifact(u) { return ParsedSource { kind: "download", url: q.text.clone() } }
+        if sp_enterprise_source(q, u)? is .Some(found) { return found }
+    }
+    if sp_ssh_tree_source(q)? is .Some(found) { return found }
+    if sp_github_source(q)? is .Some(found) { return found }
+    if sp_gitlab_tree_source(q)? is .Some(found) { return found }
+    if sp_gitlab_source(q)? is .Some(found) { return found }
+    if q.url is .Some(u) {
+        if sp_mirror_source(q, u)? is .Some(found) { return found }
+        if sp_azure_source(q, u)? is .Some(found) { return found }
+    }
+    if sp_shorthand_source(q)? is .Some(found) { return found }
+    if q.url is .Some(u) { if sp_is_well_known(q, u) { return ParsedSource { kind: "well-known", url: q.text.clone() } } }
+    sp_source("git", q.text, q.git_ref, "", q.skill)?
+}
+
+pub fn parse_source(input: str, github_host_flag: str, cwd: str) -> ParsedSource needs { World } fails { Fault } {
+    if sp_is_local(input) { return sp_local_source(input, cwd) }
+    let q = sp_split_fragment(input, github_host())
+    for i in 0..SP_ALIASES.len() { if SP_ALIASES[i].0 == q.text { q.text = SP_ALIASES[i].1.clone(); break } }
+    let github = q.text.starts_with("github:")
+    if q.text.len() > 7 && (github || q.text.starts_with("gitlab:")) {
+        let rest = q.text[7..q.text.len()].clone()
+        let next = if github { rest } else { "https://gitlab.com/$rest" }
+        return parse_source(sp_join_fragment(next, q.git_ref, q.skill), github_host_flag, cwd)?
+    }
+    if sp_is_skills_sh(q.text) { q.text = "https://${q.text}" }
+    q.pinned_host = github_host_flag.clone()
+    q.http = is_http_url(q.text)
+    if q.http { q.url = sp_url_parse(q.text) }
+    sp_remote_source(q)?
+}
+
+pub fn owner_repo_of(parsed: ParsedSource) -> str {
+    if parsed.kind == "local" || parsed.kind == "download" { return "" }
+    let path = strip_suffix(sp_repo_path(parsed.url), ".git")
+    if path.contains("/") { path } else { "" }
+}
+
+priv fn sp_repo_path(url: str) -> str {
+    if url.starts_with("git@") { return if cut(url, ":") is .Some(parts) { parts.1.clone() } else { "" } }
+    if !url.starts_with("ssh://") && !is_http_url(url) { return "" }
+    if url.contains("%") { return if sp_url_parse(url) is .Some(u) { strip_prefix(u.path, "/") } else { "" } }
+    let .Some((_, after)) = cut(url, "://") else { return "" }
+    let .Some((_, path)) = cut(after, "/") else { return "" }
+    path[0..std.text.find_byte_from(path, 0, { c => c == '?' || c == '#' }) ?? path.len()].clone()
+}
+
+priv fn sp_is_full_name(value: str) -> bool {
+    let .Some((owner, repo)) = cut(value, "/") else { return false }
+    let owner_end = std.text.skip_bytes(owner, 0, { c => std.text.is_ascii_alnum(c) || c == '-' })
+    let repo_end = std.text.skip_bytes(repo, 0, { c => std.text.is_ascii_alnum(c) || c == '.' || c == '_' || c == '-' })
+    !owner.is_empty() && owner_end == owner.len() && !repo.is_empty() && repo_end == repo.len() && repo != "." && repo != ".."
+}
+
+priv fn sp_metadata_of(body: str) -> Option<GitHubRepoMetadata> {
+    let .Some(v) = json_parse(body) else { return .None }
+    let .Some(is_private) = json_bool(v, "private") else { return .None }
+    if v.get_view("full_name") is .Some(name) { if !name.is_null() && !name.is_str() { return .None } }
+    let full_name = json_str(v, "full_name")
+    .Some(GitHubRepoMetadata { is_private, full_name: if sp_is_full_name(full_name) { full_name } else { "" } })
+}
+
+pub fn github_repo_metadata(owner_repo: str) -> Option<GitHubRepoMetadata> needs { World } {
+    let .Some((owner, repo)) = cut(owner_repo, "/") else { return .None }
+    if owner.is_empty() || repo.is_empty() || repo.contains("/") { return .None }
+    if App.env("SKILLS_API_URL") == "http://127.0.0.1:9" { return .None }
+    let headers: Vec<(str, str)> = [("Accept", "application/vnd.github.v3+json"), ("User-Agent", "skills")]
+    let token = non_empty(App.env("GITHUB_TOKEN"), App.env("GH_TOKEN"))
+    if !token.is_empty() { headers.push(("Authorization", "Bearer $token")) }
+    let url = "${github_api_base()}/repos/${sp_escape(owner, SP_SEGMENT_KEEP)}/${sp_escape(repo, SP_SEGMENT_KEEP)}"
+    let resp = http_get(url, headers, 0, 1048576)
+    if resp.ok() { sp_metadata_of(resp.text()) } else { .None }
+}
+
+pub fn with_canonical_github_repo(parsed: ParsedSource, full_name: str) -> ParsedSource {
+    let next = parsed.clone()
+    if parsed.kind == "github" && !full_name.is_empty() && owner_repo_of(parsed) != full_name { next.url = "https://github.com/$full_name.git" }
+    next
+}
+
+pub fn url_host(raw: str) -> Option<str> {
+    let .Some(u) = sp_url_parse(raw) else { return .None }
+    .Some(sp_hostname(u))
+}

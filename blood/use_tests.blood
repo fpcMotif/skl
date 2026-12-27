@@ -1,0 +1,113 @@
+namespace skl
+
+priv fn ut_errors(args: Vec<str>) -> str {
+    let lines: Vec<str> = []
+    for e in use_arg_errors(parse_cli_args(args, use_spec())) { lines.push(e.text()) }
+    std.text.join(lines, "|").split("Valid agents:")[0].clone()
+}
+
+test "use reports every argument error in order" {
+    let wildcard = "skills use --agent does not support '*'; specify exactly one agent."
+    let several = "skills use --agent accepts exactly one agent."
+    assert ut_errors(["a", "-s", "x", "-a", "codex"]) == ""
+    assert ut_errors(["a", "-s", "x", "-s", "y", "--skill", "z"]) == "Only one --skill value can be provided|Only one --skill value can be provided"
+    assert ut_errors(["a", "--agent", "*"]) == wildcard
+    assert ut_errors(["a", "--agent", "*", "codex"]) == "$wildcard|$several"
+    assert ut_errors(["a", "--bad", "--agent", "nope"]) == "Invalid agents: nope\n"
+    assert ut_errors(["a", "--bad"]) == "Unknown option: --bad"
+    assert ut_errors(["a", "--skill"]) == "--skill requires a skill name"
+}
+
+test "run_use writes help to stdout and errors to stderr" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("use")
+        let rows: Vec<(Vec<str>, u8, str, str)> = [
+            (["--help"], 0, "${use_help()}\n", "")
+            ([], 1, "", "[SKILLS_MISSING_ARGUMENT] Missing required argument: source\n\n${use_help()}\n")
+            (["a", "b"], 1, "", "[SKILLS_MULTIPLE_SOURCES] Expected one source, received 2: a, b\n")
+            (["a", "-a", "cursor"], 1, "", "[SKILLS_USE_AGENT_UNSUPPORTED] Running Cursor is not supported yet.\n\u{2570}\u{25b6} fix: Supported agents for skills use --agent: claude-code, codex, sarvam-code\n")
+            (["./missing"], 1, "", "[SKILLS_LOCAL_PATH_NOT_FOUND] Local path does not exist: $root/work/missing\n")
+            (["o/r@one", "-s", "two"], 1, "", "[SKILLS_CONFLICTING_SKILL_SELECTORS] Conflicting skill selectors: source selects \"one\" but --skill selects \"two\". Provide one selector.\n")
+        ]
+        for r in rows {
+            provide { App.Live(test_boot(root, [])), Http.Fake([]), std.sys.Stdio.Capture } {
+                assert run_use(r.0) == r.1
+                assert std.sys.Stdio.Capture.stdout_text()? == r.2
+                assert std.sys.Stdio.Capture.stderr_text()? == r.3
+            }
+        }
+        remove_all(root)?
+    }
+}
+
+test "selectors from the source and the option must agree" {
+    assert use_selector("One", "one")? == "one"
+    assert use_selector("one", "")? == "one"
+    assert use_selector("", "")? == ""
+    let clash = try use_selector("one", "two")
+    assert clash is .Err(e) && e.is_code("CONFLICTING_SKILL_SELECTORS")
+}
+
+priv fn ut_skill(name: str, install_name: str) -> FetchedSkill {
+    FetchedSkill { skill: Skill { name: name.clone(), path: "/x/${install_name}" }, install_name: install_name.clone() }
+}
+
+priv fn ut_select_error(f: FetchedSource, selector: str) -> str needs { World } {
+    let chosen = use_select(f, selector, "src") catch { e => return e.text() }
+    "chose ${chosen.skill.name}"
+}
+
+test "use_select explains why nothing was chosen" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { App.Live(test_boot("/t", [])), Http.Fake([]) } {
+            assert ut_select_error(FetchedSource {}, "") == err_no_valid_skills().text()
+            assert ut_select_error(FetchedSource { source_type: "well-known" }, "") == err_well_known_index().text()
+            let web = FetchedSource { source_type: "well-known", skills: [ut_skill("One", "one-a"), ut_skill("ONE", "one-b"), ut_skill("", "two")] }
+            assert ut_select_error(web, "") == err_multiple_skills_in_source("skl", "src", ["one-a", "one-b", "two"]).text()
+            assert ut_select_error(web, "one") == err_ambiguous_skill_selector("one").text()
+            assert ut_select_error(web, "nope") == "No matching skill found for: nope\nAvailable skills:\n  - one-a\n  - one-b\n  - two"
+        }
+    }
+}
+
+test "supporting files are anything besides the top SKILL.md" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("use-files")
+        write_text_file("$root/work/skill.MD", "x")?
+        mkdir_all("$root/work/empty/deep")?
+        assert !use_has_files(join(root, "work"), true)?
+        write_text_file("$root/work/empty/deep/SKILL.md", "x")?
+        assert use_has_files(join(root, "work"), true)?
+        remove_all(root)?
+    }
+}
+
+test "the prompt keeps SKILL.md bytes" {
+    let lead = "You are being given a Skill to execute for the user's next request.\n\nUse the following SKILL.md as your instructions:\n\n<SKILL.md>\n"
+    let text: Vec<u8> = [104, 255, 10]
+    let bare = use_prompt(UseCopy { dir: "/d", text: text.clone() })
+    let raw = std.bytes.of_str(lead)
+    for b in text { raw.push(b) }
+    for b in std.bytes.of_str("\n</SKILL.md>\n") { raw.push(b) }
+    assert std.bytes.Bytes.into_vec(move bare) == raw
+    let full = use_prompt(UseCopy { dir: "/d", text: std.bytes.of_str("hi"), has_files: true })
+    assert full.to_str()? == "${lead}hi\n</SKILL.md>\n\nSupporting files for this skill were downloaded to:\n/d\n\nWhen the SKILL.md references relative paths, read them from that directory.\n"
+}
+
+test "use_launch passes the prompt and the exit code" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("use-launch")
+        for dir in ["ok", "killed"] { mkdir_all(join(root, dir))? }
+        write_file("$root/ok/claude", std.bytes.of_str("#!/bin/sh\nprintf '%s:%s' \"$$#\" \"$$1\" > '$root/seen'\nexit 7\n"), 493)?
+        write_file("$root/killed/claude", std.bytes.of_str("#!/bin/sh\nkill -9 $$$$\n"), 493)?
+        let prompt = std.bytes.Bytes.from_vec(std.bytes.of_str("a b\n'c'"))
+        provide { App.Live(Boot { vars: [("PATH", "$root/none:$root/ok")], cwd: "$root/work" }), Http.Fake([]) } {
+            assert use_launch("claude-code", "claude", prompt)? == 7
+            assert read_text(join(root, "seen"))? == "1:a b\n'c'"
+            let missing = try use_launch("codex", "codex", prompt)
+            assert missing is .Err(e) && e.format() == "[SKILLS_USE_AGENT_COMMAND_NOT_FOUND] Could not launch Codex: command not found: codex"
+        }
+        provide { App.Live(Boot { vars: [("PATH", "$root/killed")], cwd: "$root/work" }), Http.Fake([]) } { assert use_launch("claude-code", "claude", prompt)? == 255 }
+        remove_all(root)?
+    }
+}

@@ -1,0 +1,196 @@
+namespace skl
+
+priv struct SpUrl {
+    scheme: str = ""
+    user: str = ""
+    has_user: bool = false
+    host: str = ""
+    raw_host: str = ""
+    path: str = ""
+    path_enc: str = ""
+    query: str = ""
+    force_query: bool = false
+    has_fragment: bool = false
+}
+
+priv const SP_COMPONENT_KEEP: str = "-_.!~*'()"
+priv const SP_PATH_KEEP: str = "-_.~$$&+,/:;=@"
+priv const SP_SEGMENT_KEEP: str = "-_.~$$&+:=@"
+priv const SP_ENCODED_PATH: str = "-_.~$$&+,/:;=@!'()*[]%"
+priv const SP_USER_KEEP: str = "-_.~$$&+,;="
+priv const SP_USER_CHARS: str = "-._:~!$$&'()*+,;=%@"
+priv const SP_HOST_KEEP: str = "!\"$$&'()*+,-.:;<=>[]_~"
+
+priv fn sp_kept(c: u8, keep: str) -> bool {
+    if std.text.is_ascii_alnum(c) { return true }
+    for i in 0..keep.len() { if keep.byte(i) == c { return true } }
+    false
+}
+
+priv fn sp_all_kept(s: str, keep: str) -> bool {
+    for i in 0..s.len() { if !sp_kept(s.byte(i), keep) { return false } }
+    true
+}
+
+priv fn sp_escape(bytes: [u8], keep: str) -> str {
+    let s = std.text.with_capacity(bytes.len())
+    for c in bytes {
+        if sp_kept(c, keep) { std.text.push_byte(mut s, c & 127) } else {
+            s.push("%")
+            std.text.push_hex_u64_upper(mut s, c.to_u64(), 2)
+        }
+    }
+    s
+}
+
+priv fn sp_unescape(s: str) -> Option<Vec<u8>> {
+    let bytes = std.enc.percent_decode_bytes(s) catch { std.Malformed { .. } => return .None }
+    .Some(bytes)
+}
+
+priv fn sp_decode(s: str) -> Option<str> {
+    let .Some(bytes) = sp_unescape(s) else { return .None }
+    .Some(std.text.from_utf8_lossy(bytes))
+}
+
+priv fn sp_reescape(s: str, keep: str) -> Option<str> {
+    let .Some(bytes) = sp_unescape(s) else { return .None }
+    .Some(sp_escape(bytes, keep))
+}
+
+priv fn sp_fold_starts(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        let c = s.byte(i)
+        let low = if std.text.is_ascii_upper(c) { c + 32 } else { c }
+        if low != prefix.byte(i) { return false }
+    }
+    true
+}
+
+priv fn sp_scheme_len(s: str) -> u64 {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == ':' { return i }
+        let inner = std.text.is_ascii_digit(c) || c == '+' || c == '-' || c == '.'
+        if !std.text.is_ascii_alpha(c) && (i == 0 || !inner) { return 0 }
+    }
+    0
+}
+
+priv fn sp_port_ok(port: str) -> bool {
+    port.is_empty() || (port.byte(0) == ':' && std.text.skip_bytes(port, 1, { c => std.text.is_ascii_digit(c) }) == port.len())
+}
+
+priv fn sp_host_chars_ok(s: str, zone: bool) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c != '%' {
+            if c < 0x80 && !sp_kept(c, SP_HOST_KEEP) { return false }
+            i += 1
+            continue
+        }
+        if i + 2 >= s.len() || !s.is_char_boundary(i + 3) { return false }
+        let .Some(pair) = sp_unescape(s[i..i + 3]) else { return false }
+        let v = pair[0]
+        let allowed = if zone { v == ' ' || sp_kept(v, SP_HOST_KEEP) } else { v >= 0x80 }
+        if v != '%' && !allowed { return false }
+        i += 3
+    }
+    true
+}
+
+priv fn sp_ip_literal(host: str) -> Option<str> {
+    let .Some(end) = last_index_of(host, "]") else { return .None }
+    let port = host[end + 1..host.len()].clone()
+    if !sp_port_ok(port) { return .None }
+    let inner = host[1..end].clone()
+    let zone_at = index_of(inner, "%25") ?? inner.len()
+    if !sp_host_chars_ok(inner[0..zone_at], false) || !sp_host_chars_ok(inner[zone_at..inner.len()], true) { return .None }
+    let .Some(name) = sp_decode(inner) else { return .None }
+    let (addr, zone) = cut(name, "%") ?? (name.clone(), "0")
+    if zone.is_empty() { return .None }
+    let _ = std.sys.Ipv6Addr.parse(addr) catch { std.Malformed { .. } => return .None }
+    .Some("[$name]$port")
+}
+
+priv fn sp_url_host(scheme: str, host: str) -> Option<str> {
+    if last_index_of(host, "[") is .Some(at) { return if at > 0 { .None } else { sp_ip_literal(host) } }
+    let strict = scheme == "http" || scheme == "https"
+    let colon = if strict { index_of(host, ":") } else { last_index_of(host, ":") }
+    if colon is .Some(at) { if !sp_port_ok(host[at..host.len()]) { return .None } }
+    if !sp_host_chars_ok(host, false) { return .None }
+    sp_decode(host)
+}
+
+priv fn sp_url_user(info: str) -> Option<str> {
+    if !sp_all_kept(info, SP_USER_CHARS) { return .None }
+    let .Some((name, password)) = cut(info, ":") else { return sp_reescape(info, SP_USER_KEEP) }
+    let .Some(shown_name) = sp_reescape(name, SP_USER_KEEP) else { return .None }
+    let .Some(shown_password) = sp_reescape(password, SP_USER_KEEP) else { return .None }
+    .Some("$shown_name:$shown_password")
+}
+
+priv fn sp_has_control(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) < 0x20 || s.byte(i) == 0x7f { return true } }
+    false
+}
+
+priv fn sp_url_authority(mut u: SpUrl, authority: str) -> bool {
+    let (info, host) = cut_last(authority, "@") ?? ("", authority.clone())
+    let .Some(name) = sp_url_host(u.scheme, host) else { return false }
+    u.host = name
+    u.raw_host = host.clone()
+    if host.len() == authority.len() { return true }
+    let .Some(user) = sp_url_user(info) else { return false }
+    u.user = user
+    u.has_user = true
+    true
+}
+
+priv fn sp_url_parse(raw: str) -> Option<SpUrl> {
+    let (base, fragment) = cut(raw, "#") ?? (raw.clone(), "")
+    if sp_has_control(base) || base.starts_with(":") { return .None }
+    let u = SpUrl { has_fragment: !fragment.is_empty() }
+    if u.has_fragment && sp_unescape(fragment).is_none() { return .None }
+    let at = sp_scheme_len(base)
+    u.scheme = std.text.ascii_lower_str(base[0..at].clone())
+    let rest = if at > 0 { base[at + 1..base.len()].clone() } else { base.clone() }
+    if cut(rest, "?") is .Some(parts) {
+        u.force_query = parts.1.is_empty()
+        u.query = parts.1.clone()
+        rest = parts.0.clone()
+    }
+    if !rest.starts_with("/") {
+        if at > 0 { return .Some(u) }
+        if rest[0..index_of(rest, "/") ?? rest.len()].contains(":") { return .None }
+    }
+    if rest.starts_with("//") && (at > 0 || !rest.starts_with("///")) {
+        let tail = rest[2..rest.len()].clone()
+        let end = index_of(tail, "/") ?? tail.len()
+        if !sp_url_authority(mut u, tail[0..end]) { return .None }
+        rest = tail[end..tail.len()].clone()
+    }
+    let .Some(bytes) = sp_unescape(rest) else { return .None }
+    u.path_enc = if sp_all_kept(rest, SP_ENCODED_PATH) { rest.clone() } else { sp_escape(bytes, SP_PATH_KEEP) }
+    u.path = std.text.from_utf8_lossy(bytes)
+    .Some(u)
+}
+
+priv fn sp_hostname(u: SpUrl) -> str {
+    let host = u.host.clone()
+    if last_index_of(host, ":") is .Some(at) { if sp_port_ok(host[at..host.len()]) { host = host[0..at].clone() } }
+    if host.len() > 1 && host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host }
+}
+
+priv fn sp_query_get(query: str, key: str) -> str {
+    for pair in query.split("&") {
+        if pair.is_empty() || pair.contains(";") { continue }
+        let (name, value) = cut(pair, "=") ?? (pair.clone(), "")
+        let raw_name = std.enc.percent_decode_form_bytes(name) catch { std.Malformed { .. } => continue }
+        let raw_value = std.enc.percent_decode_form_bytes(value) catch { std.Malformed { .. } => continue }
+        if std.text.from_utf8_lossy(raw_name) == key { return std.text.from_utf8_lossy(raw_value) }
+    }
+    ""
+}

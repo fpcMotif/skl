@@ -1,5 +1,186 @@
 namespace skl
 
-pub fn use_help() -> str { "" }
+priv struct UseCopy { root: str = "", dir: str = "", text: Vec<u8> = [], has_files: bool = false }
 
-pub fn run_use(args: Vec<str>) -> u8 needs { Session } { 0 }
+priv const USE_AGENTS: [(str, str); 3] = [("claude-code", "claude"), ("codex", "codex"), ("sarvam-code", "sarvam-code")]
+
+priv const USE_AGENT_NAMES: str = "claude-code, codex, sarvam-code"
+
+pub fn use_help() -> str {
+    """
+    Usage: skl use <source>[@<skill>] [options]
+
+    Generate a prompt for using one skill without installing it.
+
+    Options:
+      -s, --skill <skill>   Select the skill to use
+      -a, --agent <agent>   Start one supported agent interactively ($USE_AGENT_NAMES)
+      --full-depth          Search nested directories like skl add --full-depth
+      -h, --help            Show this help message
+
+    Examples:
+      skl use vercel-labs/agent-skills@web-design-guidelines | claude
+      skl use vercel-labs/agent-skills --skill web-design-guidelines --agent claude-code
+      skl use vercel-labs/agent-skills@web-design-guidelines --agent codex
+    """
+}
+
+priv fn use_spec() -> Vec<CliOpt> {
+    [
+        CliOpt { name: "help", short: "h" }
+        CliOpt { name: "full-depth" }
+        CliOpt { name: "skill", kind: .One, short: "s", value: "a skill name" }
+        CliOpt { name: "agent", kind: .List, short: "a", value: "an agent name" }
+    ]
+}
+
+priv fn use_agent_errors(agents: Vec<str>) -> Vec<Fault> {
+    let errors: Vec<Fault> = []
+    if agents.contains("*") { errors.push(diag("USE_AGENT_WILDCARD", "skills use --agent does not support '*'; specify exactly one agent.")) }
+    if agents.len() > 1 { errors.push(diag("USE_MULTIPLE_AGENTS", "skills use --agent accepts exactly one agent.")) }
+    let invalid = agents.filter { a => a != "*" && !is_agent(a) }
+    if !invalid.is_empty() { errors.push(err_invalid_agents(invalid, sorted_agent_keys())) }
+    errors
+}
+
+priv fn use_arg_errors(cli: ParsedCli) -> Vec<Fault> {
+    let errors = cli.errors.clone()
+    for _ in 1..std.num.max(cli.values("skill").len(), 1) { errors.push(err_duplicate_option("--skill")) }
+    for f in use_agent_errors(cli.values("agent")) { errors.push(f.clone()) }
+    for flag in cli.unknown { errors.push(err_unknown_option(flag)) }
+    errors
+}
+
+priv fn use_command(agent: str) -> Option<str> {
+    for i in 0..USE_AGENTS.len() { if USE_AGENTS[i].0 == agent { return .Some(USE_AGENTS[i].1.clone()) } }
+    .None
+}
+
+priv fn use_selector(from_source: str, from_option: str) -> str fails { Fault } {
+    if !from_source.is_empty() && !from_option.is_empty() && !std.text.eq_fold(from_source, from_option) {
+        fail err_conflicting_skill_selectors(from_source, from_option)
+    }
+    non_empty(from_option, from_source)
+}
+
+priv fn use_shown_name(s: FetchedSkill, well_known: bool) -> str {
+    if well_known && !s.install_name.is_empty() { return s.install_name.clone() }
+    if s.skill.name.is_empty() { base_name(s.skill.path) } else { s.skill.name.clone() }
+}
+
+priv fn use_matches(f: FetchedSource, selector: str) -> Vec<FetchedSkill> {
+    if f.source_type != "well-known" { return filter_fetched_by_names(f.skills, [selector.clone()]) }
+    f.skills.filter { s => std.text.eq_fold(s.install_name, selector) || std.text.eq_fold(s.skill.name, selector) }
+}
+
+priv fn use_select(f: FetchedSource, selector: str, source: str) -> FetchedSkill needs { World } fails { Fault } {
+    let well_known = f.source_type == "well-known"
+    if f.skills.is_empty() { fail if well_known { err_well_known_index() } else { err_no_valid_skills() } }
+    let names: Vec<str> = []
+    for s in f.skills { names.push(use_shown_name(s, well_known)) }
+    let found = if selector.is_empty() { f.skills.clone() } else { use_matches(f, selector) }
+    if found.is_empty() { fail diag_fix("USE_NO_MATCHING_SKILL", "No matching skill found for: $selector", available_skills_fix(names)) }
+    if found.len() > 1 { fail if selector.is_empty() { err_multiple_skills_in_source("skl", source, names) } else { err_ambiguous_skill_selector(selector) } }
+    let chosen = found[0].clone()
+    load_well_known(mut chosen)?
+    chosen
+}
+
+priv fn use_has_files(dir: str, top: bool) -> bool needs { std.sys.Fs } fails { Fault } {
+    for e in read_dir(dir)? {
+        if e.kind == .Dir {
+            if use_has_files(join(dir, e.name), false)? { return true }
+        } else if !top || !std.text.eq_fold(e.name, "skill.md") { return true }
+    }
+    false
+}
+
+priv fn use_copy(root: str, skill: Skill, dir_name: str) -> UseCopy needs { World } fails { Fault } {
+    let dir = join(root, sanitize_name(non_empty(dir_name, skill.name)))
+    if !is_path_safe(root, dir) { fail diag("UNSAFE_SKILL_NAME", "Invalid skill name: potential path traversal detected") }
+    mkdir_all(dir)?
+    copy_skill_directory(skill.path, dir, "", false)?
+    let text = read_bytes(join(dir, "SKILL.md")) catch { e => fail if e.tag == .NotExist { err_no_valid_skills() } else { e } }
+    UseCopy { root: root.clone(), dir: dir.clone(), text, has_files: use_has_files(dir, true)? }
+}
+
+priv fn use_materialize(skill: Skill, dir_name: str) -> UseCopy needs { World } fails { Fault } {
+    let root = mkdtemp("skills-use-")?
+    use_copy(root, skill, dir_name) catch { e => {
+        let _ = try remove_all(root)
+        fail e
+    } }
+}
+
+priv fn use_prompt(copy: UseCopy) -> std.bytes.Bytes {
+    let s = std.bytes.Bytes.from_vec(std.bytes.of_str("You are being given a Skill to execute for the user's next request.\n\nUse the following SKILL.md as your instructions:\n\n<SKILL.md>\n"))
+    s.push_bytes(copy.text)
+    s.push_str("\n</SKILL.md>")
+    if copy.has_files {
+        s.push_str("\n\nSupporting files for this skill were downloaded to:\n${copy.dir}\n\nWhen the SKILL.md references relative paths, read them from that directory.")
+    }
+    s.push_str("\n")
+    s
+}
+
+priv fn use_launch(agent: str, command: str, prompt: std.bytes.Bytes) -> u8 needs { World } fails { Fault } {
+    let missing = diag("USE_AGENT_COMMAND_NOT_FOUND", "Could not launch ${agent_display(agent)}: command not found: $command")
+    let .Some(program) = look_path(command) else { fail missing }
+    if !is_abs(program) { fail plain("exec: ${go_quote(command)}: cannot run executable found relative to current directory") }
+    let status = std.sys.run_raw_inherit(
+        std.sys.RawCommand { argv: [std.bytes.Bytes.from_vec(std.bytes.of_str(program)), prompt.clone()], cwd: "" }
+        std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    ) catch { e => fail if e.kind is .NotFound { missing } else { fault_of("fork/exec", e) } }
+    if status is .Code { code } { code } else { 255 }
+}
+
+priv fn use_source(source: str, cli: ParsedCli, agent: str) -> u8 needs { World } fails { Fault } {
+    let cwd = install_cwd("")
+    let parsed = parse_source(source, "", cwd)?
+    let options = cli.values("skill")
+    let selector = use_selector(parsed.skill_filter, if options.is_empty() { "" } else { options[options.len() - 1].clone() })?
+    if parsed.kind == "local" && !path_exists(parsed.local_path) { fail err_local_path_not_found(parsed.local_path) }
+    let skills: Vec<str> = if selector.is_empty() { [] } else { [selector.clone()] }
+    let fetched = fetch_source(SourceRequest {
+        source: source.clone(), parsed: .Some(parsed.clone()), skills, full_depth: cli.flag("full-depth"), no_full_depth_retry: true
+        include_internal: !selector.is_empty(), yes: true, cwd: cwd.clone(), defer_well_known_load: true
+    })?
+    let copied = try use_chosen(fetched, selector, source)
+    cleanup_source(mut fetched)
+    let copy = match copied { .Ok(c) => c, .Err(f) => fail f }
+    let prompt = use_prompt(copy)
+    if use_command(agent) is .Some(command) { return use_launch(agent, command, prompt)? }
+    let _ = try std.sys.Stdio.write_out(prompt)
+    0
+}
+
+priv fn use_chosen(fetched: FetchedSource, selector: str, source: str) -> UseCopy needs { World } fails { Fault } {
+    let chosen = use_select(fetched, selector, source)?
+    use_materialize(chosen.skill, non_empty(chosen.install_name, chosen.skill.name))?
+}
+
+priv fn use_fail(errors: Vec<Fault>) -> u8 needs { std.sys.Stdio } {
+    for e in errors { errln(e.format()) }
+    1
+}
+
+pub fn run_use(args: Vec<str>) -> u8 needs { Session } {
+    let cli = parse_cli_args(args, use_spec())
+    if cli.flag("help") {
+        outln(use_help())
+        return 0
+    }
+    let errors = use_arg_errors(cli)
+    if !errors.is_empty() { return use_fail(errors) }
+    if cli.positionals.is_empty() {
+        errln("${err_missing_argument("source").format()}\n\n${use_help()}")
+        return 1
+    }
+    if cli.positionals.len() > 1 { return use_fail([err_multiple_sources(cli.positionals)]) }
+    let agents = cli.values("agent")
+    let agent = if agents.is_empty() { "" } else { agents[0].clone() }
+    if !agent.is_empty() && use_command(agent).is_none() {
+        return use_fail([diag_fix("USE_AGENT_UNSUPPORTED", "Running ${agent_display(agent)} is not supported yet.", "Supported agents for skills use --agent: $USE_AGENT_NAMES")])
+    }
+    use_source(cli.positionals[0], cli, agent) catch { e => use_fail([e.clone()]) }
+}
