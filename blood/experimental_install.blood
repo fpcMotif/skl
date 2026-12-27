@@ -1,5 +1,283 @@
 namespace skl
 
-pub fn run_install_from_lock(args: Vec<str>, cwd: str) -> u8 needs { Session } { 0 }
+priv struct RsGroup {
+    source: str = ""
+    pinned: bool = false
+    locked_ref: str = ""
+    copy: bool = false
+    download: bool = false
+    skills: Vec<str> = []
+    source_skills: Vec<str> = []
+    renamed: bool = false
+}
 
-pub fn restore_install(f: FetchedSource, skills: Vec<str>, agents: Vec<str>, frozen: Option<LocalLockFile>, mode: InstallMode, via: str, cwd: str) -> SourceInstallResult needs { World } { SourceInstallResult {} }
+priv struct RsPlan {
+    node_modules: Vec<str> = []
+    already: Vec<str> = []
+    modified: Vec<str> = []
+    failed: Vec<str> = []
+    groups: Vec<RsGroup> = []
+}
+
+priv struct RsLinkJob {
+    name: str = ""
+    leaf: str = ""
+    copy: bool = false
+}
+
+pub fn restore_install(f: FetchedSource, skills: Vec<str>, agents: Vec<str>, frozen: Option<LocalLockFile>, mode: InstallMode, via: str, cwd: str) -> SourceInstallResult needs { World } {
+    install_from_source(f, InstallFromSourceOptions {
+        skills: skills.clone(), agents: agents.clone(), via: via.clone(), frozen_lock: frozen.clone()
+        install_mode: if mode == .Copy { .Copy } else { .Unset }, cwd: cwd.clone()
+    })
+}
+
+priv fn resolve_restore_agents(requested: Vec<str>, cwd: str) -> Vec<str> needs { World } fails { Fault } {
+    if requested.contains("*") { return every_named_agent() }
+    if !requested.is_empty() {
+        let invalid = invalid_agent_names(requested)
+        if !invalid.is_empty() { fail err_invalid_agents(invalid, sorted_agent_keys()) }
+        return with_universal_agents(requested)
+    }
+    let last = last_selected_agents() catch { Fault { .. } => [] }
+    let chosen = last.filter { a => is_agent(a) }
+    with_universal_agents(if chosen.is_empty() { detect_installed_agents(cwd) } else { chosen })
+}
+
+priv fn rs_link_skill(job: RsLinkJob, agents: Vec<str>, cwd: str, canonical: str) -> Vec<str> needs { World } {
+    let batch = new_install_batch(false, cwd, canonical, Map.new())
+    let skill = Skill { name: job.name.clone(), path: join(canonical, job.leaf) }
+    let failures: Vec<str> = []
+    for a in agents {
+        if link_exists(join(agent_base_dir_with_canonical(a, false, cwd, "", canonical), job.leaf)) { continue }
+        let opts = InstallOptions { cwd: cwd.clone(), mode: if job.copy { .Copy } else { .Symlink }, create_missing_agent_root: true }
+        let res = install_skill_with_batch(skill, a, opts, mut batch)
+        if !res.success && !res.skipped { failures.push("Failed to link ${job.name} to ${agent_display(a)}: ${res.error}") }
+    }
+    failures
+}
+
+priv fn rs_link_installed(names: Vec<str>, lock: LocalLockFile, agents: Vec<str>, copy: bool, cwd: str, canonical: str) -> bool needs { World } {
+    if agents.is_empty() { return true }
+    let jobs: Vec<RsLinkJob> = []
+    for name in names {
+        let leaf = sanitize_name(name)
+        if jobs.find_index({ j => j.leaf == leaf }).is_some() { continue }
+        let copied = if lock.skills.get_view(name) is .Some(e) { e.install_mode == "copy" } else { false }
+        jobs.push(RsLinkJob { name: name.clone(), leaf, copy: copy || copied })
+    }
+    let reports = std.tasks.par_map_dynamic(jobs, 1) { job => rs_link_skill(job, agents, cwd, canonical) }
+    let ok = true
+    for failures in reports {
+        for f in failures {
+            errln(f)
+            ok = false
+        }
+    }
+    ok
+}
+
+priv fn rs_source(e: LocalLockEntry) -> str needs { World } {
+    if e.source_type == "download" { return e.source_url.clone() }
+    let from = update_source_from_local(e)
+    if !e.commit.is_empty() { from.git_ref = e.commit.clone() }
+    build_local_update_source(from)
+}
+
+priv fn rs_group(mut groups: Vec<RsGroup>, name: str, e: LocalLockEntry, source: str, copy: bool) {
+    let download = e.source_type == "download"
+    let pinned = !download && !e.commit.is_empty()
+    let locked_ref = if pinned { e.git_ref.clone() } else { "" }
+    let at = groups.find_index { g => g.copy == copy && g.download == download && g.pinned == pinned && g.source == source && g.locked_ref == locked_ref } ?? groups.len()
+    if at == groups.len() { groups.push(RsGroup { source: source.clone(), pinned, locked_ref, copy, download }) }
+    groups[at].skills.push(name.clone())
+    groups[at].source_skills.push(non_empty(e.skill_name, name))
+    if !e.skill_name.is_empty() { groups[at].renamed = true }
+}
+
+priv fn rs_states(names: Vec<str>, lock: LocalLockFile, cwd: str, canonical: str) -> Vec<str> needs { World } {
+    std.tasks.par_map_dynamic(names, 1) { name => rs_state(name, lock, cwd, canonical) }
+}
+
+priv fn rs_state(name: str, lock: LocalLockFile, cwd: str, canonical: str) -> str needs { World } {
+    let .Some(e) = lock.skills.get_view(name) else { return "" }
+    if sy_shipped(e) { "" } else { locked_skill_state(name, e, cwd, join(canonical, sanitize_name(name))) }
+}
+
+priv fn rs_plan(lock: LocalLockFile, o: SyncOptions, cwd: str, canonical: str) -> RsPlan needs { World } {
+    let plan = RsPlan {}
+    let names = sy_lock_names(lock)
+    let states: Vec<str> = if o.force { [] } else { rs_states(names, lock, cwd, canonical) }
+    for i in 0..names.len() {
+        let name = names[i].clone()
+        let .Some(e) = lock.skills.get_view(name) else { continue }
+        if sy_shipped(e) {
+            plan.node_modules.push(name)
+            continue
+        }
+        let state = states.get_cloned(i) ?? ""
+        if state == "tracked" {
+            plan.already.push(name)
+            continue
+        }
+        if state == "modified" { plan.modified.push(name.clone()) }
+        let source = rs_source(e)
+        if source.is_empty() {
+            errln(err_lock_missing_source_url(name).format())
+            plan.failed.push(name)
+            continue
+        }
+        rs_group(mut plan.groups, name, e, source, o.copy || e.install_mode == "copy")
+    }
+    plan
+}
+
+priv fn rs_print_plan(plan: RsPlan, o: SyncOptions, remote: u64, linked: Vec<str>) needs { World } {
+    let c = ansi()
+    let already = plan.already.len()
+    if already > 0 { outln("${c.cyan}$already${c.reset} skill${plural(already)} already installed ${c.dim}(use --force to reinstall)${c.reset}") }
+    if !plan.modified.is_empty() {
+        let names = std.text.join(plan.modified.map { n => "${c.yellow}$n${c.reset}" }, ", ")
+        let does = if plan.modified.len() == 1 { "does" } else { "do" }
+        outln("$names $does not match skills-lock.json; ${if o.dry_run { "would restore" } else { "restoring" }} the locked version")
+    }
+    if remote > 0 {
+        let verb = if o.dry_run { "Would restore" } else { "Restoring" }
+        outln("$verb ${c.cyan}$remote${c.reset} skill${plural(remote)} from skills-lock.json into ${c.dim}.agents/skills/${c.reset}")
+    }
+    if !linked.is_empty() && remote + already > 0 {
+        outln("${if o.dry_run { "Would link" } else { "Linking" }} to ${std.text.join(agent_display_names(linked), ", ")}")
+    }
+    if !o.dry_run { return }
+    for g in plan.groups { outln("${std.text.join(g.skills, ", ")} ${c.dim}from ${g.source}${if g.copy { " (copy)" } else { "" }}${c.reset}") }
+}
+
+priv fn rs_fetch(g: RsGroup, cwd: str) -> Result<FetchedSource, Fault> needs { World } {
+    let parsed: Option<ParsedSource> = if g.download { .Some(ParsedSource { kind: "download", url: g.source.clone() }) } else { .None }
+    try fetch_source(SourceRequest { source: g.source.clone(), parsed, skills: g.source_skills.clone(), full_depth: g.download, yes: true, cwd: cwd.clone() })
+}
+
+priv fn rs_rename_all(found: Vec<FetchedSkill>, g: RsGroup) -> Vec<FetchedSkill> {
+    let named: Vec<FetchedSkill> = []
+    for s in found {
+        let folded = std.text.lower(s.skill.name)
+        let hit = false
+        for i in 0..g.skills.len() {
+            if std.text.lower(g.source_skills[i]) != folded { continue }
+            hit = true
+            named.push(if std.text.lower(g.skills[i]) == folded { s.clone() } else { rename_fetched_skill(s, g.skills[i]) })
+        }
+        if !hit { named.push(s.clone()) }
+    }
+    named
+}
+
+priv fn rs_install_group(g: RsGroup, move fetched: FetchedSource, targets: Vec<str>, frozen: Option<LocalLockFile>, cwd: str) -> SourceInstallResult needs { World } {
+    if g.pinned {
+        fetched.git_ref = g.locked_ref.clone()
+        fetched.parsed.git_ref = g.locked_ref.clone()
+    }
+    let wanted = g.source_skills.clone()
+    if g.renamed {
+        fetched.skills = rs_rename_all(filter_fetched_by_names(fetched.skills, wanted), g)
+        wanted = []
+    }
+    let res = restore_install(fetched, wanted, targets, frozen, if g.copy { .Copy } else { .Symlink }, "", cwd)
+    cleanup_source(mut fetched)
+    res
+}
+
+priv fn rs_not_found(g: RsGroup, installed: Vec<str>) -> Vec<str> {
+    let got = installed.map { n => std.text.lower(n) }
+    g.skills.filter { n => !got.contains(std.text.lower(n)) }
+}
+
+priv fn rs_restore_groups(mut plan: RsPlan, targets: Vec<str>, frozen: Option<LocalLockFile>, cwd: str) -> (u64, bool) needs { World } {
+    let c = ansi()
+    let restored: u64 = 0
+    let ok = true
+    let at: u64 = 0
+    let fetches = std.tasks.par_map_dynamic(plan.groups, 1) { g => rs_fetch(g, cwd) }
+    for got in move fetches {
+        let g = plan.groups[at].clone()
+        at += 1
+        let res = match move got {
+            .Ok(fetched) => rs_install_group(g, fetched, targets, frozen, cwd)
+            .Err(e) => SourceInstallResult { error: e.format() }
+        }
+        if !res.error.is_empty() {
+            errln("Failed to restore ${std.text.join(g.skills, ", ")} from ${g.source}: ${res.error}")
+            plan.failed.append_cloned(g.skills)
+            continue
+        }
+        restored += res.installed.len()
+        if !res.installed.is_empty() { outln("${c.green}✓${c.reset} Restored ${std.text.join(res.installed, ", ")}") }
+        let missing = rs_not_found(g, res.installed)
+        if !missing.is_empty() {
+            errln("${std.text.join(missing, ", ")} not found in ${g.source}")
+            plan.failed.append_move(missing)
+        }
+        for f in res.failed { errln(f) }
+        if !res.failed.is_empty() { ok = false }
+    }
+    (restored, ok)
+}
+
+priv fn rs_nothing_locked(frozen: bool) -> u8 needs { World } {
+    if frozen {
+        errln("Cannot install with --frozen-lockfile because skills-lock.json is absent or has no skills")
+        return 1
+    }
+    let c = ansi()
+    outln("${c.yellow}No project skills found in skills-lock.json${c.reset}")
+    outln("Add project-level skills with ${c.cyan}skl add <package>${c.reset} (without ${c.cyan}-g${c.reset})")
+    0
+}
+
+priv fn rs_sync_modules(mut plan: RsPlan, o: SyncOptions, frozen: bool, targets: Vec<str>, cwd: str) needs { Session } {
+    let c = ansi()
+    let count = plan.node_modules.len()
+    if count == 0 { return }
+    outln("${c.cyan}$count${c.reset} skill${plural(count)} from node_modules")
+    if run_sync([], SyncOptions { frozen_lockfile: .Some(frozen), yes: true, agent: targets.clone(), ..o.clone() }, cwd) == 0 { return }
+    errln("Failed to sync node_modules skills")
+    plan.failed.append_cloned(plan.node_modules.clone())
+}
+
+priv fn rs_run(o: SyncOptions, cwd: str) -> u8 needs { Session } {
+    let frozen = o.frozen_lockfile ?? is_ci()
+    let lock = read_local_lock_with(cwd, !frozen && !o.dry_run) catch { e => {
+        errln("Error: ${e.format()}")
+        return 1
+    } }
+    if lock.skills.is_empty() { return rs_nothing_locked(frozen) }
+    let targets = resolve_restore_agents(o.agent, cwd) catch { e => {
+        errln(e.format())
+        return 1
+    } }
+    let linked = targets.filter { a => !is_universal_agent(a) }
+    let canonical = canonical_skills_dir(false, cwd)
+    let plan = rs_plan(lock, o, cwd, canonical)
+    rs_print_plan(plan, o, lock.skills.len() - plan.node_modules.len() - plan.already.len(), linked)
+    let restored: u64 = 0
+    let ok = true
+    if !o.dry_run {
+        let frozen_lock: Option<LocalLockFile> = if frozen { .Some(lock.clone()) } else { .None }
+        let linked_ok = rs_link_installed(plan.already, lock, linked, o.copy, cwd, canonical)
+        let (count, groups_ok) = rs_restore_groups(mut plan, targets, frozen_lock, cwd)
+        restored = count
+        ok = linked_ok && groups_ok
+    }
+    rs_sync_modules(mut plan, o, frozen, targets, cwd)
+    if plan.failed.is_empty() { return if ok { 0 } else { 1 } }
+    let prefix = if restored > 0 { "Restored $restored skill${plural(restored)}; failed" } else { "Failed" }
+    errln("$prefix to restore ${plan.failed.len()} skill${plural(plan.failed.len())} from skills-lock.json: ${std.text.join(plan.failed, ", ")}")
+    1
+}
+
+pub fn run_install_from_lock(args: Vec<str>, cwd: str) -> u8 needs { Session } {
+    let _ = refresh_colors(args)
+    let o = parse_sync_options(args)
+    for e in o.errors { errln(e.format()) }
+    if o.errors.is_empty() { rs_run(o, non_empty(cwd, App.cwd())) } else { 1 }
+}

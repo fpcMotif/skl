@@ -1,0 +1,43 @@
+namespace skl
+
+priv fn rs_test_skill(name: str) -> FetchedSkill { FetchedSkill { skill: Skill { name: name.clone() } } }
+
+test "lock entries with one source and mode are fetched together" {
+    let groups: Vec<RsGroup> = []
+    let pinned = LocalLockEntry { source_type: "github", commit: "c1", git_ref: "main" }
+    rs_group(mut groups, "a", pinned, "o/r#c1", false)
+    rs_group(mut groups, "b", LocalLockEntry { skill_name: "Upstream", ..pinned.clone() }, "o/r#c1", false)
+    rs_group(mut groups, "c", pinned, "o/r#c1", true)
+    rs_group(mut groups, "d", LocalLockEntry { git_ref: "v2", ..pinned.clone() }, "o/r#c1", false)
+    rs_group(mut groups, "e", LocalLockEntry { source_type: "download", commit: "c1" }, "https://x.test/a.zip", false)
+    assert groups.map { g => std.text.join(g.skills, "+") } == ["a+b", "c", "d", "e"]
+    assert groups[0].source_skills == ["a", "Upstream"] && groups[0].renamed && groups[0].pinned && groups[0].locked_ref == "main"
+    assert groups[1].copy && !groups[1].renamed
+    assert groups[3].download && !groups[3].pinned && groups[3].locked_ref == ""
+}
+
+test "a renamed skill keeps one copy per installed name" {
+    let g = RsGroup { skills: ["mine", "Tool", "other"], source_skills: ["tool", "tool", "other"], renamed: true }
+    let named = rs_rename_all([rs_test_skill("Tool"), rs_test_skill("extra")], g)
+    assert named.len() == 3
+    assert named[1].skill.name == "Tool" && named[2].skill.name == "extra"
+    assert rs_not_found(g, ["MINE", "tool"]) == ["other"]
+}
+
+test "restore agents always include the universal ones" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("restore-agents")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]) } {
+            let cwd = App.cwd()
+            let quiet = resolve_restore_agents([], cwd)?
+            assert quiet.filter({ a => !is_universal_agent(a) }).is_empty() && quiet.len() == universal_agents().len()
+            let every = resolve_restore_agents(["cursor", "*"], cwd)?
+            assert every.len() > 50 && !every.contains("universal")
+            mkdir_all(join(root, "home/.claude"))?
+            assert resolve_restore_agents([], cwd)?.contains("claude-code")
+            let chosen = resolve_restore_agents(["claude-code", "claude-code"], cwd)?
+            assert chosen[0] == "claude-code" && chosen.len() == universal_agents().len() + 1
+        }
+        remove_all(root)?
+    }
+}

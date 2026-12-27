@@ -1,5 +1,489 @@
 namespace skl
 
-pub fn parse_sync_options(args: Vec<str>) -> SyncOptions { SyncOptions {} }
+priv struct SyRun {
+    cwd: str = ""
+    to: Sink = .Stdout
+    synced: Vec<SyItem> = []
+    removed: Vec<str> = []
+    skipped: Vec<SyItem> = []
+    failed: Vec<SyItem> = []
+}
 
-pub fn run_sync(args: Vec<str>, opts: SyncOptions, cwd: str) -> u8 needs { Session } { 0 }
+priv struct SyCached {
+    skill: Skill = Skill {}
+    source: str = ""
+    agents: Vec<str> = []
+}
+
+priv struct SyJob {
+    skill: Skill = Skill {}
+    label: str = ""
+    agents: Vec<str> = []
+    mode: InstallMode = .Link
+}
+
+priv struct SyResult {
+    skill: str = ""
+    label: str = ""
+    agent: str = ""
+    canonical: str = ""
+    error: str = ""
+    ok: bool = false
+}
+
+priv struct SyFetch {
+    request: FieldRemote = FieldRemote {}
+    pinned: FieldRemote = FieldRemote {}
+}
+
+priv fn sync_option_spec() -> Vec<CliOpt> {
+    [
+        CliOpt { name: "yes", short: "y" }
+        CliOpt { name: "force", short: "f" }
+        CliOpt { name: "verbose", short: "v" }
+        CliOpt { name: "copy" }
+        CliOpt { name: "dry-run" }
+        CliOpt { name: "no-cleanup" }
+        CliOpt { name: "no-remote" }
+        CliOpt { name: "frozen-lockfile" }
+        CliOpt { name: "no-frozen-lockfile" }
+        CliOpt { name: "recursive", short: "r" }
+        CliOpt { name: "json" }
+        CliOpt { name: "agent", kind: .List, short: "a", value: "an agent name" }
+        CliOpt { name: "include", kind: .List, value: "a pattern" }
+        CliOpt { name: "exclude", kind: .List, value: "a pattern" }
+    ]
+}
+
+pub fn parse_sync_options(args: Vec<str>) -> SyncOptions {
+    let cli = parse_cli_args(args, sync_option_spec())
+    let frozen: Option<bool> = .None
+    for flag in cli.flag_order {
+        if flag == "frozen-lockfile" { frozen = .Some(true) }
+        if flag == "no-frozen-lockfile" { frozen = .Some(false) }
+    }
+    let agent: Vec<str> = []
+    for token in cli.values("agent") { agent.append_move(split_agent_list(token)) }
+    SyncOptions {
+        agent, frozen_lockfile: frozen, yes: cli.flag("yes"), force: cli.flag("force"), verbose: cli.flag("verbose"), copy: cli.flag("copy")
+        dry_run: cli.flag("dry-run"), no_cleanup: cli.flag("no-cleanup"), no_remote: cli.flag("no-remote"), recursive: cli.flag("recursive")
+        json: cli.flag("json"), include: cli.values("include"), exclude: cli.values("exclude"), errors: cli.errors.clone()
+    }
+}
+
+priv fn with_universal_agents(list: Vec<str>) -> Vec<str> {
+    let all: Vec<str> = []
+    for a in list { if !all.contains(a) { all.push(a.clone()) } }
+    for a in universal_agents() { if !all.contains(a) { all.push(a.clone()) } }
+    all
+}
+
+priv fn every_named_agent() -> Vec<str> { sorted_agent_keys().filter { k => k != "universal" } }
+
+priv fn sy_items_json(items: Vec<SyItem>) -> std.json.Value {
+    jlist(items.map { item =>
+        let o = JsonObj {}
+        o.set_str("name", item.name)
+        o.set_opt("package", item.package)
+        o.set_opt("agent", item.agent)
+        o.set_opt("reason", item.reason)
+        o.value()
+    })
+}
+
+priv fn sy_report_json(r: SyRun) -> str {
+    let o = JsonObj {}
+    o.set("synced", sy_items_json(r.synced))
+    o.set("removed", jstrs(r.removed))
+    o.set("skipped", sy_items_json(r.skipped))
+    o.set("failed", sy_items_json(r.failed))
+    json_pretty(o.value(), .Go)
+}
+
+priv fn sy_adopt_agent(r: SyRun, mut o: SyncOptions) needs { World } {
+    let name = detect_agent()
+    if name.is_empty() { return }
+    o.yes = true
+    if o.agent.is_empty() { if agent_type_for(name) is .Some(kind) { o.agent = with_universal_agents([kind]) } }
+    emit(r.to, "$name Agent detected - installing non-interactively\n")
+}
+
+priv fn sy_invalid_field(mut r: SyRun, errors: Vec<Fault>) needs { World } {
+    let c = ansi()
+    errln("${c.red}Invalid skills field${c.reset}")
+    for e in errors {
+        errln(e.format())
+        r.failed.push(SyItem { name: "package.json", reason: e.format() })
+    }
+    errln("Fix the \"skills\" field in package.json and run sync again.")
+}
+
+priv fn sy_print_found(r: SyRun, count: u64, warnings: Vec<Fault>) needs { World } {
+    let c = ansi()
+    if count == 0 { emit(r.to, "${c.yellow}No skills found${c.reset}\n") } else { emit(r.to, "Found ${c.green}$count${c.reset} skill${plural(count)} in node_modules\n") }
+    for w in warnings { errln("${c.yellow}Warning: ${w.format()}${c.reset}") }
+}
+
+priv fn sy_cleanup(mut r: SyRun, o: SyncOptions, frozen: bool, canonical: str, shipped: Vec<str>, remote: Vec<FieldRemote>, mut lock: LocalLockFile) -> bool needs { World } {
+    let c = ansi()
+    let (stale, owned) = sy_stale(canonical, shipped, remote, o, lock)
+    if frozen && !stale.is_empty() {
+        errln(frozen_lockfile_fault(stale.map { n => "$n is no longer provided by a dependency" }).text())
+        return false
+    }
+    if !frozen && !o.dry_run {
+        sy_prune(stale, owned, canonical, r.cwd, mut lock) catch { e => {
+            errln("Error: ${e.text()}")
+            return false
+        } }
+    }
+    let verb = if o.dry_run { "Would remove" } else { "Removed" }
+    for n in stale { emit(r.to, "$verb ${c.cyan}$n${c.reset} ${c.dim}(no longer provided by a dependency)${c.reset}\n") }
+    r.removed = stale
+    true
+}
+
+priv fn sy_same_origin(a: FieldRemote, b: FieldRemote) -> bool { a.parsed.url == b.parsed.url && a.parsed.git_ref == b.parsed.git_ref && a.via == b.via }
+
+priv fn sy_cached_skills(o: SyncOptions, canonical: str, shipped: Vec<str>, remote: Vec<FieldRemote>, pending: Vec<FieldRemote>, lock: LocalLockFile) -> Vec<SyCached> needs { World } {
+    let settled = remote.filter { r => pending.find_index({ p => sy_same_origin(p, r) }).is_none() }
+    let cached: Vec<SyCached> = []
+    for k in sy_lock_names(lock) {
+        let leaf = sanitize_name(k)
+        let .Some(e) = lock.skills.get_view(k) else { continue }
+        if shipped.contains(leaf) || settled.find_index({ r => sy_requests(r, k, e) && sy_remote_allows(r, k, o) }).is_none() { continue }
+        if (try parse_skill_md_metadata_only(join3(canonical, leaf, "SKILL.md"), true)) is .Ok(.Some(skill)) {
+            cached.push(SyCached { skill, source: e.source.clone() })
+        }
+    }
+    cached
+}
+
+priv fn sy_print_skills(r: SyRun, skills: Vec<SySkill>) needs { World } {
+    let c = ansi()
+    for s in skills {
+        emit(r.to, "${c.cyan}${s.skill.name}${c.reset} ${c.dim}from ${s.package}${c.reset}\n")
+        if !s.skill.description.is_empty() { emit(r.to, "${c.dim}  ${s.skill.description}${c.reset}\n") }
+    }
+}
+
+priv fn sy_agent_item(a: str) -> SearchItem { SearchItem { value: a.clone(), label: agent_display(a), hint: agent_dir(a) } }
+
+priv fn sy_prompt_agents(t: Term, choices: Vec<str>, fallback: Vec<str>) -> Vec<str> needs { Session } fails { Fault } {
+    let visible = visible_universal_agents()
+    let locked = LockedSection {
+        title: "Universal (.agents/skills)", hidden_count: universal_agents().len() - visible.len()
+        items: visible.map { a => SearchItem { value: a.clone(), label: agent_display(a) } }
+    }
+    let last = last_selected_agents() catch { Fault { .. } => [] }
+    let remembered: Vec<u64> = []
+    let detected: Vec<u64> = []
+    for i in 0..choices.len() {
+        if last.contains(choices[i]) { remembered.push(i) }
+        if fallback.contains(choices[i]) { detected.push(i) }
+    }
+    let picked = t.search_multi_select(SearchMultiSelectOptions {
+        message: "Which agents do you want to install to?", items: choices.map { a => sy_agent_item(a) }
+        initial: if remembered.is_empty() { detected } else { remembered }, locked: .Some(locked)
+    })?
+    let agents = visible.clone()
+    for i in picked { agents.push(choices[i].clone()) }
+    let _ = try save_selected_agents(agents)
+    agents
+}
+
+priv fn sy_detected_targets(r: SyRun, o: SyncOptions, t: Term) -> Result<Vec<str>, u8> needs { Session } {
+    let installed = detect_installed_agents(r.cwd)
+    if installed.is_empty() && o.yes {
+        emit(r.to, "Installing to universal agents\n")
+        return .Ok(universal_agents())
+    }
+    if installed.len() == 1 || o.yes || !App.stdin_tty() { return .Ok(with_universal_agents(installed)) }
+    let universal = universal_agents()
+    let choices = non_universal_agents().filter { a => a != "universal" && (installed.is_empty() || installed.contains(a)) }
+    let fallback = installed.filter { a => !universal.contains(a) }
+    match try sy_prompt_agents(t, choices, fallback) {
+        .Ok(picked) => .Ok(picked)
+        .Err(_) => {
+            emit(r.to, "Sync cancelled\n")
+            .Err(0)
+        }
+    }
+}
+
+priv fn sy_targets(r: SyRun, o: SyncOptions, t: Term) -> Result<Vec<str>, u8> needs { Session } {
+    if o.agent.contains("*") {
+        let all = every_named_agent()
+        emit(r.to, "Installing to all ${all.len()} agents\n")
+        return .Ok(all)
+    }
+    if o.agent.is_empty() { return sy_detected_targets(r, o, t) }
+    let invalid = invalid_agent_names(o.agent)
+    if invalid.is_empty() { return .Ok(o.agent.clone()) }
+    errln(err_invalid_agents(invalid, sorted_agent_keys()).format())
+    .Err(1)
+}
+
+priv fn sy_note_skipped(mut r: SyRun, skipped: Vec<SyItem>) needs { World } {
+    let c = ansi()
+    for s in skipped {
+        errln("${c.yellow}Skipped ${s.name} from ${s.package}: ${s.reason}${c.reset}")
+        r.skipped.push(s.clone())
+    }
+}
+
+priv fn sy_cached_to_link(r: SyRun, o: SyncOptions, cached: Vec<SyCached>, targets: Vec<str>, canonical: str, lock: LocalLockFile) -> Vec<SyCached> needs { World } {
+    let c = ansi()
+    let linkable: Vec<SyCached> = []
+    for item in cached {
+        let leaf = sanitize_name(item.skill.name)
+        let missing: Vec<str> = []
+        for a in targets { if !path_exists(join(agent_base_dir_with_canonical(a, false, r.cwd, "", canonical), leaf)) { missing.push(a.clone()) } }
+        if missing.is_empty() { continue }
+        let reason = sy_blocked(item.skill.name, sy_places(missing, canonical, r.cwd), lock, r.cwd, o.force)
+        if reason.is_empty() { linkable.push(SyCached { agents: missing, ..item.clone() }) } else { errln("${c.yellow}Skipped ${item.skill.name}: $reason${c.reset}") }
+    }
+    linkable
+}
+
+priv fn sy_frozen_drift(skills: Vec<SySkill>, hashes: Vec<str>, lock: LocalLockFile) -> Vec<str> {
+    let changes: Vec<str> = []
+    for i in 0..skills.len() {
+        let entry = LocalLockEntry { computed_hash: hashes[i].clone(), version: skills[i].version.clone() }
+        let reason = lock_change_reason(lock, skills[i].skill.name, entry)
+        if !reason.is_empty() { changes.push(reason) }
+    }
+    changes
+}
+
+priv fn sy_print_summary(r: SyRun, o: SyncOptions, install: Vec<SySkill>, requests: Vec<FieldRemote>, cached: Vec<SyCached>, canonical: str) needs { World } {
+    let c = ansi()
+    let arrow = if o.copy { "copied from" } else { "->" }
+    emit(r.to, "\n${c.bold}Sync Summary${c.reset}\n")
+    for s in install {
+        let dest = join(canonical, sanitize_name(s.skill.name))
+        emit(r.to, "  ${c.cyan}${s.skill.name}${c.reset} ${c.dim}<- ${s.package}${c.reset}\n")
+        emit(r.to, "    ${c.dim}${shorten_path(dest, r.cwd)} $arrow ${shorten_path(s.skill.path, r.cwd)}${c.reset}\n")
+    }
+    for q in requests { emit(r.to, "  ${c.cyan}${sy_lock_source(q.parsed)}${c.reset} ${c.dim}<- ${q.via} (remote)${c.reset}\n") }
+    for s in cached { emit(r.to, "  ${c.cyan}${s.skill.name}${c.reset} ${c.dim}<- ${s.source} (cached), link to ${std.text.join(s.agents, ", ")}${c.reset}\n") }
+}
+
+priv fn sy_install(job: SyJob, cwd: str, canonical: str) -> Vec<SyResult> needs { World } {
+    let batch = new_install_batch(false, cwd, canonical, Map.new())
+    let results: Vec<SyResult> = []
+    for a in job.agents {
+        let mode = if job.mode == .Link && a == "eve" { InstallMode.Copy } else { job.mode }
+        let res = install_skill_with_batch(job.skill, a, InstallOptions { cwd: cwd.clone(), mode, create_missing_agent_root: mode != .Link }, mut batch)
+        results.push(SyResult {
+            skill: job.skill.name.clone(), label: job.label.clone(), agent: agent_display(a)
+            canonical: res.canonical_path.clone(), error: res.error.clone(), ok: res.success
+        })
+    }
+    results
+}
+
+priv fn sy_install_all(o: SyncOptions, install: Vec<SySkill>, cached: Vec<SyCached>, targets: Vec<str>, cwd: str, canonical: str) -> Vec<SyResult> needs { World } {
+    let jobs: Vec<SyJob> = []
+    for s in cached { jobs.push(SyJob { skill: s.skill.clone(), label: s.source.clone(), agents: s.agents.clone(), mode: .Symlink }) }
+    for s in install { jobs.push(SyJob { skill: s.skill.clone(), label: s.package.clone(), agents: targets.clone(), mode: if o.copy { .Copy } else { .Link } }) }
+    let results: Vec<SyResult> = []
+    let batches = std.tasks.par_map_dynamic(jobs, 1) { job => sy_install(job, cwd, canonical) }
+    for done in move batches { results.append_move(done) }
+    results
+}
+
+priv fn sy_record(install: Vec<SySkill>, hashes: Vec<str>, results: Vec<SyResult>, cwd: str) needs { World } {
+    let items: Vec<(str, LocalLockEntry)> = []
+    for i in 0..install.len() {
+        let s = install[i].clone()
+        if results.find_index({ r => r.ok && r.skill == s.skill.name }).is_none() { continue }
+        items.push((s.skill.name.clone(), LocalLockEntry {
+            source: s.package.clone(), source_type: "node_modules", skill_path: s.skill_path.clone()
+            version: s.version.clone(), via: s.via.clone(), computed_hash: hashes[i].clone()
+        }))
+    }
+    if !items.is_empty() { let _ = try add_skills_to_local_lock(items, cwd) }
+}
+
+priv fn sy_wanted(found: FetchedSkill, wanted: Vec<str>) -> bool {
+    let source_name = sanitize_name(found.skill.name)
+    let folded = std.text.lower(found.skill.name)
+    let folder = base_name(found.skill.path)
+    for w in wanted { if std.text.lower(w) == folded || sanitize_name(w) == source_name || w == folder { return true } }
+    wanted.is_empty()
+}
+
+priv fn sy_select_fetched(mut r: SyRun, o: SyncOptions, f: SyFetch, found: Vec<FetchedSkill>, label: str, places: SyPlaces, lock: LocalLockFile, mut claimed: Vec<str>) -> Vec<FetchedSkill> needs { World } {
+    let selected: Vec<FetchedSkill> = []
+    let skipped: Vec<SyItem> = []
+    for s in found {
+        let source_name = sanitize_name(s.skill.name)
+        if !sy_wanted(s, f.pinned.skills) || !sy_remote_allows(f.request, source_name, o) { continue }
+        let renamed = sy_renamed_for(f.request, source_name, lock)
+        let skill = if renamed.is_empty() { s.clone() } else { rename_fetched_skill(s, renamed) }
+        let name = sanitize_name(skill.skill.name)
+        let reason = if claimed.contains(name) { "another source in this sync provides it" } else { sy_blocked(name, places, lock, r.cwd, o.force) }
+        if reason.is_empty() {
+            claimed.push(name)
+            selected.push(skill)
+        } else { skipped.push(SyItem { name, package: label.clone(), reason }) }
+    }
+    sy_note_skipped(mut r, skipped)
+    selected
+}
+
+priv fn sy_source_failed(mut r: SyRun, label: str, reason: str) needs { World } {
+    errln("Failed to install from $label: $reason")
+    r.failed.push(SyItem { name: label.clone(), reason: reason.clone() })
+}
+
+priv fn sy_fetch(f: SyFetch, cwd: str) -> Result<FetchedSource, Fault> needs { World } {
+    try fetch_source(SourceRequest { source: sy_lock_source(f.request.parsed), parsed: .Some(f.pinned.parsed.clone()), skills: f.pinned.skills.clone(), yes: true, cwd: cwd.clone() })
+}
+
+priv fn sy_install_fetched(mut r: SyRun, move fetched: FetchedSource, via: str, targets: Vec<str>, frozen: Option<LocalLockFile>, label: str) -> bool needs { World } {
+    let c = ansi()
+    let res = if fetched.skills.is_empty() { SourceInstallResult {} } else { restore_install(fetched, [], targets, frozen, .Symlink, via, r.cwd) }
+    cleanup_source(mut fetched)
+    if !res.error.is_empty() {
+        sy_source_failed(mut r, label, res.error)
+        return false
+    }
+    if !res.installed.is_empty() { emit(r.to, "${c.green}✓${c.reset} Installed ${std.text.join(res.installed, ", ")} from $label\n") }
+    for n in res.installed { r.synced.push(SyItem { name: n.clone(), package: label.clone() }) }
+    for f in res.failed { errln(f) }
+    res.failed.is_empty()
+}
+
+priv fn sy_sync_remote(mut r: SyRun, o: SyncOptions, requests: Vec<FieldRemote>, targets: Vec<str>, canonical: str, lock: LocalLockFile, frozen: bool, mut claimed: Vec<str>) -> bool needs { World } {
+    let jobs: Vec<SyFetch> = []
+    for q in requests {
+        let expanded = if frozen { sy_at_locked_commits(q, lock) } else { [q.clone()].to_vec() }
+        for pinned in expanded { jobs.push(SyFetch { request: q.clone(), pinned: pinned.clone() }) }
+    }
+    if jobs.is_empty() { return true }
+    let places = sy_places(targets, canonical, r.cwd)
+    let frozen_lock: Option<LocalLockFile> = if frozen { .Some(lock.clone()) } else { .None }
+    let cwd = r.cwd.clone()
+    let ok = true
+    let at: u64 = 0
+    let fetches = std.tasks.par_map_dynamic(jobs, 1) { job => sy_fetch(job, cwd) }
+    for got in move fetches {
+        let label = sy_lock_source(jobs[at].request.parsed)
+        match move got {
+            .Ok(fetched) => {
+                fetched.skills = sy_select_fetched(mut r, o, jobs[at], fetched.skills, label, places, lock, mut claimed)
+                if !sy_install_fetched(mut r, fetched, jobs[at].request.via, targets, frozen_lock, label) { ok = false }
+            }
+            .Err(e) => {
+                sy_source_failed(mut r, label, e.format())
+                ok = false
+            }
+        }
+        at += 1
+    }
+    ok
+}
+
+priv fn sy_print_results(mut r: SyRun, results: Vec<SyResult>) -> bool needs { World } {
+    let c = ansi()
+    let done: Vec<SyResult> = []
+    let failed: Vec<SyResult> = []
+    for res in results {
+        if !res.ok { failed.push(res.clone()) } else if done.find_index({ d => d.skill == res.skill }).is_none() { done.push(res.clone()) }
+    }
+    if !done.is_empty() { emit(r.to, "\n${c.green}Synced ${done.len()} skill${plural(done.len())}${c.reset}\n") }
+    for d in done {
+        emit(r.to, "  ${c.green}✓${c.reset} ${d.skill} ${c.dim}<- ${d.label}${c.reset}\n")
+        if !d.canonical.is_empty() { emit(r.to, "    ${c.dim}${shorten_path(d.canonical, r.cwd)}${c.reset}\n") }
+        r.synced.push(SyItem { name: d.skill.clone(), package: d.label.clone() })
+    }
+    if !failed.is_empty() { errln("\n${c.red}Failed to install ${failed.len()}${c.reset}") }
+    for f in failed {
+        errln("  ${c.red}✗${c.reset} ${f.skill} -> ${f.agent}: ${f.error}")
+        r.failed.push(SyItem { name: f.skill.clone(), package: f.label.clone(), agent: f.agent.clone(), reason: f.error.clone() })
+    }
+    failed.is_empty()
+}
+
+priv fn sy_sync(mut r: SyRun, mut o: SyncOptions) -> u8 needs { Session } {
+    for e in o.errors {
+        errln(e.format())
+        r.failed.push(SyItem { name: "cli", reason: e.format() })
+    }
+    if !o.errors.is_empty() { return 1 }
+    sy_adopt_agent(r, mut o)
+    let found = sy_discover(r.cwd, o.recursive)
+    if !found.errors.is_empty() {
+        sy_invalid_field(mut r, found.errors)
+        return 1
+    }
+    let skills = found.skills.filter { s => sy_allowed(s.skill.name, s.package, o) }
+    let remote = sy_filter_remote(found.remote, o)
+    sy_print_found(r, skills.len(), found.warnings)
+    let lock = read_local_lock(r.cwd) catch { e => {
+        errln("Error: ${e.format()}")
+        return 1
+    } }
+    let c = ansi()
+    let frozen = o.frozen_lockfile ?? is_ci()
+    let canonical = canonical_skills_dir(false, r.cwd)
+    let shipped = skills.map { s => sanitize_name(s.skill.name) }
+    if !o.no_cleanup && !sy_cleanup(mut r, o, frozen, canonical, shipped, remote, mut lock) { return 1 }
+    let requests: Vec<FieldRemote> = []
+    let cached: Vec<SyCached> = []
+    if !o.no_remote {
+        requests = remote.filter { q => !sy_remote_installed(q, lock, canonical) }
+        cached = sy_cached_skills(o, canonical, shipped, remote, requests, lock)
+    }
+    if skills.is_empty() && requests.is_empty() && cached.is_empty() {
+        emit(r.to, "${c.dim}Nothing to sync.${c.reset}\n")
+        return 0
+    }
+    sy_print_skills(r, skills)
+    let term = new_term(App.stdin_tty())
+    let targets: Vec<str> = []
+    match sy_targets(r, o, term) {
+        .Ok(chosen) => { targets = chosen.clone() }
+        .Err(code) => return code
+    }
+    let (install, skipped) = sy_resolve_conflicts(skills, sy_places(targets, canonical, r.cwd), lock, r.cwd, o.force)
+    sy_note_skipped(mut r, skipped)
+    let linkable = sy_cached_to_link(r, o, cached, targets, canonical, lock)
+    let hashes = std.tasks.par_map_dynamic(install, 1) { s => (try skill_folder_hash(s.skill.path)).ok() ?? "" }
+    let drift: Vec<str> = if frozen { sy_frozen_drift(install, hashes, lock) } else { [] }
+    if !drift.is_empty() {
+        errln(frozen_lockfile_fault(drift).text())
+        return 1
+    }
+    if install.is_empty() && requests.is_empty() && linkable.is_empty() {
+        emit(r.to, "${c.yellow}Nothing to sync.${c.reset}\n")
+        return 0
+    }
+    sy_print_summary(r, o, install, requests, linkable, canonical)
+    if o.dry_run {
+        emit(r.to, "${c.dim}Dry run, nothing changed.${c.reset}\n")
+        return 0
+    }
+    if !o.yes && !confirm_or_line(term, "Proceed with sync?") {
+        emit(r.to, "Sync cancelled\n")
+        return 0
+    }
+    let results = sy_install_all(o, install, linkable, targets, r.cwd, canonical)
+    if !frozen { sy_record(install, hashes, results, r.cwd) }
+    let remote_ok = sy_sync_remote(mut r, o, requests, targets, canonical, lock, frozen, mut shipped)
+    let local_ok = sy_print_results(mut r, results)
+    emit(r.to, "\n${c.green}Done!${c.reset} ${c.dim} Review skills before use; they run with full agent permissions.${c.reset}\n")
+    if remote_ok && local_ok { 0 } else { 1 }
+}
+
+pub fn run_sync(args: Vec<str>, opts: SyncOptions, cwd: str) -> u8 needs { Session } {
+    let o = opts.clone()
+    let r = SyRun { cwd: non_empty(cwd, App.cwd()), to: if o.json { .Null } else { .Stdout } }
+    if o.json { o.yes = true }
+    let _ = refresh_colors([])
+    let code = sy_sync(mut r, mut o)
+    if opts.json { outln(sy_report_json(r)) }
+    code
+}

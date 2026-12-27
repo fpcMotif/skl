@@ -1,0 +1,282 @@
+namespace skl
+
+priv fn sy_test_skill(name: str, package: str, depth: u64) -> SySkill {
+    SySkill { skill: Skill { name: name.clone(), path: "/pkgs/$package/skills/$name" }, package: package.clone(), depth, real: "/pkgs/$package/skills/$name" }
+}
+
+priv fn sy_test_remote(url: str, skills: Vec<str>, declarers: Vec<str>) -> FieldRemote {
+    FieldRemote { parsed: ParsedSource { kind: "git", url: url.clone() }, skills: skills.clone(), via: declarers[0].clone(), declarers: declarers.clone() }
+}
+
+priv fn sy_test_entry(r: FieldRemote, commit: str, skill_name: str) -> LocalLockEntry {
+    LocalLockEntry { source: sy_lock_source(r.parsed), source_type: "git", via: ".", commit: commit.clone(), skill_name: skill_name.clone() }
+}
+
+priv fn sy_test_lock(items: Vec<(str, LocalLockEntry)>) -> LocalLockFile {
+    let lock = LocalLockFile {}
+    for kv in items { let _ = lock.skills.put(kv.0.clone(), kv.1.clone()) }
+    lock
+}
+
+priv fn sy_test_file(p: str, text: str) needs { std.sys.Fs } fails { Fault } {
+    mkdir_all(dir_name(p))?
+    write_text_file(p, text)?
+}
+
+test "sync options cover every flag" {
+    let o = parse_sync_options(["-y", "--copy", "--dry-run", "--no-cleanup", "--no-remote", "--frozen-lockfile", "-r", "--json", "-a", "claude-code,cursor", "codex", "--include", "@acme/*", "pkg#x", "--exclude", "bad", "-f", "-v"])
+    assert o.yes && o.copy && o.dry_run && o.no_cleanup && o.no_remote && o.recursive && o.json && o.force && o.verbose
+    assert o.frozen_lockfile == .Some(true)
+    let agents = split_agent_list("claude-code,cursor")
+    agents.append_move(split_agent_list("codex"))
+    assert o.agent == agents
+    assert o.include == ["@acme/*", "pkg#x"]
+    assert o.exclude == ["bad"]
+    assert o.errors.is_empty()
+}
+
+test "the last frozen flag wins" {
+    assert parse_sync_options([]).frozen_lockfile.is_none()
+    assert parse_sync_options(["--no-frozen-lockfile"]).frozen_lockfile == .Some(false)
+    assert parse_sync_options(["--no-frozen-lockfile", "--frozen-lockfile"]).frozen_lockfile == .Some(true)
+    assert parse_sync_options(["--frozen-lockfile", "--no-frozen-lockfile"]).frozen_lockfile == .Some(false)
+    assert parse_sync_options(["-a"]).errors.len() == 1
+}
+
+test "globs keep a single star inside one segment" {
+    assert sy_glob("@acme/tools", "@acme/*")
+    assert !sy_glob("@acme/tools", "*")
+    assert sy_glob("@acme/tools", "**")
+    assert sy_glob("pkg", "p?g")
+    assert sy_glob("packages/a/package.json", "packages/*/package.json")
+    assert sy_glob("packages/a/b/package.json", "packages/**/package.json")
+    assert sy_glob("packages/package.json", "packages/**/package.json")
+    assert !sy_glob("packages/a/b/package.json", "packages/*/package.json")
+    assert !sy_glob("a/b", "a?b")
+    assert sy_glob("", "") && sy_glob("", "*") && !sy_glob("a", "")
+    assert sy_glob("a.b", "a.b") && !sy_glob("axb", "a.b")
+}
+
+test "patterns select a package or one of its skills" {
+    assert sy_matches("keep", "@acme/x", ["@acme/*#k*"])
+    assert !sy_matches("drop", "@acme/x", ["@acme/*#k*"])
+    assert sy_matches("My Skill", "p", ["p#my-skill"])
+    assert sy_matches("anything", "p", ["q", "p"])
+    let o = SyncOptions { include: ["@acme/*"], exclude: ["@acme/x#drop"] }
+    assert sy_allowed("keep", "@acme/x", o) && !sy_allowed("drop", "@acme/x", o) && !sy_allowed("keep", "other", o)
+}
+
+test "remote requests lose excluded declarers and skills" {
+    let r = sy_test_remote("https://git.example.com/a/b.git", ["one", "two"], ["a", "b"])
+    let requests = [r].to_vec()
+    let kept = sy_filter_remote(requests, SyncOptions { exclude: ["a", "b#two"] })
+    assert kept.len() == 1
+    assert kept[0].declarers == ["b"] && kept[0].via == "b" && kept[0].skills == ["one"]
+    assert sy_filter_remote(requests, SyncOptions { exclude: ["*"] }).is_empty()
+    assert sy_filter_remote(requests, SyncOptions { include: ["c"] }).is_empty()
+    assert sy_filter_remote(requests, SyncOptions { include: ["a#none"] }).is_empty()
+    let whole = sy_test_remote("https://git.example.com/a/b.git", [], ["a"])
+    assert sy_filter_remote([whole], SyncOptions { include: ["a#none"] }).len() == 1
+}
+
+test "package.json follows the Go decoder" {
+    let .Some(p) = sy_parse_package("{\"Name\":\"app\",\"version\":\"1.2\",\"dependencies\":{\"b\":\"1\",\"a\":null},\"peerDependencies\":{\"a\":\"2\"},\"workspaces\":{\"packages\":[\"x/*\"]},\"skills\":[\"npm:h\"]}") else { fail plain("not parsed") }
+    assert p.name == "app" && p.version == "1.2"
+    assert p.deps == ["a", "b"]
+    assert p.workspaces == ["x/*"]
+    assert p.skills.is_array()
+    assert sy_parse_package("{\"version\":1}").is_none()
+    assert sy_parse_package("{\"dependencies\":[]}").is_none()
+    assert sy_parse_package("{\"devDependencies\":{\"a\":1}}").is_none()
+    assert sy_parse_package("[]").is_none()
+    assert sy_parse_package("{").is_none()
+    assert sy_parse_package("null").is_some()
+    let .Some(loose) = sy_parse_package("{\"workspaces\":\"packages/*\",\"skills\":null}") else { fail plain("not parsed") }
+    assert loose.workspaces.is_empty() && loose.skills.is_null()
+}
+
+test "a YAML document marker is dropped before parsing" {
+    assert sy_yaml_body("packages:\n  - a\n") == "packages:\n  - a\n"
+    assert sy_yaml_body("---\npackages:\n  - a\n") == "\npackages:\n  - a\n"
+    assert sy_yaml_body("# note\n---\npackages: []\n") == "\npackages: []\n"
+    assert sy_yaml_body("a: 1\n---\nb: 2\n") == "a: 1\n---\nb: 2\n"
+}
+
+test "directories are walked only where a pattern can match" {
+    assert sy_may_hold("packages", "packages/*/package.json")
+    assert sy_may_hold("packages/app", "packages/*/package.json")
+    assert !sy_may_hold("packages/app/src", "packages/*/package.json")
+    assert !sy_may_hold("src", "packages/*/package.json")
+    assert sy_may_hold("packages/app/src", "packages/**/package.json")
+    assert !sy_may_hold("src", "package.json")
+}
+
+test "the scan reads declared packages from a real tree" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("sync-scan")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]) } {
+            let cwd = App.cwd()
+            let modules = join(cwd, "node_modules")
+            sy_test_file(join(cwd, "package.json"), "{\"name\":\"app\",\"workspaces\":[\"packages/*\",\"!packages/ignored\"]}")?
+            sy_test_file(join(cwd, "packages/app/package.json"), "{\"name\":\"@me/app\",\"dependencies\":{\"bar\":\"1\"}}")?
+            sy_test_file(join(cwd, "packages/unnamed/package.json"), "{}")?
+            sy_test_file(join(cwd, "packages/ignored/package.json"), "{\"name\":\"ignored\"}")?
+            sy_test_file(join(cwd, "packages/app/deep/package.json"), "{\"name\":\"deep\"}")?
+            sy_test_file(join(cwd, "packages/node_modules/package.json"), "{\"name\":\"never\"}")?
+            sy_test_file(join(modules, "@acme/tools/package.json"), "{\"name\":\"@acme/tools\"}")?
+            sy_test_file(join(modules, "@acme/tools/skills/b/SKILL.md"), "x")?
+            sy_test_file(join(modules, "@acme/tools/skills/a/SKILL.md"), "x")?
+            sy_test_file(join(modules, "@acme/tools/skills/README.md"), "x")?
+            sy_test_file(join(modules, "@acme/tools/dist/skills/c/SKILL.md"), "x")?
+            sy_test_file(join(modules, "@acme/tools/examples/d/SKILL.md"), "x")?
+            sy_test_file(join(modules, ".pnpm/foo@1.0.0/node_modules/foo/package.json"), "{\"name\":\"foo\",\"version\":\"1.0.0\"}")?
+            make_symlink(".pnpm/foo@1.0.0/node_modules/foo", join(modules, "foo"))?
+
+            assert sy_nested_skills(join(modules, "@acme/tools")) == ["skills/a/SKILL.md", "skills/b/SKILL.md", "dist/skills/c/SKILL.md"]
+            assert sy_find_package(join(cwd, "packages/app"), "@acme/tools") == join(modules, "@acme/tools")
+            assert sy_find_package(cwd, "missing") == ""
+            assert sy_find_package(cwd, "foo") == join(modules, "foo")
+            assert (sy_read_package(join(modules, "foo")) ?? SyPackage {}).version == "1.0.0"
+
+            let root_info = sy_read_package(cwd) ?? SyPackage {}
+            assert sy_projects(cwd, root_info.clone(), false).len() == 1
+            let projects = sy_projects(cwd, root_info, true)
+            assert projects.map { p => p.name.clone() } == [".", "@me/app", "packages/unnamed"]
+            assert projects[1].depth == 1 && projects[1].info.deps == ["bar"]
+            assert sy_scan_package(join(modules, "@acme/tools")).dir == join(modules, "@acme/tools")
+        }
+        remove_all(root)?
+    }
+}
+
+test "discovery reports a root skills field that is not a list" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("sync-field")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]) } {
+            let cwd = App.cwd()
+            assert sy_discover(cwd, true).errors.is_empty()
+            sy_test_file(join(cwd, "package.json"), "{\"dependencies\":{\"p\":\"1\"},\"skills\":\"nope\"}")?
+            sy_test_file(join(cwd, "node_modules/p/package.json"), "{\"skills\":\"used for something else\"}")?
+            let found = sy_discover(cwd, false)
+            assert found.errors.len() == 1 && found.errors[0].is_code("PACKAGE_SKILLS_NOT_ARRAY")
+            assert found.warnings.is_empty() && found.skills.is_empty()
+        }
+        remove_all(root)?
+    }
+}
+
+test "shipped skills are listed once with their request" {
+    let res = SyDiscovery {}
+    sy_add_skills(mut res, [sy_test_skill("a", "p", 0)], "p", "", 0)
+    sy_add_skills(mut res, [sy_test_skill("a", "p", 0), sy_test_skill("b", "p", 0)], "p", "host", 2)
+    assert res.skills.len() == 2
+    assert res.skills[0].via == "" && res.skills[1].via == "host" && res.skills[1].depth == 2
+    let request = RemoteSkillsRequest { parsed: ParsedSource { url: "https://git.example.com/a/b.git" }, skills: ["x"] }
+    sy_add_remote(mut res, request, ".")
+    sy_add_remote(mut res, request, "p")
+    sy_add_remote(mut res, request, "p")
+    assert res.remote.len() == 1 && res.remote[0].via == "." && res.remote[0].declarers == [".", "p"]
+}
+
+test "npm requests pick skills by folder or name" {
+    let found = [sy_test_skill("One Skill", "p", 0), sy_test_skill("two", "p", 0)].to_vec()
+    assert sy_requested_skills(found, []).len() == 2
+    assert sy_requested_skills(found, ["one-skill"]).len() == 1
+    assert sy_requested_skills(found, ["One Skill"]).len() == 1
+    assert sy_requested_skills(found, ["three"]).is_empty()
+}
+
+test "locked commits split one request" {
+    let r = sy_test_remote("https://git.example.com/a/b.git", ["one", "old"], ["."])
+    let lock = sy_test_lock([
+        ("one", sy_test_entry(r, "c1", "")), ("new", sy_test_entry(r, "c2", "old")), ("plain", sy_test_entry(r, "", ""))
+        ("other", LocalLockEntry { source: "p", source_type: "node_modules" })
+    ])
+    let split = sy_at_locked_commits(r, lock)
+    assert split.map { f => f.parsed.git_ref.clone() } == ["c2", "c1", ""]
+    assert split[0].skills == ["old"] && split[1].skills == ["one"] && split[2].skills == ["plain"]
+    let more = sy_test_remote("https://git.example.com/a/b.git", ["one", "absent"], ["."])
+    assert sy_at_locked_commits(more, lock).len() == 1
+    assert sy_at_locked_commits(more, lock)[0].skills == ["one", "absent"]
+    assert sy_renamed_for(r, "old", lock) == "new" && sy_renamed_for(r, "one", lock) == ""
+}
+
+test "a locked skill belongs to the request that installed it" {
+    let r = sy_test_remote("https://git.example.com/a/b.git", ["pdf"], ["."])
+    let e = LocalLockEntry { skill_path: "skills/pdf/SKILL.md", ..sy_test_entry(r, "", "") }
+    assert sy_requests(r, "pdf", e) && sy_requests(r, "renamed", e)
+    assert !sy_requests(r, "other", sy_test_entry(r, "", ""))
+    assert !sy_requests(r, "pdf", LocalLockEntry { via: "", ..e.clone() })
+    assert !sy_requests(r, "pdf", LocalLockEntry { git_ref: "main", ..e.clone() })
+}
+
+test "ownership and stale skills follow the lock" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("sync-stale")
+        let canonical = join(root, "work/.agents/skills")
+        mkdir_all(join(canonical, "real"))?
+        make_symlink("../../node_modules/gone", join(canonical, "linked"))?
+        make_symlink("/elsewhere/skill", join(canonical, "foreign"))?
+        let lock = sy_test_lock([
+            ("Old One", LocalLockEntry { source: "p", source_type: "node_modules" }), ("legacy", LocalLockEntry { source: "p", source_type: "npm" })
+            ("kept", LocalLockEntry { source: "p", source_type: "node_modules" }), ("added", LocalLockEntry { source: "o/r", source_type: "github" })
+            ("remote", LocalLockEntry { source: "o/r", source_type: "github", via: "." })
+        ])
+        let (stale, owned) = sy_stale(canonical, ["kept"], [], SyncOptions {}, lock)
+        assert stale == ["legacy", "linked", "old-one", "remote"]
+        assert (owned.get_cloned("old-one") ?? "") == "Old One"
+        let (without_remote, _) = sy_stale(canonical, ["kept"], [], SyncOptions { no_remote: true }, lock)
+        assert without_remote == ["legacy", "linked", "old-one"]
+        assert (sy_lock_key(lock, "old-one") ?? "") == "Old One" && sy_lock_key(lock, "none").is_none()
+        remove_all(root)?
+    }
+}
+
+test "the closest package wins and equal depth installs neither" {
+    let install: Vec<SySkill> = []
+    let skipped: Vec<SyItem> = []
+    sy_settle_name("dup", [sy_test_skill("dup", "a", 0), sy_test_skill("dup", "b", 0), sy_test_skill("dup", "far", 1)], mut install, mut skipped)
+    assert install.is_empty()
+    assert skipped.map { s => s.reason.clone() } == [
+        "a is closer to the project"
+        "shipped by a, b; drop this one with --exclude a#dup"
+        "shipped by a, b; drop this one with --exclude b#dup"
+    ]
+    sy_settle_name("solo", [sy_test_skill("solo", "far", 2), sy_test_skill("solo", "near", 1)], mut install, mut skipped)
+    assert install.len() == 1 && install[0].package == "near"
+}
+
+test "a skill added by hand is never replaced" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = test_root("sync-blocked")
+        provide { App.Live(test_boot(root, [])), Http.Fake([]) } {
+            let cwd = App.cwd()
+            let canonical = join(cwd, ".agents/skills")
+            let places = SyPlaces { canonical: canonical.clone(), bases: [canonical.clone()] }
+            mkdir_all(join(canonical, "mine"))?
+            make_symlink(join(cwd, "node_modules/p"), join(canonical, "shipped"))?
+            let lock = sy_test_lock([("added", LocalLockEntry { source: "owner/repo", source_type: "github" }), ("owned", LocalLockEntry { source_type: "node_modules" })])
+            assert sy_blocked("added", places, lock, cwd, true) == "installed with `skl add` from owner/repo"
+            assert sy_blocked("mine", places, lock, cwd, false).ends_with(" already exists and was not installed by sync")
+            assert sy_blocked("mine", places, lock, cwd, true) == ""
+            assert sy_blocked("shipped", places, lock, cwd, false) == "" && sy_blocked("absent", places, lock, cwd, false) == ""
+        }
+        remove_all(root)?
+    }
+}
+
+test "the JSON summary keeps the Go layout" {
+    let r = SyRun { removed: ["old"] }
+    assert sy_report_json(SyRun {}) == "{\n  \"synced\": [],\n  \"removed\": [],\n  \"skipped\": [],\n  \"failed\": []\n}"
+    r.synced.push(SyItem { name: "s", package: "p" })
+    r.failed.push(SyItem { name: "s", agent: "Eve", reason: "a < b" })
+    let text = sy_report_json(r)
+    assert text.contains("\"synced\": [\n    {\n      \"name\": \"s\",\n      \"package\": \"p\"\n    }\n  ],\n  \"removed\": [\n    \"old\"\n  ],")
+    assert text.contains("\"agent\": \"Eve\",\n      \"reason\": \"a \\u{5c}u003c b\"".replace("\\u{5c}", "\u{5c}"))
+}
+
+test "fetched skills match by name, slug or folder" {
+    let s = FetchedSkill { skill: Skill { name: "My Skill", path: "/src/folder" } }
+    assert sy_wanted(s, []) && sy_wanted(s, ["MY SKILL"]) && sy_wanted(s, ["my-skill"]) && sy_wanted(s, ["folder"])
+    assert !sy_wanted(s, ["other"])
+}

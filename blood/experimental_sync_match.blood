@@ -1,0 +1,161 @@
+namespace skl
+
+priv struct FieldRemote {
+    parsed: ParsedSource = ParsedSource {}
+    skills: Vec<str> = []
+    via: str = ""
+    declarers: Vec<str> = []
+}
+
+priv fn sy_spread(mut at: Vec<bool>, text: Vec<u32>, stop: u32) {
+    for j in 1..at.len() { if at[j - 1] && text[j - 1] != stop { at[j] = true } }
+}
+
+priv fn sy_advance(at: Vec<bool>, text: Vec<u32>, c: u32) -> Vec<bool> {
+    let next = Vec.filled(at.len(), false)
+    for j in 1..at.len() {
+        let hit = if c == '?' { text[j - 1] != '/' } else { text[j - 1] == c }
+        next[j] = at[j - 1] && hit
+    }
+    next
+}
+
+priv fn sy_cross_dirs(mut at: Vec<bool>, text: Vec<u32>) {
+    let deep = at.clone()
+    sy_spread(mut deep, text, '\n')
+    for j in 1..at.len() { if deep[j - 1] && text[j - 1] == '/' { at[j] = true } }
+}
+
+priv fn sy_glob(name: str, pattern: str) -> bool {
+    let text: Vec<u32> = []
+    for c in name.chars() {
+        let code: u32 = c
+        text.push(code)
+    }
+    let at = Vec.filled(text.len() + 1, false)
+    at[0] = true
+    let i: u64 = 0
+    while i < pattern.len() {
+        let c = pattern.byte(i)
+        i += 1
+        if c != '*' {
+            at = sy_advance(at, text, c.to_u32())
+        } else if i == pattern.len() || pattern.byte(i) != '*' {
+            sy_spread(mut at, text, '/')
+        } else if i + 1 < pattern.len() && pattern.byte(i + 1) == '/' {
+            sy_cross_dirs(mut at, text)
+            i += 2
+        } else {
+            sy_spread(mut at, text, '\n')
+            i += 1
+        }
+    }
+    at[text.len()]
+}
+
+priv fn sy_matches(name: str, package: str, patterns: Vec<str>) -> bool {
+    for p in patterns {
+        let (of_package, of_skill) = cut(p, "#") ?? (p.clone(), "**")
+        if sy_glob(package, of_package) && sy_glob(sanitize_name(name), of_skill) { return true }
+    }
+    false
+}
+
+priv fn sy_allowed(name: str, package: str, o: SyncOptions) -> bool {
+    (o.include.is_empty() || sy_matches(name, package, o.include)) && !sy_matches(name, package, o.exclude)
+}
+
+priv fn sy_remote_allows(r: FieldRemote, name: str, o: SyncOptions) -> bool {
+    for d in r.declarers { if sy_allowed(name, d, o) { return true } }
+    false
+}
+
+priv fn sy_declarer_allowed(declarer: str, o: SyncOptions) -> bool {
+    let included = o.include.is_empty()
+    for p in o.include { if sy_glob(declarer, p.split("#")[0]) { included = true } }
+    for p in o.exclude { if !p.contains("#") && sy_glob(declarer, p) { return false } }
+    included
+}
+
+priv fn sy_filter_remote(requests: Vec<FieldRemote>, o: SyncOptions) -> Vec<FieldRemote> {
+    let kept: Vec<FieldRemote> = []
+    for r in requests {
+        let declarers = r.declarers.filter { d => sy_declarer_allowed(d, o) }
+        if declarers.is_empty() { continue }
+        let f = FieldRemote { parsed: r.parsed.clone(), via: declarers[0].clone(), declarers }
+        f.skills = r.skills.filter { s => sy_remote_allows(f, s, o) }
+        if r.skills.is_empty() || !f.skills.is_empty() { kept.push(f) }
+    }
+    kept
+}
+
+priv fn sy_lock_names(lock: LocalLockFile) -> Vec<str> {
+    let names = lock.skills.keys()
+    names.sort()
+    names
+}
+
+priv fn sy_lock_source(p: ParsedSource) -> str { non_empty(lock_source(p.url, owner_repo_of(p)), p.url) }
+
+priv fn sy_from_request(e: LocalLockEntry, r: FieldRemote) -> bool {
+    !e.via.is_empty() && e.git_ref == r.parsed.git_ref && e.source == sy_lock_source(r.parsed)
+}
+
+priv fn sy_selects(selected: str, name: str, e: LocalLockEntry) -> bool {
+    sanitize_name(selected) == sanitize_name(non_empty(e.skill_name, name)) || selected == base_name(dir_name(e.skill_path))
+}
+
+priv fn sy_requests(r: FieldRemote, name: str, e: LocalLockEntry) -> bool {
+    if !sy_from_request(e, r) { return false }
+    if r.skills.is_empty() { return true }
+    for s in r.skills { if sy_selects(s, name, e) { return true } }
+    false
+}
+
+priv fn sy_entries_from(r: FieldRemote, lock: LocalLockFile) -> Vec<(str, LocalLockEntry)> {
+    let found: Vec<(str, LocalLockEntry)> = []
+    for name in sy_lock_names(lock) {
+        if lock.skills.get_view(name) is .Some(e) { if sy_from_request(e, r) { found.push((name.clone(), e.to_owned())) } }
+    }
+    found
+}
+
+priv fn sy_all_locked(selected: Vec<str>, entries: Vec<(str, LocalLockEntry)>) -> bool {
+    for s in selected {
+        let hit = false
+        for kv in entries { if sy_selects(s, kv.0, kv.1) { hit = true } }
+        if !hit { return false }
+    }
+    true
+}
+
+priv fn sy_at_locked_commits(r: FieldRemote, lock: LocalLockFile) -> Vec<FieldRemote> {
+    let entries = sy_entries_from(r, lock)
+    if entries.is_empty() || !sy_all_locked(r.skills, entries) { return [r.clone()] }
+    let by_commit: Map<str, Vec<str>> = Map.new()
+    for kv in entries { by_commit.push_entry(kv.1.commit.clone(), non_empty(kv.1.skill_name, kv.0)) }
+    let pinned: Vec<FieldRemote> = []
+    for commit in by_commit.keys() {
+        let f = FieldRemote { skills: by_commit.get_cloned(commit) ?? [], ..r.clone() }
+        if !commit.is_empty() { f.parsed.git_ref = commit.clone() }
+        pinned.push(f)
+    }
+    pinned
+}
+
+priv fn sy_remote_installed(r: FieldRemote, lock: LocalLockFile, canonical: str) -> bool needs { std.sys.Fs } {
+    let installed: Vec<str> = []
+    for kv in sy_entries_from(r, lock) {
+        if path_exists(join(canonical, sanitize_name(kv.0))) { installed.push(sanitize_name(non_empty(kv.1.skill_name, kv.0))) }
+    }
+    if r.skills.is_empty() { return !installed.is_empty() }
+    for s in r.skills { if !installed.contains(sanitize_name(s)) { return false } }
+    true
+}
+
+priv fn sy_renamed_for(r: FieldRemote, source_name: str, lock: LocalLockFile) -> str {
+    for kv in sy_entries_from(r, lock) {
+        if !kv.1.skill_name.is_empty() && sanitize_name(kv.1.skill_name) == source_name { return kv.0.clone() }
+    }
+    ""
+}
